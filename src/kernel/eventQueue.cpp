@@ -2,6 +2,7 @@
 
 #include "common/assert.h"
 #include "common/common.h"
+#include "common/frameTrace.h"
 #include "common/logging/log.h"
 #include "common/stringUtils.h"
 #include "common/threads.h"
@@ -413,6 +414,12 @@ int KYTY_SYSV_ABI KernelWaitEqueue(KernelEqueue eq, KernelEvent* ev, int num, in
 	     (timo == nullptr ? "inf" : fmt::format("{}", *timo).c_str()),
 	     Common::Thread::GetThreadIdUnique());
 
+	const bool traced = Common::FrameTrace::Open() && (timo == nullptr || *timo != 0);
+	if (traced) {
+		Common::FrameTrace::Note(Common::FrameTrace::Event::EqueueWaitBegin, static_cast<uint64_t>(eq),
+		                         timo == nullptr ? UINT64_MAX : static_cast<uint64_t>(*timo));
+	}
+
 	if (timo == nullptr) {
 		*out = owner->WaitForEvents(ev, num, 0);
 	}
@@ -423,6 +430,14 @@ int KYTY_SYSV_ABI KernelWaitEqueue(KernelEqueue eq, KernelEvent* ev, int num, in
 		} else {
 			*out = owner->WaitForEvents(ev, num, *timo);
 		}
+	}
+
+	if (traced) {
+		Common::FrameTrace::Note(
+		    Common::FrameTrace::Event::EqueueWaitEnd, static_cast<uint64_t>(static_cast<int64_t>(*out)),
+		    *out > 0 ? (static_cast<uint64_t>(static_cast<uint16_t>(ev[0].filter)) << 32u) |
+		                   static_cast<uint32_t>(ev[0].ident)
+		             : 0);
 	}
 
 	if (*out == KERNEL_ERROR_EBADF) {

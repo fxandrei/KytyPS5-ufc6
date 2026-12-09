@@ -5,6 +5,7 @@
 #include "common/assert.h"
 #include "common/debugCounters.h"
 #include "common/logging/log.h"
+#include "graphics/guest_gpu/command_processor/uconfigReadbackProbe.h"
 #include "graphics/guest_gpu/graphicsRun.h"
 #include "graphics/presentation/videoOut.h"
 #include "kernel/memory.h"
@@ -378,6 +379,69 @@ bool RenderContext::HandleFault(PageFaultAccess access, uint64_t fault_vaddr) no
 	if (!IsMapped(fault_vaddr, fault_size)) {
 		return false;
 	}
+	const auto* table = UconfigReadbackProbe::current_table;
+	if (access == PageFaultAccess::Read && table != nullptr && fault_vaddr >= table->address &&
+	    fault_vaddr - table->address < uint64_t {table->pairs} * 8u &&
+	    GuestGpu::IsGpuThread() && UconfigReadbackProbe::current_fault == nullptr) [[unlikely]] {
+		struct TraceFile {
+			std::FILE* file = std::fopen(UconfigReadbackProbe::OutputPath(), "w");
+			uint64_t rows = 0;
+			TraceFile() {
+				if (file != nullptr) {
+					std::fputs("unix_ms,table,pairs,fault,pair,dword_dirty,pair_dirty,table_dirty,"
+					           "tracked,pending_image,writer,writer_tick,writer_begin,writer_end,"
+					           "before_ok,before_offset,before_value,after_ok,after_offset,after_value,"
+					           "path,image_tick,window,window_size,packed_bytes,copies,copy_writer,"
+					           "copy_writer_tick,wait_tick,known_before_wait,wait_ns,fault_ns\n", file);
+				}
+			}
+			~TraceFile() { if (file != nullptr) std::fclose(file); }
+		};
+		static TraceFile trace;
+		if (trace.file != nullptr && trace.rows < 65536) {
+			const auto relative = fault_vaddr - table->address;
+			const auto pair = table->address + (relative & ~uint64_t {7});
+			const auto dword = table->address + (relative & ~uint64_t {3});
+			const bool tracked = m_buffer_cache.IsRegionGpuModified(fault_vaddr, fault_size);
+			const bool dword_dirty = m_buffer_cache.HasGpuDirtyBytes(dword, 4);
+			const bool pair_dirty = m_buffer_cache.HasGpuDirtyBytes(pair, 8);
+			const bool table_dirty = m_buffer_cache.HasGpuDirtyBytes(table->address,
+			                                                       uint64_t {table->pairs} * 8u);
+			const bool pending_image = m_texture_cache.HasPendingBackingPublish();
+			const auto writer = dword_dirty ? m_buffer_cache.NewestCoveringWrite(dword)
+			                                : BufferCache::CoveringWrite {};
+			uint32_t before[2] {}, after[2] {};
+			const bool before_ok = LibKernel::Memory::TryReadBacking(pair, before, sizeof(before));
+			const auto unix_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+			    std::chrono::system_clock::now().time_since_epoch()).count();
+			UconfigReadbackProbe::Fault event {.address = fault_vaddr};
+			UconfigReadbackProbe::current_fault = &event;
+			const auto start = CommandScheduler::NowNs();
+			if (WaitWriteBacks(fault_vaddr, fault_size)) {
+				event.path = 'I';
+			} else {
+				m_buffer_cache.ReadMemory(fault_vaddr, fault_size);
+			}
+			const auto fault_ns = CommandScheduler::NowNs() - start;
+			UconfigReadbackProbe::current_fault = nullptr;
+			const bool after_ok = LibKernel::Memory::TryReadBacking(pair, after, sizeof(after));
+			std::fprintf(trace.file,
+			    "%" PRId64 ",%" PRIx64 ",%u,%" PRIx64 ",%" PRIx64 ",%d,%d,%d,%d,%d,"
+			    "%016" PRIx64 ",%" PRIu64 ",%" PRIx64 ",%" PRIx64 ","
+			    "%d,%08" PRIx32 ",%08" PRIx32 ",%d,%08" PRIx32 ",%08" PRIx32 ","
+			    "%c,%" PRIu64 ",%" PRIx64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ","
+			    "%016" PRIx64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRId64 ",%" PRId64 "\n",
+			    static_cast<int64_t>(unix_ms), table->address, table->pairs, fault_vaddr, pair,
+			    dword_dirty, pair_dirty, table_dirty, tracked, pending_image, writer.writer,
+			    writer.tick, writer.begin, writer.end, before_ok, before[0], before[1],
+			    after_ok, after[0], after[1], event.path, event.image_tick, event.window_begin,
+			    event.window_size, event.copy_bytes, event.copy_count, event.copy_writer,
+			    event.copy_writer_tick, event.wait_tick, event.known_before_wait, event.wait_ns,
+			    fault_ns);
+			if ((++trace.rows & 63u) == 0) std::fflush(trace.file);
+			return true;
+		}
+	}
 	// The access retries once the image write-backs over its page land.
 	if (WaitWriteBacks(fault_vaddr, fault_size)) {
 		return true;
@@ -421,6 +485,10 @@ bool RenderContext::WaitWriteBacks(uint64_t vaddr, uint64_t size) {
 	const auto tick = m_texture_cache.WriteBackTick(vaddr, size);
 	if (tick == 0) {
 		return false;
+	}
+	if (auto* event = UconfigReadbackProbe::current_fault;
+	    event != nullptr && event->address == vaddr) [[unlikely]] {
+		event->image_tick = tick;
 	}
 	KYTY_PROFILER_BLOCK("Readback: pending image publication");
 	// The GPU thread can fault inside a draw, so it submits without running deferred operations.

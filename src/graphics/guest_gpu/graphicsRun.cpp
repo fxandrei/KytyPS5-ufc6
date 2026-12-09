@@ -4,6 +4,7 @@
 #include "common/assert.h"
 #include "common/corePlacement.h"
 #include "common/debugCounters.h"
+#include "common/frameTrace.h"
 #include "common/logging/log.h"
 #include "common/profiler.h"
 #include "common/stringUtils.h"
@@ -107,7 +108,9 @@ void GuestGpu::ProcessCommands() {
 			m_commands.pop_front();
 			EXIT_IF(m_pending_commands.fetch_sub(1, std::memory_order_acq_rel) == 0);
 		}
+		Common::FrameTrace::Note(Common::FrameTrace::Event::CpCommandBegin);
 		command();
+		Common::FrameTrace::Note(Common::FrameTrace::Event::CpCommandEnd);
 	}
 }
 
@@ -161,7 +164,9 @@ void GuestGpu::SuspendPoint() {
 	EXIT_IF(IsGpuThread() || CommandScheduler::InDeferredOperation());
 	// Do not hold a queue lock while waiting: asynchronous work may be needed to
 	// process the preceding graphics frame. The first point returns immediately.
+	Common::FrameTrace::Note(Common::FrameTrace::Event::SuspendWaitBegin);
 	m_suspend_point_ready.acquire();
+	Common::FrameTrace::Note(Common::FrameTrace::Event::SuspendWaitEnd);
 	Submission submission;
 	submission.type = SubmissionType::SuspendPoint;
 	Enqueue(std::move(submission));
@@ -431,7 +436,8 @@ void CommandProcessor::WriteData(uint64_t dst, const uint32_t* src, uint32_t dw_
 	// A GDS destination is a 16-bit DWORD offset.
 	if (dst_sel == 6) {
 		for (uint32_t i = 0; i < dw_num; i++, dst += !write_one_address) {
-			m_renderer.GetBufferCache().FillBuffer((dst & 0xffffu) * 4u, 4u, src[i], true);
+			m_renderer.GetBufferCache().FillBuffer((dst & 0xffffu) * 4u, 4u, src[i], true,
+			                                       GetSubmitId());
 		}
 		return;
 	}
@@ -482,7 +488,8 @@ void CommandProcessor::GetLodStats(volatile uint32_t* dst, uint32_t size, bool r
 }
 
 void CommandProcessor::DmaData(uint8_t dst_sel, uint64_t dst_address_or_offset, uint8_t src_sel,
-                               uint64_t src_address_or_offset_or_immediate, uint32_t num_bytes) {
+                               uint64_t src_address_or_offset_or_immediate, uint32_t num_bytes,
+                               const char* packet) {
 	m_renderer.RequestBdaSync(); // DMA can update data read through a shader address.
 	if (num_bytes == 0) {
 		return;
@@ -510,7 +517,8 @@ void CommandProcessor::DmaData(uint8_t dst_sel, uint64_t dst_address_or_offset, 
 	if (src_sel == 2) {
 		buffer_cache.FillBuffer(
 		    dst_address_or_offset, num_bytes,
-		    static_cast<uint32_t>(src_address_or_offset_or_immediate & 0xffffffffu), dst_gds);
+		    static_cast<uint32_t>(src_address_or_offset_or_immediate & 0xffffffffu), dst_gds,
+		    GetSubmitId(), packet);
 		return;
 	}
 	bool src_gds = false;
@@ -521,12 +529,14 @@ void CommandProcessor::DmaData(uint8_t dst_sel, uint64_t dst_address_or_offset, 
 		EXIT("unsupported dmaData GDS-to-GDS copy\n");
 	}
 	buffer_cache.CopyBuffer(dst_address_or_offset, src_address_or_offset_or_immediate, num_bytes,
-	                        dst_gds, src_gds);
+	                        dst_gds, src_gds, GetSubmitId(), packet);
 }
 
 void GuestGpu::Enqueue(Submission submission) {
 	Common::LockGuard lock(m_queue_mutex);
 	EXIT_IF(!m_accepting);
+	Common::FrameTrace::Note(Common::FrameTrace::Event::GuestSubmit, submission.queue_id,
+	                         static_cast<uint64_t>(submission.type));
 	m_queues[submission.queue_id].push_back(std::move(submission));
 	m_submission_count++;
 	m_work_available.Signal();
@@ -545,6 +555,7 @@ void GuestGpu::ThreadRun(void* data) {
 	EXIT_IF(gpu == nullptr);
 	KYTY_PROFILER_THREAD("Thread_Gpu");
 	Common::ThreadSampler::StartForCurrentThread();
+	Common::FrameTrace::Initialize();
 	g_gpu_state = gpu;
 	if (const auto processor = Common::Thread::ReserveCoreForCurrentThread(); processor >= 0) {
 		Log::WriteToConsoleAndLog(fmt::format(
@@ -593,7 +604,9 @@ void GuestGpu::ThreadRun(void* data) {
 			while (gpu->m_commands.empty() && gpu->m_submission_count == 0 && !gpu->m_stopping) {
 				gpu->m_processing = false;
 				gpu->m_idle.Signal();
+				Common::FrameTrace::Note(Common::FrameTrace::Event::CpIdleBegin);
 				gpu->m_work_available.Wait(&gpu->m_queue_mutex);
+				Common::FrameTrace::Note(Common::FrameTrace::Event::CpIdleEnd);
 			}
 			if (gpu->m_stopping && gpu->m_commands.empty() && gpu->m_submission_count == 0) {
 				gpu->m_processing = false;
@@ -617,7 +630,9 @@ void GuestGpu::ThreadRun(void* data) {
 					gpu->m_processing = false;
 					// A wake that came before this wait must not be lost.
 					if (!std::exchange(gpu->m_wake_pending, false)) {
+						Common::FrameTrace::Note(Common::FrameTrace::Event::CpIdleBegin, 1);
 						gpu->m_work_available.WaitFor(&gpu->m_queue_mutex, 100);
+						Common::FrameTrace::Note(Common::FrameTrace::Event::CpIdleEnd, 1);
 					}
 					for (auto& queue: gpu->m_queues) {
 						if (!queue.empty()) {
@@ -644,7 +659,9 @@ void GuestGpu::ThreadRun(void* data) {
 			{
 				Common::DebugCounters::ScopedTimer busy(
 				    Common::DebugCounters::Counter::GpuThreadBusyNs);
+				Common::FrameTrace::Note(Common::FrameTrace::Event::CpCommandBegin);
 				command();
+				Common::FrameTrace::Note(Common::FrameTrace::Event::CpCommandEnd);
 			}
 
 			Common::LockGuard lock(gpu->m_queue_mutex);
@@ -658,7 +675,32 @@ void GuestGpu::ThreadRun(void* data) {
 		const bool complete = [&] {
 			Common::DebugCounters::ScopedTimer busy(
 			    Common::DebugCounters::Counter::GpuThreadBusyNs);
-			return gpu->Process(submission);
+			Common::FrameTrace::Note(Common::FrameTrace::Event::CpSubmitBegin, submission.queue_id,
+			                         static_cast<uint64_t>(submission.type));
+			// The slice's draws and dispatches (CP-thread counters, flushed when Process returns)
+			// go with its end: bit 0 complete, bits 8-31 draws, bits 32-55 dispatches.
+			const bool     traced     = Common::FrameTrace::Open();
+			const uint64_t draws      = traced ? Common::DebugCounters::Get(
+			                                         Common::DebugCounters::Counter::Draws)
+			                                   : 0;
+			const uint64_t dispatches = traced ? Common::DebugCounters::Get(
+			                                         Common::DebugCounters::Counter::Dispatches)
+			                                   : 0;
+			const bool done = gpu->Process(submission);
+			uint64_t   work = 0;
+			if (traced) {
+				const auto count = [](uint64_t now, uint64_t then) {
+					return std::min<uint64_t>(now >= then ? now - then : 0, 0xffffff);
+				};
+				work = count(Common::DebugCounters::Get(Common::DebugCounters::Counter::Draws), draws)
+				           << 8u |
+				       count(Common::DebugCounters::Get(Common::DebugCounters::Counter::Dispatches),
+				             dispatches)
+				           << 32u;
+			}
+			Common::FrameTrace::Note(Common::FrameTrace::Event::CpSubmitEnd, submission.queue_id,
+			                         (done ? 1 : 0) | work);
+			return done;
 		}();
 
 		Common::LockGuard lock(gpu->m_queue_mutex);
@@ -747,6 +789,8 @@ bool GuestGpu::ProcessTimed(Submission& submission) {
 		submission.started = true;
 		cp.SetSubmitId(++m_submit_id);
 	}
+	auto& scheduler = m_renderer.GetCommandScheduler();
+	scheduler.NoteGuestSlice(submission.queue_id, cp.GetSubmitId(), first_slice);
 
 	cp.BufferInit();
 	bool complete = true;
@@ -770,6 +814,7 @@ bool GuestGpu::ProcessTimed(Submission& submission) {
 			m_suspend_point_ready.release();
 			break;
 	}
+	scheduler.NoteGuestSliceEnd(complete);
 
 	return complete;
 }
@@ -1396,6 +1441,7 @@ void CommandProcessor::WaitFlipDone(const uint64_t* label) {
 
 	// Only this guest queue waits; independent compute and host command work can progress.
 	if (!m_renderer.GetVideoOut().IsSafeForRendering(label)) {
+		Common::FrameTrace::Note(Common::FrameTrace::Event::DisplayWait);
 		Common::DebugCounters::Add(Common::DebugCounters::Counter::FlipWaits);
 		SuspendPm4();
 	}
@@ -1442,7 +1488,8 @@ void CommandProcessor::ReleaseMem(uint32_t data_sel, uint32_t interrupt_selector
 		m_renderer.RequestBdaSync(reinterpret_cast<uint64_t>(address), sizeof(uint64_t));
 	}
 
-	// A label beside GPU-written bytes goes to the backing store, so they are not downloaded.
+	// A label beside GPU-written bytes goes to the backing store and, in command order, to the
+	// cached copy, so they are not downloaded.
 	// Other labels go through the guest mapping: its fault keeps a clean cached copy current and
 	// downloads GPU-written bytes under the label before the store.
 	// With A/B bit LABEL_IN_ORDER, a label over GPU-written bytes replaces them in command order
@@ -1459,14 +1506,47 @@ void CommandProcessor::ReleaseMem(uint32_t data_sel, uint32_t interrupt_selector
 			Common::DebugCounters::Add(dirty ? Counter::LabelWritesDirty
 			                                 : Counter::LabelWritesClean);
 		}
+		const bool notes = CommandScheduler::GdsStallNotesEnabled();
+		const auto note  = [&](BufferCache::LabelNote::Path path) {
+			if (notes) [[unlikely]] {
+				BufferCache::LabelNote label {.vaddr = vaddr, .size = size, .submit = GetSubmitId(),
+				                              .path = path};
+				std::memcpy(&label.value, value, std::min<uint64_t>(size, sizeof(label.value)));
+				buffers.NoteLabel(label);
+			}
+		};
 		if (dirty && Common::AbSwitch::Enabled(Common::AbSwitch::LABEL_IN_ORDER) &&
 		    buffers.WriteLabelInOrder(vaddr, value, size)) {
 			Common::DebugCounters::Add(Counter::LabelWritesInOrder);
+			note(BufferCache::LabelNote::Path::DirtyInOrder);
+			return;
+		}
+		// 2026-12-03: a label beside GPU-written bytes also replaces its bytes in the cached copy,
+		// in command order. The GPU can read the label after this packet: UFC 6 resets a GDS
+		// counter slot with one and restores GDS from it with DMA_DATA. Stored in guest memory
+		// only, the cached copy kept the slot's old bytes, and the restored counter became an
+		// indirect instance count in the millions. KYTY_LABEL_BESIDE_BACKING_ONLY=1 restores the
+		// guest-memory-only store for comparisons.
+		static const bool beside_backing_only = [] {
+			const char* env = std::getenv("KYTY_LABEL_BESIDE_BACKING_ONLY");
+			return env != nullptr && env[0] == '1';
+		}();
+		if (tracked && !dirty && !beside_backing_only) {
+			if (buffers.WriteLabelInOrder(vaddr, value, size)) {
+				note(BufferCache::LabelNote::Path::BesideInOrder);
+			} else {
+				// Its fault downloads the page's GPU-written bytes and makes the page CPU-written.
+				std::memcpy(address, value, size);
+				note(BufferCache::LabelNote::Path::Mapping);
+			}
 			return;
 		}
 		if (!tracked || dirty || m_renderer.GetTextureCache().HasPendingBackingPublish() ||
 		    !LibKernel::Memory::TryWriteBacking(vaddr, value, size)) {
 			std::memcpy(address, value, size);
+			note(BufferCache::LabelNote::Path::Mapping);
+		} else {
+			note(BufferCache::LabelNote::Path::BackingOnly);
 		}
 	};
 	// EndOfPipeData: kNone, kImmediate32b, kImmediate64b, kRefClk; 5 reads GDS.
@@ -1509,6 +1589,8 @@ void CommandProcessor::ReleaseMem(uint32_t data_sel, uint32_t interrupt_selector
 	// still wait on their write ticks, so the earlier wake-up cannot expose stale memory.
 	if (interrupt) {
 		if (Common::AbSwitch::Enabled(Common::AbSwitch::EOP_IRQ_AT_CP)) {
+			Common::FrameTrace::Note(Common::FrameTrace::Event::EopInterrupt,
+			                         static_cast<uint64_t>(m_interrupt_event_id), interrupt_context_id);
 			m_renderer.TriggerInterrupt(m_interrupt_event_id, interrupt_context_id);
 		} else {
 			GetScheduler().DeferPriorityOperation(
@@ -1606,6 +1688,9 @@ void CommandProcessor::TriggerEvent(uint32_t event_type, uint32_t event_index,
 }
 
 void CommandProcessor::Flip(int handle, int index, int flip_mode, int64_t flip_arg) {
+	if (BufferCache::CountTraceEnabled()) [[unlikely]] {
+		m_renderer.GetBufferCache().NoteTraceFlip();
+	}
 	if (DrawPassStats::Active()) [[unlikely]] {
 		DrawPassStats::NoteFlip();
 	}
@@ -1624,6 +1709,9 @@ void CommandProcessor::Flip(int handle, int index, int flip_mode, int64_t flip_a
 }
 
 void CommandProcessor::PrepareCpuFlip(uint64_t request_id) {
+	if (BufferCache::CountTraceEnabled()) [[unlikely]] {
+		m_renderer.GetBufferCache().NoteTraceFlip();
+	}
 	if (DrawPassStats::Active()) [[unlikely]] {
 		DrawPassStats::NoteFlip();
 	}

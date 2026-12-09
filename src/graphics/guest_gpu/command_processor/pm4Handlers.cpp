@@ -3,14 +3,18 @@
 #include "common/profiler.h"
 #include "graphics/guest_gpu/command_processor/commandProcessor.h"
 #include "graphics/guest_gpu/command_processor/pm4Dispatch.h"
+#include "graphics/guest_gpu/command_processor/uconfigReadbackProbe.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
+#include "kernel/memory.h"
 #include "libs/agc.h"
 
 #include <algorithm>
 #include <array>
 #include <atomic>
 #include <bit>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <string_view>
 #include <vector>
@@ -38,6 +42,17 @@ constexpr uint32_t RegisterSelectorMask = 0x70000000u;
 constexpr uint32_t NormalizeRegisterOffset(uint32_t raw_offset) {
 	return raw_offset & ~RegisterSelectorMask;
 }
+
+enum class UconfigCleanPair { Disabled, Read, Verify };
+
+// Read by default since 2026-12-07 (see KYTY_NARROW_ZERO_STRIDE_WRITE in descriptors.cpp);
+// KYTY_UCONFIG_CLEAN_PAIR=0 disables it, =verify checks every clean read.
+const auto g_uconfig_clean_pair = [] {
+	const char* value = std::getenv("KYTY_UCONFIG_CLEAN_PAIR");
+	if (value != nullptr && std::strcmp(value, "0") == 0) return UconfigCleanPair::Disabled;
+	if (value != nullptr && std::strcmp(value, "verify") == 0) return UconfigCleanPair::Verify;
+	return UconfigCleanPair::Read;
+}();
 
 } // namespace
 
@@ -670,7 +685,7 @@ KYTY_CP_OP_PARSER(CpOpCopyData) {
 		EXIT("unsupported 64-bit immediate copyData\n");
 	}
 
-	cp.DmaData(CopyDataDstToDma(dst_sel), dst, dma_src, src, num_bytes);
+	cp.DmaData(CopyDataDstToDma(dst_sel), dst, dma_src, src, num_bytes, "COPY_DATA");
 
 	return 5;
 }
@@ -691,7 +706,7 @@ KYTY_CP_OP_PARSER(CpOpDmaData) {
 	const uint8_t src_sel = static_cast<uint8_t>(
 	    ((control >> 29u) & 0x3u) | ((control2 >> 24u) & 0x4u) | ((control2 >> 25u) & 0x8u));
 
-	cp.DmaData(dst_sel, dst, src_sel, src, num_bytes);
+	cp.DmaData(dst_sel, dst, src_sel, src, num_bytes, "DMA_DATA");
 
 	return 6;
 }
@@ -1121,6 +1136,26 @@ KYTY_CP_OP_PARSER(CpOpIndirectUcRegs) {
 	}
 	if (indirect_buffer == nullptr) {
 		EXIT("indirect UC registers have null address, num_regs = %" PRIu32 "\n", indirect_num_dw);
+	}
+	const UconfigReadbackProbe::TableScope probe(reinterpret_cast<uint64_t>(indirect_buffer),
+	                                            indirect_num_dw);
+	std::array<uint32_t, 2> clean_pair;
+	if (g_uconfig_clean_pair != UconfigCleanPair::Disabled && indirect_num_dw == 1 &&
+	    LibKernel::Memory::TryReadGpuCleanBytes(reinterpret_cast<uint64_t>(indirect_buffer),
+	                                           clean_pair.data(), sizeof(clean_pair))) {
+		// Verify against the ordinary mapped path, including its page fault and wait.
+		if (g_uconfig_clean_pair == UconfigCleanPair::Verify &&
+		    (clean_pair[0] != indirect_buffer[0] || clean_pair[1] != indirect_buffer[1])) {
+			EXIT("UCONFIG clean pair differs at 0x%016" PRIx64 "\n",
+			     reinterpret_cast<uint64_t>(indirect_buffer));
+		}
+		indirect_buffer = clean_pair.data();
+		static thread_local uint64_t clean_hits = 0;
+		if (std::has_single_bit(++clean_hits)) {
+			std::printf("UCONFIG clean pair: %s hits=%" PRIu64 "\n",
+			            g_uconfig_clean_pair == UconfigCleanPair::Verify ? "verify" : "read",
+			            clean_hits);
+		}
 	}
 	for (uint32_t i = 0; i < indirect_num_dw; i++, indirect_buffer += 2) {
 		auto raw_cmd_offset = indirect_buffer[0];

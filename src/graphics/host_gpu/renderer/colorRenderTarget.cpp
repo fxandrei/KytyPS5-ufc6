@@ -47,6 +47,12 @@ void RenderExecutor::ResolveRenderColorTarget(CommandBuffer& buffer, RenderColor
 	const auto& hw = buffer.GetRegisters();
 
 	const auto& rt = hw.GetRenderTarget(rt_slot);
+	// KYTY_RESOLVE_MULTI=verify: the reuse a multi stamp would allow, checked below against the full
+	// lookup this mode always makes.
+	RenderColorInfo predicted;
+	const bool      verify_multi =
+	    ResolveCache::GetMultiMode() == ResolveCache::MultiMode::Verify && rt.base.addr != 0 &&
+	    m_context.GetResolveCache().PredictMultiColor(rt_slot, rt, exact_format, predicted);
 	// Prefer the upstream result: it also tracks guest clear-key windows and image ownership.
 	if (rt.base.addr != 0 &&
 	    (ignore_target_mask || render_target_mask_slot(hw.GetRenderTargetMask(), rt_slot) != 0) &&
@@ -290,6 +296,9 @@ void RenderExecutor::ResolveRenderColorTarget(CommandBuffer& buffer, RenderColor
 	BindRenderTarget(r.image_id);
 	remember(view.base_layer);
 	m_context.GetResolveCache().SetColor(rt_slot, rt, exact_format, r);
+	if (verify_multi) {
+		ResolveCache::NoteMultiVerify(predicted, r);
+	}
 }
 
 } // namespace Libs::Graphics

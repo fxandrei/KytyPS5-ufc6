@@ -102,6 +102,18 @@ public:
 	[[nodiscard]] uint32_t PendingBackingPublishes() const {
 		return m_pending_publishes.load(std::memory_order_acquire);
 	}
+	// KYTY_COUNT_TRACE: the registered images overlapping a range and their state.
+	struct ImageOverlapNote {
+		uint64_t address = 0;
+		uint64_t size    = 0;
+		uint32_t width = 0, height = 0, bytes_per_block = 0, format = 0, tile_mode = 0;
+		uint32_t levels = 0, layers = 0;
+		bool     gpu_modified = false, buffer_modified = false, cpu_dirty = false;
+		bool     tracked = false, safe = false, render_target = false, depth = false;
+	};
+	// Fills at most `capacity` notes and returns the number of overlapping images.
+	uint32_t DescribeImagesInRange(uint64_t address, uint64_t size, ImageOverlapNote* notes,
+	                               uint32_t capacity);
 
 	[[nodiscard]] bool IsMeta(uint64_t address);
 	[[nodiscard]] bool IsMetaCleared(uint64_t address, uint32_t slice);
@@ -291,6 +303,13 @@ private:
 
 	[[nodiscard]] bool DownloadImageMemory(ImageId id);
 	[[nodiscard]] bool DownloadQueuedImages();
+	// Frees GPU-written images whose contents are dead (see the definition); under m_lock.
+	struct DeadAliasStats {
+		uint64_t checks = 0;
+		uint64_t freed  = 0;
+		uint64_t bytes  = 0;
+	};
+	DeadAliasStats CollectDeadAliases(uint64_t tick);
 
 	GraphicContext&           m_graphics;
 	CommandScheduler&         m_scheduler;

@@ -31,8 +31,10 @@
 #include <fmt/format.h>
 #include <limits>
 #include <mutex>
+#include <map>
 #include <set>
 #include <span>
+#include <unordered_set>
 #include <tuple>
 #include <utility>
 #include <vulkan/vulkan_format_traits.hpp>
@@ -182,6 +184,79 @@ void TraceTextureRefresh(const ImageInfo& info, bool from_gpu) {
 	            from_gpu ? "gpu buffer write" : "cpu write", info.data.address, info.extent.width,
 	            info.extent.height, info.resources.layers, vk::to_string(info.pixel_format).c_str(),
 	            info.IsTiled() ? "tiled" : "linear", info.data.size / 1024);
+}
+
+// KYTY_VMA_HEAP_STATS=1 (diagnostic, 2026-12-07): every 5 s, "tex-refresh:" totals and the 12
+// largest "tex-refresh-group:" lines of the images InitializeImage filled from guest data: extent,
+// format, source (a GPU buffer write over the image, or CPU writes) and whether the image was new.
+// Menus and cutscenes at 4K refresh 8-11 GB/s (2026-12-07 runs); this names what is refreshed.
+void NoteTextureRefresh(const Image& image, bool from_gpu) {
+	static const bool enabled = [] {
+		const auto* setting = std::getenv("KYTY_VMA_HEAP_STATS");
+		return setting != nullptr && std::strcmp(setting, "1") == 0;
+	}();
+	if (!enabled) {
+		return;
+	}
+	struct Key {
+		uint32_t   width  = 0;
+		uint32_t   height = 0;
+		uint32_t   layers = 0;
+		vk::Format format = vk::Format::eUndefined;
+		bool       tiled  = false;
+		bool       gpu    = false;
+		bool       fresh  = false;
+		auto       operator<=>(const Key&) const = default;
+	};
+	struct Value {
+		uint64_t count = 0;
+		uint64_t bytes = 0;
+	};
+	static std::mutex                                   mutex;
+	static std::map<Key, Value>                         groups;
+	static std::unordered_set<uint64_t>                 seen;
+	static std::chrono::steady_clock::time_point        last = std::chrono::steady_clock::now();
+	std::scoped_lock                                    lock {mutex};
+	const bool fresh = seen.insert(image.serial).second;
+	auto&      value = groups[Key {image.info.extent.width, image.info.extent.height,
+                                image.info.resources.layers, image.info.pixel_format,
+                                image.info.IsTiled(), from_gpu, fresh}];
+	value.count++;
+	value.bytes += image.info.data.size;
+	const auto now = std::chrono::steady_clock::now();
+	if (now - last < std::chrono::seconds(5)) {
+		return;
+	}
+	const double seconds = std::chrono::duration<double>(now - last).count();
+	last                 = now;
+	uint64_t     totals[2][2] {}; // [gpu][fresh] bytes
+	uint64_t     count = 0;
+	std::vector<std::pair<Key, Value>> sorted(groups.begin(), groups.end());
+	for (const auto& [key, v]: sorted) {
+		totals[key.gpu ? 1 : 0][key.fresh ? 1 : 0] += v.bytes;
+		count += v.count;
+	}
+	std::sort(sorted.begin(), sorted.end(),
+	          [](const auto& a, const auto& b) { return a.second.bytes > b.second.bytes; });
+	const auto unix_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+	                         std::chrono::system_clock::now().time_since_epoch())
+	                         .count();
+	constexpr double MiB = 1024.0 * 1024.0;
+	std::printf("tex-refresh: unix_ms=%lld seconds=%.1f n=%llu gpu_new_mb=%.0f gpu_old_mb=%.0f "
+	            "cpu_new_mb=%.0f cpu_old_mb=%.0f\n",
+	            static_cast<long long>(unix_ms), seconds, static_cast<unsigned long long>(count),
+	            static_cast<double>(totals[1][1]) / MiB, static_cast<double>(totals[1][0]) / MiB,
+	            static_cast<double>(totals[0][1]) / MiB, static_cast<double>(totals[0][0]) / MiB);
+	for (size_t i = 0; i < sorted.size() && i < 12; i++) {
+		const auto& [key, v] = sorted[i];
+		std::printf("tex-refresh-group: unix_ms=%lld %ux%ux%u %s %s %s %s n=%llu mb=%.1f\n",
+		            static_cast<long long>(unix_ms), key.width, key.height, key.layers,
+		            vk::to_string(key.format).c_str(), key.tiled ? "tiled" : "linear",
+		            key.gpu ? "gpu" : "cpu", key.fresh ? "new" : "old",
+		            static_cast<unsigned long long>(v.count), static_cast<double>(v.bytes) / MiB);
+	}
+	std::fflush(stdout);
+	groups.clear();
 }
 
 } // namespace
@@ -679,7 +754,7 @@ void TextureCache::CopyImage(ImageId destination_id, ImageId source_id) {
 		m_scheduler.EndGpuMarker(marker, EmuMarkerName(kind, destination.info.data.size));
 	}
 	if (source.IsGpuModified()) {
-		destination.MarkGpuModified();
+		destination.MarkGpuModifiedByCopy();
 	}
 	destination.ClearBufferModified();
 }
@@ -703,7 +778,11 @@ void TextureCache::CopyStencil(ImageId destination_id, ImageId source_id) {
 	destination.CopyImage(source, true);
 	if (m_slot_images[source_stencil_id].IsGpuModified()) {
 		TrackImage(stencil_id);
-		CommitGpuWrite(m_slot_images[stencil_id]);
+		auto&      stencil = m_slot_images[stencil_id];
+		const auto seq     = stencil.gpu_write_seq;
+		CommitGpuWrite(stencil);
+		// The source plane's data, not a newer write (CollectDeadAliases).
+		stencil.gpu_write_seq = seq;
 	}
 }
 
@@ -721,7 +800,7 @@ void TextureCache::CopyImageMip(ImageId destination_id, ImageId source_id, uint3
 	}
 	destination.CopyMip(source, mip, layer);
 	if (source.IsGpuModified()) {
-		destination.MarkGpuModified();
+		destination.MarkGpuModifiedByCopy();
 	}
 }
 
@@ -887,8 +966,9 @@ bool Publish(TextureCache& cache, Image& image) {
 		return false;
 	}
 	// ObtainBuffer preserves padding and records ownership before the GPU-only transfer.
-	auto [buffer, offset] =
-	    cache.m_buffer_cache.ObtainBuffer(image.info.data.address, image.info.data.size, true);
+	static constexpr BufferWriteOrigin origin {.site = "bc-publish"};
+	auto [buffer, offset] = cache.m_buffer_cache.ObtainBuffer(
+	    image.info.data.address, image.info.data.size, true, false, {}, &origin);
 	cache.DownloadImage(image, *buffer, offset, image.info.data.size, image.info.resources.levels);
 	image.ClearGpuModified();
 	image.MarkBufferModified();
@@ -1162,6 +1242,7 @@ void TextureCache::InitializeImage(ImageId id) {
 		                                    : Common::DebugCounters::Counter::TextureRefreshesCpu,
 		                           image.info.data.size);
 		TraceTextureRefresh(image.info, from_gpu);
+		NoteTextureRefresh(image, from_gpu);
 		const auto scope  = m_scheduler.BeginGpuScope();
 		const auto marker = m_scheduler.BeginGpuMarker();
 		UploadImage(image, *source, source_offset);
@@ -1265,8 +1346,9 @@ void TextureCache::MaterializeColorClear(ImageId id, const ImageDesc& desc,
 				Common::DebugCounters::Add(Common::DebugCounters::Counter::ColorMetadataChecks);
 				InitializeImage(id);
 				const bool expand = desc.type != BindingType::VideoOut;
+				static constexpr BufferWriteOrigin origin {.site = "color-metadata-expand"};
 				const auto [buffer, offset] =
-				    m_buffer_cache.ObtainBuffer(viewed.address, viewed.size, expand);
+				    m_buffer_cache.ObtainBuffer(viewed.address, viewed.size, expand, false, {}, &origin);
 				const auto predicates = m_tiler.CheckColorClear(
 				    {buffer->Handle(), offset, viewed.size}, slice_size, count, keys, expand);
 				for (uint32_t slice = 0; slice < count && expand; slice++) {
@@ -1402,7 +1484,7 @@ void TextureCache::DetachStencilStorage(ImageId id) {
 	RefreshImage(id);
 	auto& scratch = StencilScratch();
 	plane.CopyImageWithBuffer(owner, scratch, m_tiler, true);
-	plane.MarkGpuModified();
+	plane.MarkGpuModifiedByCopy();
 	std::erase(owner.stencil_ids, id);
 	plane.depth_id = {};
 	plane.stencil_storage = false;
@@ -1493,7 +1575,7 @@ ImageId TextureCache::AssociateStencil(ImageId depth_id, GuestRange stencil) {
 			record.stencil_storage = true;
 			auto& scratch = StencilScratch();
 			depth.CopyImageWithBuffer(record, scratch, m_tiler, true);
-			depth.MarkGpuModified();
+			depth.MarkGpuModifiedByCopy();
 		}
 	}
 
@@ -1512,9 +1594,20 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_format) {
 		ForEachImageInRegion(desc.info.data.address, desc.info.data.size,
 		                     [&](ImageId id, Image&) { candidates.push_back(id); });
 		bool block_alias = false;
+		// KYTY_RESOLVE_MULTI: with no stencil plane record, depth image or block-compression alias of
+		// the request among several images, the loop's result is the last same-backing image in the
+		// range's order, so it cannot change while the image set stays the same (ResolveCache::Stamp).
+		bool multi_ok = candidates.size() > 1 &&
+		                (desc.type == BindingType::RenderTarget ||
+		                 (desc.type == BindingType::Texture && ResolveCache::MultiTextures())) &&
+		                ResolveCache::MultiStampAllowed();
 
 		for (const auto id: candidates) {
 			const auto& image = m_slot_images[id];
+			if (multi_ok && (image.depth_id || !image.stencil_ids.empty() || image.info.IsDepth() ||
+			                 BcAlias::Matches(desc.info, image.info))) {
+				multi_ok = false;
+			}
 			// Stencil descriptors name the associated plane; its depth owner supplies
 			// the native image and the canonical guest tiling.
 			if ((desc.type == BindingType::Texture || desc.type == BindingType::Storage) &&
@@ -1534,7 +1627,7 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_format) {
 				block_alias = true;
 			}
 		}
-		desc.stamp = m_resolve_cache.Stamp(desc.info, candidates.size(), result);
+		desc.stamp = m_resolve_cache.Stamp(desc.info, candidates.size(), result, multi_ok);
 
 		int32_t view_mip   = -1;
 		int32_t view_layer = -1;
@@ -2213,7 +2306,21 @@ bool BufferCache::SynchronizeBufferFromImage(Buffer& buffer, uint64_t vaddr, uin
 	}
 	// Read the tick after DownloadImage, whose staging copy can submit.
 	buffer.MarkGpuWrite(m_scheduler.CurrentTick());
-	RecordGpuWrite(image.info.data.address, copy_size);
+	if (!m_trace_events.empty()) [[unlikely]] {
+		// width:16 | height:16 | bytes per block:8 | tile mode:8 | levels:8 | format:8.
+		const auto& info = image.info;
+		NoteTraceEvent("image-sync", image.info.data.address, image.info.data.address + copy_size,
+		               vaddr,
+		               (uint64_t {info.extent.width} & 0xffffu) |
+		                   ((uint64_t {info.extent.height} & 0xffffu) << 16u) |
+		                   ((uint64_t {info.bytes_per_block} & 0xffu) << 32u) |
+		                   ((static_cast<uint64_t>(info.tile_mode) & 0xffu) << 40u) |
+		                   ((uint64_t {levels} & 0xffu) << 48u) |
+		                   ((static_cast<uint64_t>(info.guest_format) & 0xffu) << 56u),
+		               "read-at");
+	}
+	const BufferWriteOrigin origin {.site = "image-download", .input = image.info.data.address};
+	RecordGpuWrite(image.info.data.address, copy_size, buffer, &origin);
 	return true;
 }
 
@@ -2388,6 +2495,42 @@ bool TextureCache::CopyToImage(uint64_t address, uint64_t source, uint64_t size)
 	return true;
 }
 
+uint32_t TextureCache::DescribeImagesInRange(uint64_t address, uint64_t size,
+                                             ImageOverlapNote* notes, uint32_t capacity) {
+	if (!GuestRange {address, size}.Valid()) {
+		return 0;
+	}
+	std::scoped_lock lock {m_lock};
+	uint32_t         count = 0;
+	ForEachImageInRegion(address, size, [&](ImageId, Image& image) {
+		if (!image.Overlaps(address, size)) {
+			return;
+		}
+		if (count < capacity) {
+			const auto& info = image.info;
+			auto&       note = notes[count];
+			note.address         = info.data.address;
+			note.size            = info.data.size;
+			note.width           = info.extent.width;
+			note.height          = info.extent.height;
+			note.bytes_per_block = info.bytes_per_block;
+			note.format          = static_cast<uint32_t>(info.guest_format);
+			note.tile_mode       = static_cast<uint32_t>(info.tile_mode);
+			note.levels          = info.resources.levels;
+			note.layers          = info.resources.layers;
+			note.gpu_modified    = image.IsGpuModified();
+			note.buffer_modified = image.IsBufferModified();
+			note.cpu_dirty       = image.IsCpuDirty();
+			note.tracked         = image.IsTracked();
+			note.safe            = image.SafeToDownload();
+			note.render_target   = image.usage.render_target;
+			note.depth           = info.IsDepth();
+		}
+		count++;
+	});
+	return count;
+}
+
 void TextureCache::InvalidateMemory(uint64_t address, uint64_t size) {
 	std::scoped_lock lock {m_lock};
 	const auto       page_begin = Common::AlignDown(address, TRACKER_PAGE_SIZE);
@@ -2478,14 +2621,241 @@ void TextureCache::UnmapMemory(uint64_t address, uint64_t size) {
 	}
 }
 
+// Dead aliases (2026-12-07, on by default since runs 4k-7..4k-10; KYTY_TEX_GC_ALIAS=0 turns it off,
+// KYTY_TEX_GC_ALIAS=1,<age>,<recheck>,<checks> tunes it): a GPU-written image that nothing used for
+// <age> collector ticks (default 3), whose whole guest range is covered by images that took a GPU
+// write (render target, storage, not a copy) after its own last write, holds no live contents: the
+// newer writes own those bytes. It is freed without the download the
+// collector otherwise needs first, and which it only does under memory pressure. UFC 6 at native
+// 4K: dynamic resolution re-creates the frame-graph targets at each resolution step over the same
+// guest memory, and every step left a generation of written targets behind (censuses: 13-16.5 GB
+// of images unused for 2-16 ticks, VRAM near the budget, GPU stalled at ~100% use and ~115 W,
+// menus at 2-25 FPS). An image found not covered waits <recheck> ticks (default 32) before the
+// next check; at most <checks> coverage checks run per tick (default 64).
+TextureCache::DeadAliasStats TextureCache::CollectDeadAliases(uint64_t tick) {
+	static const std::array<uint64_t, 4> config = [] {
+		std::array<uint64_t, 4> v {1, 3, 32, 64};
+		if (const char* e = std::getenv("KYTY_TEX_GC_ALIAS"); e != nullptr) {
+			std::sscanf(e, "%llu%*c%llu%*c%llu%*c%llu", reinterpret_cast<unsigned long long*>(&v[0]),
+			            reinterpret_cast<unsigned long long*>(&v[1]),
+			            reinterpret_cast<unsigned long long*>(&v[2]),
+			            reinterpret_cast<unsigned long long*>(&v[3]));
+			std::printf("tex-gc: dead-alias collection %s, age %llu, recheck %llu, checks %llu\n",
+			            v[0] != 0 ? "on" : "off", static_cast<unsigned long long>(v[1]),
+			            static_cast<unsigned long long>(v[2]), static_cast<unsigned long long>(v[3]));
+		}
+		return v;
+	}();
+	DeadAliasStats stats;
+	const uint64_t age = std::max<uint64_t>(config[1], 1);
+	if (config[0] == 0 || tick < age) {
+		return stats;
+	}
+	std::vector<ImageId> candidates;
+	m_lru_cache.ForEachItemBelow(tick - age, [&](ImageId id) { candidates.push_back(id); });
+	std::vector<std::pair<uint64_t, uint64_t>> cover;
+	for (const auto id: candidates) {
+		if (stats.checks >= config[3]) {
+			break;
+		}
+		auto* owner = m_slot_images.try_get(id);
+		if (owner == nullptr || !owner->registered || owner->depth_id ||
+		    !owner->stencil_ids.empty() || owner->info.HasStencil() || !owner->SafeToDownload() ||
+		    owner->binding.is_bound || owner->binding.is_target ||
+		    owner->heap_refs.load(std::memory_order_relaxed) != 0u ||
+		    owner->tick_accessed_last + age > tick ||
+		    (owner->alias_check_tick != 0 && owner->alias_check_tick + config[2] > tick)) {
+			continue;
+		}
+		owner->alias_check_tick = tick;
+		stats.checks++;
+		const uint64_t begin = owner->info.data.address;
+		const uint64_t end   = owner->info.data.End();
+		const uint64_t seq   = owner->gpu_write_seq;
+		cover.clear();
+		ForEachImageInRegion(begin, end - begin, [&](ImageId other_id, Image& other) {
+			if (other_id != id && other.registered && other.gpu_write_seq > seq) {
+				cover.emplace_back(std::max(begin, other.info.data.address),
+				                   std::min(end, other.info.data.End()));
+			}
+		});
+		std::sort(cover.begin(), cover.end());
+		uint64_t covered = begin;
+		for (const auto& [from, to]: cover) {
+			if (from > covered) {
+				break;
+			}
+			covered = std::max(covered, to);
+		}
+		if (covered < end) {
+			continue;
+		}
+		stats.freed++;
+		stats.bytes += owner->info.data.size;
+		FreeImage(id);
+		Common::DebugCounters::Add(Common::DebugCounters::Counter::TextureEvictions);
+	}
+	return stats;
+}
+
 void TextureCache::RunGarbageCollector() {
 	std::scoped_lock lock {m_lock};
 	const uint64_t   tick = m_gc_tick++;
 	if (m_graphics.CanReportMemoryUsage()) {
 		m_total_used_memory = m_graphics.GetDeviceMemoryUsage();
 	}
+	// KYTY_VMA_HEAP_STATS=1 (diagnostic, 2026-12-07): once a second, "tex-gc:" with the device
+	// usage the collector saw, its thresholds, and the evictions since the previous line. GC ticks
+	// run on the GPU thread only.
+	static struct {
+		uint64_t                              ticks         = 0;
+		uint64_t                              pressured     = 0;
+		uint64_t                              critical      = 0;
+		uint64_t                              evicted       = 0;
+		uint64_t                              evicted_bytes = 0;
+		uint64_t                              downloaded    = 0;
+		uint64_t                              alias_checks  = 0;
+		uint64_t                              alias_freed   = 0;
+		uint64_t                              alias_bytes   = 0;
+		std::chrono::steady_clock::time_point last {};
+	} gc_stats;
+	static const bool gc_trace = [] {
+		const auto* setting = std::getenv("KYTY_VMA_HEAP_STATS");
+		return setting != nullptr && std::strcmp(setting, "1") == 0;
+	}();
+	if (gc_trace) {
+		gc_stats.ticks++;
+		gc_stats.pressured += m_total_used_memory >= m_pressure_gc_memory ? 1 : 0;
+		gc_stats.critical += m_total_used_memory >= m_critical_gc_memory ? 1 : 0;
+		const auto now = std::chrono::steady_clock::now();
+		if (now - gc_stats.last >= std::chrono::seconds(1)) {
+			const auto unix_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+			                         std::chrono::system_clock::now().time_since_epoch())
+			                         .count();
+			std::printf("tex-gc: unix_ms=%lld used=%llu trigger=%llu pressure=%llu critical=%llu "
+			            "ticks=%llu pressured_ticks=%llu critical_ticks=%llu evicted=%llu "
+			            "evicted_bytes=%llu downloaded=%llu alias_checks=%llu alias_freed=%llu "
+			            "alias_bytes=%llu\n",
+			            static_cast<long long>(unix_ms),
+			            static_cast<unsigned long long>(m_total_used_memory),
+			            static_cast<unsigned long long>(m_trigger_gc_memory),
+			            static_cast<unsigned long long>(m_pressure_gc_memory),
+			            static_cast<unsigned long long>(m_critical_gc_memory),
+			            static_cast<unsigned long long>(gc_stats.ticks),
+			            static_cast<unsigned long long>(gc_stats.pressured),
+			            static_cast<unsigned long long>(gc_stats.critical),
+			            static_cast<unsigned long long>(gc_stats.evicted),
+			            static_cast<unsigned long long>(gc_stats.evicted_bytes),
+			            static_cast<unsigned long long>(gc_stats.downloaded),
+			            static_cast<unsigned long long>(gc_stats.alias_checks),
+			            static_cast<unsigned long long>(gc_stats.alias_freed),
+			            static_cast<unsigned long long>(gc_stats.alias_bytes));
+			// Image census (same switch): every 5 s above the trigger, registered images by ticks since
+			// their last use, GPU writes, render-target use, heap residency and aliasing (guest range
+			// overlaps another registered image: frame-graph transients share guest memory, native
+			// images do not), then the 12 largest native shape/format groups. Bytes = VMA sizes.
+			static std::chrono::steady_clock::time_point last_census {};
+			if (m_total_used_memory >= m_trigger_gc_memory &&
+			    now - last_census >= std::chrono::seconds(5)) {
+				last_census = now;
+				struct Entry {
+					uint64_t   address = 0, end = 0, bytes = 0, age = 0;
+					bool       gpu = false, rt = false, heap = false;
+					vk::Format format = vk::Format::eUndefined;
+					uint32_t   w = 0, h = 0, d = 0, layers = 0, levels = 0, samples = 0;
+				};
+				std::vector<Entry> entries;
+				m_slot_images.ForEach([&](ImageId, const Image& image) {
+					if (!image.registered || image.backing.allocation == nullptr) {
+						return;
+					}
+					VmaAllocationInfo allocation {};
+					vmaGetAllocationInfo(m_graphics.allocator, image.backing.allocation, &allocation);
+					entries.push_back({image.info.data.address, image.info.data.End(), allocation.size,
+					                   m_gc_tick - std::min(m_gc_tick, image.tick_accessed_last),
+					                   image.IsGpuModified(), image.usage.render_target,
+					                   image.heap_refs.load(std::memory_order_relaxed) != 0u,
+					                   image.backing.format, image.backing.extent.width,
+					                   image.backing.extent.height, image.backing.extent.depth,
+					                   image.backing.layers, image.backing.mip_levels,
+					                   image.backing.samples});
+				});
+				std::sort(entries.begin(), entries.end(),
+				          [](const Entry& a, const Entry& b) { return a.address < b.address; });
+				uint64_t total = 0, recent = 0, mid = 0, old = 0, gpu = 0, rt = 0, heap = 0, alias = 0,
+				         alias_n = 0, max_end = 0;
+				using GroupKey = std::tuple<uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t,
+				                            uint32_t>;
+				// count, bytes, used in the last tick, GPU-modified, aliased
+				std::map<GroupKey, std::array<uint64_t, 5>> groups;
+				for (size_t i = 0; i < entries.size(); ++i) {
+					const auto& e       = entries[i];
+					const bool  aliased = e.address < max_end ||
+					                     (i + 1 < entries.size() && entries[i + 1].address < e.end);
+					max_end = std::max(max_end, e.end);
+					total += e.bytes;
+					(e.age <= 1 ? recent : e.age <= 16 ? mid : old) += e.bytes;
+					gpu += e.gpu ? e.bytes : 0;
+					rt += e.rt ? e.bytes : 0;
+					heap += e.heap ? e.bytes : 0;
+					if (aliased) {
+						alias += e.bytes;
+						alias_n++;
+					}
+					auto& g = groups[{e.w, e.h, e.d, e.layers, e.levels, static_cast<uint32_t>(e.format),
+					                  e.samples}];
+					g[0]++;
+					g[1] += e.bytes;
+					g[2] += e.age <= 1 ? 1 : 0;
+					g[3] += e.gpu ? 1 : 0;
+					g[4] += aliased ? 1 : 0;
+				}
+				std::printf("tex-census: unix_ms=%lld images=%zu bytes=%llu age0_1=%llu age2_16=%llu "
+				            "age17p=%llu gpu=%llu rt=%llu heap=%llu alias=%llu alias_n=%llu\n",
+				            static_cast<long long>(unix_ms), entries.size(),
+				            static_cast<unsigned long long>(total),
+				            static_cast<unsigned long long>(recent),
+				            static_cast<unsigned long long>(mid), static_cast<unsigned long long>(old),
+				            static_cast<unsigned long long>(gpu), static_cast<unsigned long long>(rt),
+				            static_cast<unsigned long long>(heap),
+				            static_cast<unsigned long long>(alias),
+				            static_cast<unsigned long long>(alias_n));
+				std::vector<std::pair<uint64_t, const std::pair<const GroupKey, std::array<uint64_t, 5>>*>>
+				    top;
+				top.reserve(groups.size());
+				for (const auto& group: groups) {
+					top.emplace_back(group.second[1], &group);
+				}
+				std::sort(top.begin(), top.end(),
+				          [](const auto& a, const auto& b) { return a.first > b.first; });
+				for (size_t i = 0; i < std::min<size_t>(top.size(), 12); ++i) {
+					const auto& [key, g] = *top[i].second;
+					const auto [w, h, d, layers, levels, format, samples] = key;
+					std::printf("tex-census-group: unix_ms=%lld %ux%ux%u l%u m%u s%u %s n=%llu bytes=%llu "
+					            "recent=%llu gpu=%llu alias=%llu\n",
+					            static_cast<long long>(unix_ms), w, h, d, layers, levels, samples,
+					            vk::to_string(static_cast<vk::Format>(format)).c_str(),
+					            static_cast<unsigned long long>(g[0]),
+					            static_cast<unsigned long long>(g[1]),
+					            static_cast<unsigned long long>(g[2]),
+					            static_cast<unsigned long long>(g[3]),
+					            static_cast<unsigned long long>(g[4]));
+				}
+			}
+			std::fflush(stdout);
+			const auto keep_last = now;
+			gc_stats             = {};
+			gc_stats.last        = keep_last;
+		}
+	}
 	if (m_total_used_memory < m_trigger_gc_memory) {
 		return;
+	}
+	{
+		const auto dead = CollectDeadAliases(tick);
+		gc_stats.alias_checks += dead.checks;
+		gc_stats.alias_freed += dead.freed;
+		gc_stats.alias_bytes += dead.bytes;
 	}
 	const auto collect = [&](bool allow_aggressive) {
 		bool     pressured  = m_total_used_memory >= m_pressure_gc_memory;
@@ -2536,6 +2906,9 @@ void TextureCache::RunGarbageCollector() {
 				continue;
 			}
 			--deletions;
+			gc_stats.evicted++;
+			gc_stats.evicted_bytes += owner->info.data.size;
+			gc_stats.downloaded += owner->SafeToDownload() ? 1 : 0;
 			FreeImage(id);
 			Common::DebugCounters::Add(Common::DebugCounters::Counter::TextureEvictions);
 			if (m_total_used_memory < m_critical_gc_memory && aggressive) {

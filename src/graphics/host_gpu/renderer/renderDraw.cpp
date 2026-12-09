@@ -54,6 +54,44 @@
 
 namespace Libs::Graphics {
 
+namespace {
+
+// KYTY_GPU_MARKERS (diagnostic, 2026-12-07): GPU time of what a draw packet records before the
+// draw's own timer (texture refreshes, buffer syncs, barriers) as "prep draw", or of the whole
+// packet when an emulated operation replaces the draw ("emu: draw-op <kind>"). Draw packets run on
+// the GPU thread only. Without KYTY_GPU_MARKERS BeginGpuMarker returns UINT32_MAX and nothing is
+// recorded.
+thread_local uint32_t g_draw_prep_marker = UINT32_MAX;
+
+class DrawPrepMarker final {
+public:
+	explicit DrawPrepMarker(CommandScheduler& scheduler): m_scheduler(scheduler) {
+		g_draw_prep_marker = scheduler.BeginGpuMarker();
+	}
+	~DrawPrepMarker() {
+		if (g_draw_prep_marker != UINT32_MAX) {
+			m_scheduler.EndGpuMarker(g_draw_prep_marker, name);
+			g_draw_prep_marker = UINT32_MAX;
+		}
+	}
+	DrawPrepMarker(const DrawPrepMarker&)            = delete;
+	DrawPrepMarker& operator=(const DrawPrepMarker&) = delete;
+
+	const char* name = "emu: draw-op skipped";
+
+private:
+	CommandScheduler& m_scheduler;
+};
+
+void EndDrawPrepMarker(CommandScheduler& scheduler) {
+	if (g_draw_prep_marker != UINT32_MAX) {
+		scheduler.EndGpuMarker(g_draw_prep_marker, "prep draw");
+		g_draw_prep_marker = UINT32_MAX;
+	}
+}
+
+} // namespace
+
 std::pair<int32_t, uint32_t> ResolveDrawOffsets(uint32_t                     index_offset,
                                                 const ShaderVertexInputInfo& vs_input_info) {
 	auto     vertex_offset   = static_cast<int32_t>(index_offset);
@@ -1973,7 +2011,19 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 		                        buffer.GetRegisters().GetUserClipPlanes().data());
 	}
 
-	auto& dynamic_state = m_context.GetCommandScheduler().GetDynamicState();
+	auto& scheduler = m_context.GetCommandScheduler();
+	if (GpuIndirectWordProbeEnabled() && args_buffer.first != nullptr && !draw.indexed &&
+	    !mesh_active && emit.indirect.count == 1 && state.ps_active &&
+	    state.vertex_info[0].stage.module->info.shader_hash == 0x6cf368fec9358330 &&
+	    state.ps_input_info.stage.module->info.shader_hash == 0xbb1bf93ed5ae4fbe &&
+	    scheduler.ReserveBufferWordProbes(1)) [[unlikely]] {
+		constexpr auto instance_count = offsetof(vk::DrawIndirectCommand, instanceCount);
+		scheduler.ProbeIndirectWord(args_buffer.first->Handle(), args_buffer.second + instance_count,
+		                            emit.indirect.address + instance_count, "draw-before");
+		GuestFlushBarrier(vk_buffer);
+	}
+
+	auto& dynamic_state = scheduler.GetDynamicState();
 	// A draw that took the previous draw's targets, with the same last pre-rasterization stage and
 	// no command since that could have changed a context register, would record the same values:
 	// working them out (sixteen viewports and scissors, a dozen other values) was 3% of the GPU
@@ -2039,7 +2089,7 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 	}
 	auto&         occlusion_queries = m_context.GetOcclusionQueries();
 	const int32_t occlusion_query   = occlusion_queries.Begin(vk_buffer);
-	auto&         scheduler         = m_context.GetCommandScheduler();
+	EndDrawPrepMarker(scheduler);
 	const auto    gpu_timer         = scheduler.BeginGpuShaderTimer();
 	const auto    label             = [&] {
         const auto& shaders = buffer.GetShaders();
@@ -2067,11 +2117,14 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 	if (CommandScheduler::HangDiagEnabled()) [[unlikely]] {
 		const auto* ps       = state.ps_active ? state.ps_input_info.stage.module : nullptr;
 		const bool  indirect = args_buffer.first != nullptr && !mesh_task;
+		const bool  copy_notes = indirect && !mesh_active && !draw.indexed &&
+		                         emit.indirect.count == 1 && CommandScheduler::IndirectCopyNotesEnabled();
 		scheduler.NoteHangWork('D', state.vertex_info[0].stage.module->info.shader_hash,
 		                       ps != nullptr ? ps->info.shader_hash : 0, rendering.width,
 		                       rendering.height, indirect ? 0u : draw.index_count,
 		                       indirect ? args_buffer.first : nullptr,
-		                       indirect ? args_buffer.second : 0, draw.indexed, indirect);
+		                       indirect ? args_buffer.second : 0, draw.indexed, indirect,
+		                       copy_notes ? emit.indirect.address : 0);
 	}
 	if (mesh_task) {
 		vk_buffer.drawMeshTasksEXT(emit.indirect.count, 1, 1);
@@ -2154,6 +2207,7 @@ bool RenderExecutor::DrawIndex(uint64_t submit_id, CommandBuffer& buffer,
 	                    reinterpret_cast<uint64_t>(args.index_addr));
 
 	Common::LockGuard lock(m_context.GetMutex());
+	DrawPrepMarker    prep_marker {m_context.GetCommandScheduler()};
 	Common::AbSwitch::DelayProbe();
 	// A chained compute dispatch's barrier belongs before anything this draw records (AbSwitch
 	// COMPUTE_CHAIN; the draw reads what the dispatch wrote).
@@ -2163,8 +2217,12 @@ bool RenderExecutor::DrawIndex(uint64_t submit_id, CommandBuffer& buffer,
 		return true;
 	}
 
-	if (ConsumeMetadataColorOperation(buffer) || DepthStencilCopy(buffer) ||
-	    ResolveColorTargets(buffer)) {
+	if (const char* op = ConsumeMetadataColorOperation(buffer) ? "emu: draw-op metadata-color"
+	                     : DepthStencilCopy(buffer)            ? "emu: draw-op depth-stencil-copy"
+	                     : ResolveColorTargets(buffer)         ? "emu: draw-op resolve"
+	                                                           : nullptr;
+	    op != nullptr) {
+		prep_marker.name = op;
 		ResetBindings();
 		return true;
 	}
@@ -2259,6 +2317,7 @@ bool RenderExecutor::DrawAuto(uint64_t submit_id, CommandBuffer& buffer, const D
 	                    args.first_instance);
 
 	Common::LockGuard lock(m_context.GetMutex());
+	DrawPrepMarker    prep_marker {m_context.GetCommandScheduler()};
 	Common::AbSwitch::DelayProbe();
 	// A chained compute dispatch's barrier belongs before anything this draw records.
 	m_context.GetCommandScheduler().FlushDeferredShaderAccessBarrier(
@@ -2267,8 +2326,12 @@ bool RenderExecutor::DrawAuto(uint64_t submit_id, CommandBuffer& buffer, const D
 		return true;
 	}
 
-	if (ConsumeMetadataColorOperation(buffer) || DepthStencilCopy(buffer) ||
-	    ResolveColorTargets(buffer)) {
+	if (const char* op = ConsumeMetadataColorOperation(buffer) ? "emu: draw-op metadata-color"
+	                     : DepthStencilCopy(buffer)            ? "emu: draw-op depth-stencil-copy"
+	                     : ResolveColorTargets(buffer)         ? "emu: draw-op resolve"
+	                                                           : nullptr;
+	    op != nullptr) {
+		prep_marker.name = op;
 		ResetBindings();
 		return true;
 	}

@@ -30,6 +30,11 @@
 #endif
 
 namespace Libs::Graphics {
+
+// KYTY_BDA_STATS=1 (diagnostic): protection syscalls of the page tracker, printed by
+// BufferCache::SynchronizeBda once a second.
+std::atomic<uint64_t> g_page_protect_calls {0};
+std::atomic<uint64_t> g_page_protect_bytes {0};
 namespace {
 
 constexpr uint64_t PAGE_SIZE    = TRACKER_PAGE_SIZE;
@@ -188,6 +193,8 @@ struct PageManager::Impl {
 	}
 
 	void Protect(uint64_t vaddr, uint64_t size, Common::VirtualMemory::Mode mode) noexcept {
+		g_page_protect_calls.fetch_add(1, std::memory_order_relaxed);
+		g_page_protect_bytes.fetch_add(size, std::memory_order_relaxed);
 		if (!Libs::LibKernel::Memory::ProtectGuestHostMemory(vaddr, size, mode)) {
 			Fatal("address-space protection failed at 0x%016" PRIx64 ", mode=0x%08" PRIx32, vaddr,
 			      static_cast<uint32_t>(mode));

@@ -1,3 +1,395 @@
+CURRENT RESUME - 2026-12-09 22:15 - FIGHT FRAME TRACE: THE CP THREAD IS THE BOTTLENECK AT 4K
+Claude Opus 5.5 session after a reboot. New diagnostic KYTY_FRAME_TRACE (src/common/frameTrace.h/.cpp + hooks;
+exe 121760FC = A5D5C59F source + trace; uncommitted, not deployed). Run 25 (4K fight, diagnostic): the CP thread
+spends 91.7% of each frame processing guest queue 0 (46 command buffers per frame, none blocked), GPU waits 3.6%,
+idle 1.4%; GPU busy ~14.5 of 20.6 ms. FPS = 1000 / CP time per frame; 60 FPS needs ~10-15% less CP work. The
+earlier GPU-latency-chain hypothesis (F18) is refuted for the fight. Device losses (nvlddmkm 153) at boot/arena
+transitions in 7 of 25 4K runs, not attributed; runs 25/26 carry KYTY_HANG_DIAG=1 to capture one. Repos checked:
+no new fork commits since Nov 24 except todojuegos (DS/Wolverine only); upstream d3e325159 is 79 commits ahead
+(review by subagent). Four read-only subagent reports: D:/Projects/kyty-dev/handoff/2026-12-07/4k/agents/.
+Detail: D:/Projects/kyty-dev/handoff/2026-12-07/4k/HANDOFF.txt (section 2026-12-09 22:15).
+CURRENT RESUME - 2026-12-07 01:45 - PAUSED BY THE USER; ENVIRONMENT CONTROLS PARTLY DONE
+User: "Continua sa analizezi tu totul", then "oprestete putin" (pause) at 01:41. Nothing is running.
+Exe 2E0D21DC unchanged, no code change, no deploy. Details: D:/Projects/kyty-dev/handoff/2026-12-07/razer/RESULT.md
+- Razer Synapse (RazerAppEngine 4.0.683) now uses 1.2-1.4 CPUs, causes ~500k demand-zero page faults/s
+  (~2 GiB/s of zeroed pages) and its renderer leaks (3.5 GB private, +74 MB/min). Load grows with uptime.
+- Same protocol as Dec 5, Razer running: 6.84-6.90 ms per 1000 draws (42.8/46.8 FPS) vs 5.97 on Nov 25 evening.
+  Own synthetic loads: +500k faults/s -> +4% per draw; +1 CPU pure compute -> +6% (n = 1 each).
+- Closing Synapse and the GLCache junction/RunOnce change were refused by the auto-mode permission classifier;
+  not done. Kyty's GLCache was copied back to C: (warm). The RunOnce script will move it away again at next logon.
+- New untested hypothesis: the emulator window was covered and in the background in all of today's (and possibly
+  Dec 5's) runs; Windows 11 may throttle it (EcoQoS). Prepared test: run-load.ps1 -Sequence hiqos,on,hiqos.
+- Correction: a PGO refresh was already tested on Nov 19 (neutral, not adopted); it is not a lever.
+Next (needs the user): quit Synapse from the tray for a direct on/off control; decide on the NVIDIA cache
+(prepared admin script 2026-12-07/nvidia/install-boot-move.ps1, one reboot); then the hiqos test.
+CURRENT RESUME - 2026-12-05 15:55 - NO CODE REGRESSION; FPS DROP IS THE ENVIRONMENT
+Same-session A-B-B-A, exact Nov 25 quiet protocol, 1080p Apex, same store payload:
+A2FABF3C 42.93 FPS vs current 2E0D21DC 44.37 FPS (+3.4%). The same A2FABF3C made
+52.5-52.8 FPS on Nov 25 evening. Work per frame and GPU time are identical; all
+Kyty threads take ~39% longer per frame today. RazerAppEngine (Synapse) burns
+~1.2 logical CPUs constantly (70% of the idle background load). The hypervisor
+is active on all days (constant). The user's NVIDIA cache move to D: never
+completed: the logon RunOnce script fails on locked DXCache files and moves the
+unlocked caches away at each logon, so the first run after a logon is cold.
+2E0D21DC restored in _Build/windows-pgo and verified. No code change, no deploy.
+Details: D:/Projects/kyty-dev/handoff/2026-12-05/abba/RESULT.md, perf-regression.md,
+nvidia-cache-move.md. Next: Razer-off control and cache fix need the user's decision.
+
+CURRENT RESUME - 2026-12-05 15:20 - T3 CLEAN WITH 6 RESTARTS; FPS REGRESSION UNDER REVIEW
+T2's replay freeze followed multi-second cold pipeline compiles. The game's own
+Frostbite watchdog printed 4 "GPU Stopped Working" breadcrumb reports. Prewarm
+took 36.6 s vs 0.9 s because %LOCALAPPDATA%/NVIDIA/GLCache had been emptied
+(cause unknown).
+T3 (count-trace-150225, same exe 2E0D21DC, cache warmed by T2, longer harness
+gates): exit 0, KO replay normal, six live replay restarts, no device loss,
+P/Z/O 0, no large words. Family A still not reproduced.
+The user reports Apex combat used to exceed 50 FPS. Offline: the Dec 3 quiet
+B938930F run, with exactly the Nov 25 OFF environment, made 38.9 FPS vs 51.6
+for A2FABF3C. That is about 30% more CP-thread time per frame for the same
+work. New diagnostics are gated. Suspects: the stale Oct 30 PGO profile, or
+system state. Next: same-session ABBA of A2FABF3C vs 2E0D21DC, diagnostics off
+(needs user consent).
+Details: D:/Projects/kyty-dev/handoff/2026-12-05/{t2,t3}/RESULT.md, perf-regression.md.
+
+CURRENT RESUME - 2026-12-05 15:00 - T2 DONE: NO LOSS, AUTO REPLAY FROZE AFTER KO
+Claude session (Codex limit). Run count-trace-135643, exe 2E0D21DC, warm seeds,
+1080p: exit 0 at 908 s, no device loss, 30,176 hair reports, P/Z/O 0, no large
+count word, A 2 (pre-combat ordered merges). Family A not reproduced (still open).
+New: KO at 14:01:51 (R1 2:22). After the UFC wipe the automatic replay showed
+one clinch pose until the end of the run, with the crowd animating, the
+fighters static and periodic flash or black cuts. No results popup appeared,
+so no restart input was sent (restart.err: Could not confirm phase
+statistics). December 4 with the same exe reached the popup 42 s after its KO.
+Cause unknown (hypotheses in RESULT.md). Right-edge pixel column corrupt on flash/black frames.
+Harness: 160 s observer/watcher gate lost to the 161 s macro; raise it first.
+No code, build, deploy or push. Next live run needs user consent.
+Details: D:/Projects/kyty-dev/handoff/2026-12-05/t2/RESULT.md.
+
+CURRENT RESUME - 2026-12-05 13:56 - CLAUDE HANDOFF, LIVE REPEAT STARTED
+Read D:/Projects/kyty-dev/handoff/2026-12-05/RESUME-CLAUDE.md first.
+The single approved trace launched with 11.305 GiB free RAM. Its profile is
+count-trace-135643 and its run directory starts 20261205-135646. The handoff
+has the full paths, observer commands, evidence and interpretation rules.
+
+CURRENT RESUME - 2026-12-05 - T2 LIVE REPEAT AUTHORIZED
+The user approved one 900-second trace repeat and selected GPT-6.2-Astra High.
+Check D:/Projects/kyty-dev/handoff/2026-12-05/t2/status.json and the current
+count-trace/live.json before launching. The 11 GiB start threshold and the
+1.5 GiB runtime guard apply. Preflight samples are in t2/preflight.csv.
+For the earlier count-trace-183320 run, t2/audit-joins.py checked 290,084
+word-zero before samples with a subsequent dispatch report. All joined to
+one next tick and the correct guest range. No large sample occurred. This
+checks the historical trace analysis. Family A is still open.
+
+CURRENT RESUME - 2026-12-05 13:09 - REPLAY HUD DETECTION VERIFIED OFFLINE
+Primary entry point: D:/Projects/kyty-dev/handoff/2026-12-04/RESUME-CODEX.txt.
+T1 is complete. count-writer/restart-notes.ps1 now recognizes EXIT / RESTART
+REPLAY over the dark cage and the bright mat, and waits through black camera
+transitions even when the controls remain visible. The production matcher
+passed all 48 saved captures (9 replay, 39 controls). It recognizes the
+18:38:19 frame inside the original first restart window. An actual restart
+with the edited script still needs T2. The trace launcher uses this exact file.
+No new game run or emulator build for T1. T2 requires user consent and at
+least 11 GiB free RAM. For the live phase use GPT-6.2-Astra High. Full
+results: D:/Projects/kyty-dev/handoff/2026-12-05/replay-detection/verification.json.
+
+CURRENT RESUME - 2026-12-04 19:06 - COUNT TRACE RUN: NO REPRODUCTION, BAD BYTES ARE SEGMENT DATA
+Claude session. Live run count-trace-183320 with build 2E0D21DC (HEAD 598512b70 plus
+tested-source.patch D857EB3C; tree verified back to that state), 1080p, warm seed, default mask.
+909 s, exit 0 at the harness limit, KO at 18:37:49 then about 10 min of replay: Family A
+did NOT reproduce. No deploy, push or fix.
+Trace facts (28,950 hair dispatches): the table is zeroed on the GPU (1bc3/f4d6 shader, or
+gpu-fill(0) from the compute-fill optimization); 2 CPU-path clears were fully uploaded (P = 0);
+Z = 0; the only A flags are 3 barrier-ordered buffer merges; GPU word probe max 2,872. Only 48
+depth image syncs (stencil-address reads, before the fight) and 14 bc-publish: no colour image
+reached a buffer during combat, KO or replay.
+Offline correction: the KO run's bad count bytes share exact 64-byte runs (40 of 312 anchors)
+with the same dispatch's segment buffer (slot 6, writer 9ad619ecb118aaaf) and have its half4
+w = 1.0 record layout. They are most likely stale hair segment records from an earlier use of
+the same memory, not render-target colour as recorded earlier today.
+Code review: merges keep descriptors valid (ObtainBuffer re-finds), every storage-writing
+dispatch has a full hazard barrier with this mask, image memory is freed after its tick.
+Open: H1/H3/H4 not seen in clean frames; new H5 = a write the buffer cache does not see.
+Stale image-sync detector drafted and set aside (count-trace/stale-image-sync-draft.patch).
+Next: fix replay-phase detection in count-writer/restart-notes.ps1 (template mismatch, the
+replay was playing), then repeat the identical traced run only when the user agrees
+(>= 11-13 GiB free RAM). Session handed to Codex at 19:11.
+CODEX START HERE: D:/Projects/kyty-dev/handoff/2026-12-04/RESUME-CODEX.txt (state, facts,
+decision table for a reproduction, tasks, code map, model choice).
+Details: D:/Projects/kyty-dev/handoff/2026-12-04/count-trace/HANDOFF.txt (RESULTS).
+
+CURRENT RESUME - 2026-12-04 evening - COUNT TABLE WRITE TRACE (Claude session)
+Local build 2E0D21DC, HEAD 598512b70 plus the EC795AA5 dirty tree (verified
+unchanged) and the new opt-in CPU-side KYTY_COUNT_TRACE. No game run, deploy
+or push in this session.
+Offline facts: the KO run's bad hair count table holds render-target colour
+bytes (RGBA16F after byte 262144: 99% of RGB in [0, 16], alpha 1.0 in 49%;
+R11G11B10F-like before it), not accumulated counts. The clean run
+count-writer-171024 (EC795AA5, exit 0) had a zero table before the first
+writer in all frames, no value >= 100M, one hair dispatch and about eight
+085e dispatches per frame. The table range changed 2,347 times (29 sizes) and
+often reuses memory of an earlier frame's segment buffer. Texture downloads
+were zero in the KO run. The clear mechanism of the table is still unknown.
+Open hypotheses: a CPU-path zero fill whose pages are not all uploaded
+(upstream dfd10f6a9, not in HEAD, invalidates explicitly), a stale image copy
+or upload between the clear and 085e, or no clear for the new range.
+KYTY_COUNT_TRACE reports, at each hair dispatch, every cache write into the
+count range since its previous use, with flags A (foreign write after the zero
+clear) and P (CPU clear not uploaded). OrderedDispatch fixture correct with 0
+validation errors; GpuCommandLane unchanged (ten known teardown errors); CTest
+7/7. The P/A rules are UFC-specific and not fixture-tested.
+Next: one 1080p diagnostic run with launch-trace.ps1 when the user agrees.
+Details: D:/Projects/kyty-dev/handoff/2026-12-04/count-trace/HANDOFF.txt.
+
+CURRENT RESUME - 2026-12-04 17:10 - GPU COUNT WRITER TRACE
+Local build EC795AA5, source HEAD 598512b70 plus the existing dirty tree and
+the new opt-in cs-binding probe. Its four-dispatch GPU fixture returned all
+16 expected samples with zero validation messages. Functional CTest 7/7,
+ordered GDS fixture 16/16 with zero validation messages. GpuCommandLane
+returned 0 with the ten known device-destruction validation messages.
+Live run count-writer-171024 uses separate warm caches. Before launching
+another session check the latest result below and
+D:/Projects/kyty-dev/handoff/2026-12-04/count-writer/HANDOFF.txt.
+
+CURRENT RESUME — 2026-12-03 22:16 — APEX KO DEVICE LOSS TRACED TO HAIR INPUT COUNTS
+Local build B938930F, HEAD 598512b70 with the existing dirty tree, ordered
+RELEASE_MEM label fix on. Warm independent clones of the same shader/driver
+seeds, 1080p, mask 6832796502364778447, UCONFIG experiments off.
+
+The quiet retry (binding-fixed-quiet-220218) lost Vulkan after fighter select
+at 97 s, exit 321, 5.592 GiB free at last sample. Oldest unfinished tick
+231960 has the coarse DrawIndex tag only. Windows recorded NVIDIA event 153
+and watchdog 141. Its originating command is unknown.
+
+The diagnostic repeat (binding-loss-followup-220514) reached Apex combat,
+then lost the device at the KO results popup before any manual replay restart
+(333 s, exit 321, separate Windows watchdog). Oldest unfinished tick 1391602
+contains the hair compute dispatch b37644325c6f10c6. All 64 tile histogram
+bins match a reconstruction from the inputs, yielding GDS limit 5253. The
+ticket counter reached 144. All 144 initial tiles have a selected segment
+count exceeding the entire 6,029,312-element buffer. The first tile's first
+count is 4,293,927,450. Independent GPU prefix outputs reproduce every one
+of 182,399 adjacent count deltas modulo 2^32. The GPU had already processed
+these bad counts before the hair consumer. No final per-command NVIDIA marker
+was printed in this incident. Earlier family-A markers are in word-producer.
+
+Next trace the initialization and accumulation of the 730112-byte count
+buffer with its actual producer descriptors. Last registered writer 085e9fdd34251ae7
+at tick 1391583. Compare selected words before and after the writer and at the
+next c5c0b2f4e61dd6ba read. Distinguish stale initial bytes, wrong resource
+binding and incorrect shader writes. Keep the separately verified GDS[2]
+label fix. Neither new run measures FPS gains. Model for this isolation is
+GPT-6.2-Astra Extra High.
+Evidence and reproducible offline count check are in
+D:/Projects/kyty-dev/handoff/2026-12-03/binding-notes/b938-loss-followup/binding-loss-followup-220514/count-chain.json
+Detailed log in D:/Projects/kyty-dev/handoff/2026-12-03/binding-notes/HANDOFF.txt.
+
+CURRENT RESUME: 2026-12-07 18:20 Europe/Bucharest - 4K: NEW DEFAULTS, TWO NULL CP CUTS, BOOT DEVICE LOSSES OPEN
+Read D:/Projects/kyty-dev/handoff/2026-12-07/4k/HANDOFF.txt from "RUN 9" onward (F18, OPEN, STATE).
+Defaults now in code (not deployed): bit 42, dead-alias GC, UCONFIG clean pair + narrow zero-stride write,
+VMA 64 MiB blocks; the user launcher config ('def') reproduces the qualified fight (run 11: 56.8 FPS at 4K).
+KYTY_RESOLVE_MULTI (verified 0 mismatches in 13.5M reuses) and KYTY_READBACK_GUEST_WAIT: same-process A/B null,
+both off. Per-thread CPU: CP 97.5% incl. GPU-wait spinning, game jobs <50% -> frame likely bound by a GPU-latency
+chain, not CP throughput. Boot ErrorDeviceLost in 4 of the last 8 runs, not attributed (alias GC suspect by timing).
+samples.py needs --exe build/<sha8>/kyty_emulator.exe. Session FPS drifted down (cross-run numbers invalid).
+
+CURRENT RESUME: 2026-12-03 17:10 - SAME-EXE CONTROL: RESETS LOST WITHOUT THE FIX
+Claude Opus 5.5 (Codex limited). Backing-only control (B938930F with
+KYTY_LABEL_BESIDE_BACKING_ONLY=1): both GDS[2] zero resets beside GPU-written
+bytes failed on the GPU. Next saves were stale+13: 65535->65548 and
+230297017->230297030. The second, at about 16:48:15.5 in Apex combat, lines up
+with a 167.4 ms frame (inferred instanceCount, not printed). With the fix
+(run 3), five GDS[2] slots gave 12-16 on subsequent visits. A sixth slot at
+0x128b3ffeb8 gave 512 on all six revisits. No device loss in either run.
+Stability run (fix ON, no notes, b938-stability) stopped by the RAM guard at
+253 s, in the KO replay before any restart: 1.35 GiB free. Edge/Razer hold
+more RAM than at 16:42. Repeat with >= 13 GB free. Upstream origin/main
+86a5da13e still has the label defect. Upstream dfd10f6a9 (CPU fill
+invalidation) is not in our tree, but its scenario passes here: 2 faults,
+both pages CPU-modified, GPU read correct (new GpuCommandLane check, test-only
+change, test exe F15AC6DD). Family A (hair device loss) remains open.
+Detail: CONTROL RESULT, STABILITY RUN RESULT, UPSTREAM CHECK, FILL CHECK in
+D:/Projects/kyty-dev/handoff/2026-12-03/binding-notes/HANDOFF.txt.
+
+CURRENT RESUME: 2026-12-03 16:42 - FIXED LABEL PATH REACHED IN UFC 6
+B938930F run 3: six same-submit zero resets of GDS word 2 reached beside-in-order.
+Twice the source mapping at command recording showed 0xbf8cc07f, then the
+same guest/native word on later visits showed 12,12,13,13,14,14. Six KO-replay
+restarts returned to results; worst 66.7 ms. Latest summary counted 106397
+beside labels of 6819840 (1.56%). GPU duration not measured. GDS word 0 used
+the older dirty-in-order path at the pre-fight 0x0ff69f2c switch. Hair still open.
+Same-executable backing-only control in progress. See binding-notes/HANDOFF.txt.
+
+CURRENT RESUME: 2026-12-03 16:20 - FIX BUILT FOR STALE CACHED COPY UNDER LABELS
+Claude Opus 5.5 (Codex resumes). Run 2 (exe A669831B) caught the GDS[0]
+restore moving to 0x1165571000: guest memory 0, cached buffer 0x0ff69f2c
+(page GPU-modified, word not GPU-written, not CPU-modified). A fight stall came
+from GDS[2] (offset 8): instanceCount 0xbf8cc08b. Cause in code: ReleaseMem
+write_label (upstream 2463e3aaf) writes a label beside GPU-written bytes to
+the backing store only, so later GPU reads through the cache see old bytes.
+Proven deterministically: new GpuCommandLane check fails with
+KYTY_LABEL_BESIDE_BACKING_ONLY=1 (GPU read 0, label 0x0123456789abcdef) and
+passes with the fix. Build 3 (exe B938930F, in the working tree, not deployed):
+such labels go through WriteLabelInOrder; label/restore probes for every GDS
+word. Tests: ctest 7/7, ordered 16/16 clean, GpuCommandLane exit 0 with the
+known 10 teardown VUIDs. Not yet run live. Next: run 3 (launch.ps1, seed
+ready) to prove UFC 6 resets its slots through these labels and that the
+garbage instance counts stop. Then stability runs without notes.
+Detail: D:/Projects/kyty-dev/handoff/2026-12-03/binding-notes/HANDOFF.txt.
+
+CURRENT RESUME: 2026-12-03 15:40 - INDIRECT STALLS FROM A NEW GDS SAVE SLOT
+Claude Opus 5.5, binding-notes build 01BA5056 (queue/slice tags on GDS notes).
+Run 1 had two recovered indirect stalls (pre-fight tick 211502, fight tick
+1958028). In both, the per-frame GDS restore (DMA memory -> GDS[0]) switched to a
+new guest word (0x1165470000, 0x11654af000) that no GPU save had written. The
+garbage (0x005e0085, 0xbcf14fe3) went through 09fc2c6f and the save into the
+indirect instanceCount via 87ed4ea1: 6.16 million and 3.17 billion instances.
+All GDS work in both windows was on guest queue 0. No device loss, no replay
+restart (results came late). Open: what the game expects at the new slot.
+Next: build with a restore-source probe (CPU backing, cache tracking state at
+each slot switch) and dump of hair bindings at a hair hang, then run 2.
+Detail: D:/Projects/kyty-dev/handoff/2026-12-03/binding-notes/HANDOFF.txt.
+
+CURRENT RESUME: 2026-12-03 15:07 - HAIR LIMIT 5873 FROM THE BIN-COUNT SUM
+Claude Opus 5.5 continued after the Codex limit. Codex's word-producer live run
+(exe 60F63977) lost the device 3.7 s after replay restart 5 (restarts 1-4 survived).
+Both NVIDIA checkpoints were on hair CS b37644325c6f10c6. In-flight GDS showed
+limit 5873, ticket 144 (normal limit 134-135). Decoded 1285995486ad7bb5 writes
+GDS[0] = sum of 64 bin counts and GDS[4] = 0 from lane 0 of every group, right
+before the hair dispatch in the same submission. 5873 marks 98% of 5974 tiles as
+hair while restarts 1-4 showed an overhead camera there: stale or corrupted counts
+(hypothesis). Every GDS restore traces back to the previous frame's DMA save.
+The DRS hair grid changed one frame earlier (12859954 groups 100 -> 94).
+In progress: binding-notes build (queue/slice tags on GDS notes, slice ring,
+16-word GDS snapshot, mapped words of selected compute bindings at the stall).
+Detail: D:/Projects/kyty-dev/handoff/2026-12-03/word-producer/HANDOFF.txt and
+D:/Projects/kyty-dev/handoff/2026-12-03/binding-notes/HANDOFF.txt.
+
+CURRENT RESUME: 2026-12-03 11:29 - SHARED GDS AND INDIRECT DRAW SOURCE
+Local build 09B36269 adds exact source write provenance to the CPU binding trace.
+Pre-fight stall at tick 224909. GDS limit and two mapped draw instance counts
+all showed 0xB94C3905. Both copies name the same source, guest 0x1165455000.
+The exact covering write is four bytes at tick 224909 with shader tag zero.
+The hair dispatch is later at tick 224916. Trace the untagged source writer and
+order relative to both copies. GPT-6.2-Astra Extra High recommended.
+See D:/Projects/kyty-dev/handoff/2026-12-03/indirect-source-notes/HANDOFF.txt.
+
+CURRENT RESUME: 2026-12-03 11:15 - HOST GDS STALL OBSERVATION
+Local build 32D6C541 adds KYTY_GDS_STALL_NOTES=1, with no added Vulkan
+commands. The host trace records GDS writers and dispatches and conditionally
+snapshots both words from the coherent mapping while the timeline is available.
+The isolated ordered-dispatch fixture confirmed the mapping and 16/16 values.
+Apex six restarts recovered and returned to results. Restarts 1 and 4 had
+1950.7 and 1941.7 ms frames with 0xBF8CC08B. Both exact copies fed instanceCount
+from the same source 0x11653c8c00, a GPU guest buffer tagged one tick earlier.
+GDS observations were (134,278) and (135,279) during the indirect stalls. The
+separate hair loss remains unsampled. See the gds-stall-notes handoff for both.
+
+CURRENT RESUME: 2026-12-03 02:35 - HAIR DEVICE LOSS DURING REPLAY
+Local build 01518677 adds CPU-side binding notes with KYTY_INDIRECT_COPY_NOTES=1
+and KYTY_HANG_DIAG=1. This mode preserves the GPU command sequence when word
+probes are off. See D:/Projects/kyty-dev/handoff/2026-12-03/indirect-copy-notes
+for source, exact binary, cache seed, scripts and both live runs.
+At +7.977 s after restart 2, both NVIDIA checkpoints showed hair CS
+b37644325c6f10c6. Tick 1146192 contained no indirect draw. Vulkan device lost,
+NVIDIA System event 153 record 1450712. Identical SPIR-V to Nov 25 intro.
+Repeat reached two KOs without device loss. Neither results menu offered replay.
+The indirect count incident remains open. Next investigate GDS and hair execution
+with Astra Extra High. The notes-only bindings experiment is preserved.
+
+CURRENT RESUME: 2026-12-03 - INDIRECT ARGUMENT CAPTURE
+Read D:/Projects/kyty-dev/handoff/2026-12-03/HANDOFF.txt.
+The local 232D3EE5 build adds opt-in capture of the copy source, destination,
+and indirect instance count. Joined by guest address, Vulkan buffer, offset and tick.
+The isolated GPU-write fixture captured 7,2,7,7,7 with validation and zero messages.
+Two attempts ended on the physical RAM guard. Third run reached two Apex knockouts
+and opened the rematch replay. Four restart windows peaked at 91.9, 75.5, 112.2
+and 83.3 ms. The fourth was observed for 6.37 s before the harness cap.
+59,819 matched GPU copies and draws agreed across the session. No 0xBF8CC08B
+or replay stall observed with the transfer barriers. Fault origin remains open.
+Next isolate binding addresses in a replay trace without GPU transfers.
+Binary and seed files are in D:/Projects/kyty-dev/handoff/2026-12-02/exact-indirect.
+
+CURRENT RESUME: 2026-12-02 - REPLAY INDIRECT ARGUMENT
+Read D:/Projects/kyty-dev/handoff/2026-12-02/HANDOFF.txt and investigation.json.
+Dec 2 OFF control: six restarts of the same KO replay. Restarts 1, 2 and 5 hit
+2099.7, 1991.7 and 1817.0 ms. After each of those inputs, at +5.58 to +5.62 s,
+the same mapped count (0xBF8CC08B) recurred at three different guest addresses.
+The same copy CS immediately preceded the suspect draw in all four traced incidents.
+630 sampled copy destinations missed these three addresses. Next use command-order
+capture of the bound copy source/destination and the draw buffer. Sol High is sufficient.
+The 650 s harness cap closed the control after restart 6, before returning to results.
+Nov 30 Apex KO and four manual replay restarts completed. Number four hit 1808.2 ms.
+Both NVIDIA markers at tick 1919588 identified the same indirect draw signature. A mapped argument
+at guest 0x1160029200 was (4,3213672587,0,0); the CPU backing showed (4,0,0,0).
+The nearby CS 87ed4ea1bccbd79a copies words. The input, last writer and value actually
+consumed by the GPU remain open. No shader or pipeline compilation in the peak sample.
+All 17090 completed hair dispatches satisfied the GDS ticket invariant in this run.
+This does not explain the separate Nov 25 intro device loss. No renderer fix or new FPS result.
+
+CURRENT RESUME: 2026-11-30 - GDS AND REPLAY STALL ATTRIBUTION
+Read D:/Projects/kyty-dev/handoff/2026-11-30/HANDOFF.txt for the latest live and build state.
+Four manual restarts with UCONFIG disabled reached results. The fourth contained a 925.2 ms frame.
+A separate enabled intro lost the device at tick 206754. Both NVIDIA checkpoints named hair CS b37644325c6f10c6.
+The guest loads the tile limit from GDS byte 0 and claims tickets from byte 4.
+See the handoff for the bounded GPU-word trace and opt-in 250 ms host wait diagnostics.
+
+CURRENT RESUME: 2026-11-25 22:35 Europe/Bucharest - EXTENDED REPLAY CONTROL
+Read the final replay qualification section in D:/Projects/kyty-dev/handoff/2026-11-25/HANDOFF.txt.
+Same A2FABF3C executable and warm seeds. Apex 1080p with spectators, both UCONFIG opt-ins enabled.
+Two consecutive fights reached KO, automatic replay and results. Combat windows: 55.76 and 57.38 FPS.
+Manual View Replay, Restart Replay and exit worked. A 1.815s frame during the restarted replay recovered.
+Disabled control: 51.52 FPS in combat, then KO and the same manual replay flow, with an 83ms worst frame in the restart window.
+Prior warm ABBA: 52.66 to 56.17 FPS. Both flags remain experimental and off by default.
+Replay stall attribution, previous device loss, sustained 60 FPS and 4K are open. No code or deployment change.
+Sol High completed the controls. Use Astra Extra High for the scheduler and readback attribution phase.
+
+CURRENT RESUME: 2026-11-25 22:14 Europe/Bucharest - UCONFIG READBACK IMPROVEMENT
+Read D:/Projects/kyty-dev/handoff/2026-11-25/HANDOFF.txt and uconfig-fault-probe/.
+Two Apex captures tie 832 and 925 one-pair UCONFIG faults to writer 1bc3f95f9a62d03b.
+The fresh shader-store module 4b0546738643aea7 can only write the first DWORD at zero stride.
+Same-tick/base correlation shows the register pair at +176 inside the tracked 2048-byte span.
+KYTY_NARROW_ZERO_STRIDE_WRITE=1 plus KYTY_UCONFIG_CLEAN_PAIR=1 are local opt-ins.
+Same-exe warm ABBA, Apex 1080p with spectators: 52.66 to 56.17 FPS (+6.7%).
+CP GPU waits fell from 1.887 to 0.056 ms/flip. Verifier observed 1024+ equal reads.
+Native dispatch verified output and adjacent pair with zero VUIDs in both modes. 7/7 CTests.
+Next qualify repeated longer fights and replays before enabling by default. 4K remains open.
+RyGT and shadGT references are pinned in the handoff. Model preferences are in AGENTS.md.
+
+CURRENT RESUME: 2026-11-25 18:05 Europe/Bucharest - UCONFIG READBACK ATTRIBUTION
+Same old binary reproduced device loss in the intro with optional probes disabled.
+A warm quiet repeat then reached 1080p Apex combat at 45.09 FPS with spectators.
+Same-binary fight trace attributes 804 readbacks and 1.675 ms/present of wait to indirect UCONFIG.
+The UCONFIG clean-backing experiment verified a few reads but did not cut GPU waits in combat.
+Same-executable warm controls: 39.83 FPS enabled, 40.63 disabled. Each fight differs in workload.
+Experiment reverted and archived. Previous diagnostic/test changes remain in the working tree.
+Next attribute the bytes and writer at actual UCONFIG page faults. Replay and device loss remain open.
+See the last entries in D:/Projects/kyty-dev/handoff/2026-11-25/HANDOFF.txt.
+
+CURRENT RESUME: 2026-11-25 16:54 Europe/Bucharest - APEX COMBAT PROFILE
+Start at the final checkpoint in D:/Projects/kyty-dev/handoff/2026-11-25/HANDOFF.txt.
+Same source/binary as below. No subsequent C++ edits or build.
+Screenshot-bounded Apex fight at 1080p with spectators: 49.68 FPS under instrumentation.
+CP profile and dispatch timing isolate graphics program resolution, bindings, and GPU waits.
+Simple consecutive-range vertex/index memo rejected on measured cost and stream lifetime.
+Two new 4K attempts ended under the pre-fight RAM guard. Earlier weighted 4K result: 35.35 FPS.
+Intermittent Vulkan device loss also reproduced with default BAR at 1080p in the intro.
+Exact failed wait and last confirmed tick saved. Root command and replay stability unresolved.
+
+CURRENT RESUME: 2026-11-25 - GPU FUNCTIONAL PASS AND LIVE VMA CONTROLS
+Read the last entries in D:/Projects/kyty-dev/handoff/2026-11-25/HANDOFF.txt and investigation.json.
+Base 598512b70; dirty source changes in the GPU test, timeline reporting and VMA diagnostics.
+Build PASS, diag exe SHA256 3F049E0D993E41A820BE01C7A2E953BA02E69E17B581F99235142CEB80668B8D.
+Inherited GPU stride failure was a fixture policy mismatch. Keep staged 512 KiB boundary in test only.
+Focused BAR/unmapped stride checks and full GPU functional CTest now pass. No Vulkan validation.
+64 MiB preferred VMA blocks (opt-in) reached clean observed 4K Apex combat at mean 35.30 FPS
+(15 compilation-free rows). Crowd on, 3840x2160 depth. Watchdog before fight. Two 256 MiB controls
+hit low-RAM stop before combat; second observed slow corner. No matched combat FPS gain or default change.
+Block telemetry distinguishes VMA allocation bytes from block bytes, does not prove WDDM residency.
+Warm 1080p unmapped reached combat without reproducing the prior fatal wait in 160 s. Narrow dark
+stripe remains unclassified; 4K unmapped stopped low on RAM. No backend adoption. Published preview
+remains at the Nov 24 tag. Files, run settings, cache copies and runtime artefacts on D:.
+
 CURRENT RESUME: 2026-11-24 19:00 Europe/Bucharest - RELEASE PUBLISHED / VERIFIED
 Release: https://github.com/fxandrei/KytyPS5-ufc6/releases/tag/ufc6-v20261124-preview.1
 Published prerelease, NOT draft; seven assets verified against GitHub SHA256 digests.
@@ -64,6 +456,15 @@ D:\Projects\kyty-dev\handoff\2026-11-13\STENCIL_STORAGE_PLAN.txt
 2026-11-21 17:30 - 4K: FPS depends on the random arena (UFC Apex fight ~44 FPS, T-Mobile Arena ~17-25 FPS, GPU-side; SELECT CORNER sometimes 4.5 FPS GPU-bound). drawprep M1/M2 applied+verified (0 mismatches). Fixed-arena macro ufc6-to-fight-apex.txt needs a fix. Launchers in D:/games: run-ufc6-dev.bat, -nocrowd.bat, -1080p.bat (1080p+FSR). Agent 4k-gpu.md running. Working tree saved: kyty-dev/handoff/2026-11-18/working-tree-20261121-1730.patch (+untracked-20261121/).
 2026-11-21 16:25 - TARGET IS NOW NATIVE 4K (user decision): run-series.ps1 defaults to KYTY_OUTPUT_1080P=0. Compute hint adopted (default on). User launchers D:/games/run-ufc6-dev.bat (crowd) and run-ufc6-dev-nocrowd.bat (frozen exe chint-9B5561B9, 4K, no stats/logs). GPU intro hang analysed (agents/2026-11-21/gpu-hang.md, KYTY_HANG_DIAG=1).
 2026-11-21 11:45 - ADOPTED bits 43 (walker fast) + 44 (read fast path) + program hint default on: A/B +3.0% median 24/31 (verified identical). M0: parallel CP feasible if indirect reg writes are clean-checked. Shadow atlas = 61% of draws (2182/frame, 12 views) -> game patch is the big lever. draw-skip test is broken (skips nothing). User clean script: D:/Projects/kyty-dev/play/emu-clean/run-ufc6.ps1. Details: kyty-dev/handoff/2026-11-18/HANDOFF.txt.
+2026-12-07 12:35 - 4K: BIT 42 ADOPTED (+14-15% fight FPS), dead-alias texture GC fixes 4K menu VRAM; detail in
+  D:/Projects/kyty-dev/handoff/2026-12-07/4k/HANDOFF.txt (runs 4k-5..4k-8, F10-F17, last entry = START HERE).
+- Bit 42 EOP_IRQ_AT_CP: same-process A/B in two sessions, 4K fight 49.0->56.6 and 49.7->56.3 FPS (17/17 pairs);
+  now in DEFAULT_MASK in abSwitch.h (not built, not deployed). CP thread ~96.5% busy at ~57 FPS.
+- KYTY_TEX_GC_ALIAS=1 (opt-in, textureCache.cpp CollectDeadAliases): frees GPU-written images fully covered by newer
+  writes; 4K menus 0-5 -> 19-31 FPS, VRAM 22 -> 8-13 GB, fight reached ~40 s earlier. Candidate for default-on.
+- Working tree adds: memoryGauges.h, vma/streamBuffer gauges, tex-gc/tex-census logs, image.h gpu_write_seq,
+  SrtWalker.cpp KYTY_WALKER_PREFETCH=ab (exe CA6F6622, untested).
+
 2026-11-21 10:55 - DLSS-G reads TAA constants + dynamic res (exe dynres-2B419AC6; FG needs a focused window: user test); vblank 240 A/B rejected (no gain); GPU hangs persist (OC suspect). Agents resumed.
 2026-11-20 23:00 - mprotect corruption hypothesis tested and refuted (no runtime mprotect on GPU memory); bit 30 added, off.
 2026-11-20 18:30 - PAUSED (usage limit). START HERE: detailed state, next steps and the unfixed mprotect finding are in

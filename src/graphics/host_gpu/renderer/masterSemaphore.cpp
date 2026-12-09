@@ -3,12 +3,25 @@
 #include "common/abSwitch.h"
 #include "common/assert.h"
 #include "common/debugCounters.h"
+#include "common/frameTrace.h"
 #include "graphics/guest_gpu/graphicsRun.h"
 #include "graphics/host_gpu/graphicContext.h"
 
 #include <chrono>
+#include <cinttypes>
+#include <cstdio>
+#include <cstdlib>
+#include <fmt/format.h>
 #include <immintrin.h>
 #include <optional>
+#include <string_view>
+
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 namespace Libs::Graphics {
 
@@ -31,10 +44,13 @@ MasterSemaphore::~MasterSemaphore() {
 void MasterSemaphore::Refresh() {
 	uint64_t   counter = 0;
 	const auto result  = m_graphics.device.getSemaphoreCounterValue(m_semaphore, &counter);
-	if (result != vk::Result::eSuccess && m_stall_handler) {
-		m_stall_handler(KnownGpuTick() + 1); // The device is lost: report its last checkpoints.
+	if (result != vk::Result::eSuccess) {
+		const auto known = KnownGpuTick();
+		std::fprintf(stderr, "Vulkan timeline counter query failed: %s (last confirmed tick %" PRIu64 ")\n",
+		             vk::to_string(result).c_str(), known);
+		if (m_stall_handler) m_stall_handler(known + 1);
+		EXIT("Vulkan timeline counter query failed: %s\n", vk::to_string(result).c_str());
 	}
-	EXIT_NOT_IMPLEMENTED(result != vk::Result::eSuccess);
 
 	auto known = m_gpu_tick.load(std::memory_order_acquire);
 	while (known < counter &&
@@ -42,6 +58,20 @@ void MasterSemaphore::Refresh() {
 	                                         std::memory_order_relaxed)) {
 	}
 }
+
+namespace {
+// KYTY_FRAME_TRACE: one begin/end pair per wait that found the tick unfinished.
+struct TracedWait {
+	uint64_t tick;
+	uint64_t blocking = 0;
+	TracedWait(uint64_t t, uint64_t known): tick(t) {
+		Common::FrameTrace::Note(Common::FrameTrace::Event::SemWaitBegin, t, known);
+	}
+	~TracedWait() { Common::FrameTrace::Note(Common::FrameTrace::Event::SemWaitEnd, tick, blocking); }
+	TracedWait(const TracedWait&)            = delete;
+	TracedWait& operator=(const TracedWait&) = delete;
+};
+} // namespace
 
 void MasterSemaphore::Wait(uint64_t tick) {
 	if (IsFree(tick)) {
@@ -51,6 +81,7 @@ void MasterSemaphore::Wait(uint64_t tick) {
 	if (IsFree(tick)) {
 		return;
 	}
+	TracedWait traced(tick, KnownGpuTick());
 
 	vk::SemaphoreWaitInfo wait_info {};
 	wait_info.semaphoreCount = 1;
@@ -93,16 +124,48 @@ void MasterSemaphore::Wait(uint64_t tick) {
 			}
 		}
 	}
+	static const bool report_short_waits = [] {
+		const auto* value = std::getenv("KYTY_GPU_REPORT_SHORT_WAITS");
+		return value != nullptr && std::string_view(value) == "1";
+	}();
+	const auto report_ns = report_short_waits ? 250'000'000ULL : STALL_REPORT_NS;
+	traced.blocking = 1;
 	auto result = m_graphics.device.waitSemaphores(&wait_info,
-	                                               m_stall_handler ? STALL_REPORT_NS : UINT64_MAX);
+	                                               m_stall_handler ? report_ns : UINT64_MAX);
 	if (result == vk::Result::eTimeout) {
+		const auto observed = std::chrono::system_clock::now();
 		m_stall_handler(tick);
+		if (report_short_waits) {
+			const auto unix_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+			    observed.time_since_epoch()).count();
+			auto line = fmt::format("GPU wait timeout: unix_ms={} tick={} cp={} threshold_ms=250",
+			                        unix_ms, tick, GuestGpu::IsGpuThread());
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+			// Keep executable-relative return addresses for offline symbolization with the
+			// matching PDB. Collect them after the time-sensitive queue checkpoint query.
+			void* frames[24] {};
+			const auto count = CaptureStackBackTrace(0, 24, frames, nullptr);
+			const auto image = GetModuleHandleW(nullptr);
+			for (USHORT i = 0; i < count; ++i) {
+				MEMORY_BASIC_INFORMATION region {};
+				if (VirtualQuery(frames[i], &region, sizeof(region)) && region.AllocationBase == image) {
+					line += fmt::format(" {:#x}", reinterpret_cast<uintptr_t>(frames[i]) -
+					                               reinterpret_cast<uintptr_t>(image));
+				}
+			}
+#endif
+			std::printf("%s\n", line.c_str());
+			std::fflush(stdout);
+		}
 		result = m_graphics.device.waitSemaphores(&wait_info, UINT64_MAX);
 	}
-	if (result != vk::Result::eSuccess && m_stall_handler) {
-		m_stall_handler(tick); // A lost device may still report its last timers.
+	if (result != vk::Result::eSuccess) {
+		std::fprintf(stderr, "Vulkan timeline wait for tick %" PRIu64 " failed: %s\n",
+		             tick, vk::to_string(result).c_str());
+		if (m_stall_handler) m_stall_handler(tick);
+		EXIT("Vulkan timeline wait for tick %" PRIu64 " failed: %s\n",
+		     tick, vk::to_string(result).c_str());
 	}
-	EXIT_NOT_IMPLEMENTED(result != vk::Result::eSuccess);
 	Refresh();
 }
 

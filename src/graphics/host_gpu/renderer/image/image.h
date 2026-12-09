@@ -100,7 +100,13 @@ public:
 	}
 
 	[[nodiscard]] bool IsGpuModified() const noexcept { return m_gpu_modified; }
-	void               MarkGpuModified() noexcept { m_gpu_modified = true; }
+	void               MarkGpuModified() noexcept {
+		m_gpu_modified = true;
+		gpu_write_seq  = gpu_write_serials.fetch_add(1u, std::memory_order_relaxed) + 1u;
+	}
+	// An image-to-image copy hands the source's (older) data over: GPU-written, but it does not take
+	// a new gpu_write_seq, so it never counts as a newer write over the source (CollectDeadAliases).
+	void MarkGpuModifiedByCopy() noexcept { m_gpu_modified = true; }
 	void               ClearGpuModified() noexcept { m_gpu_modified = false; }
 
 	[[nodiscard]] bool IsBufferModified() const noexcept { return m_buffer_modified; }
@@ -170,6 +176,14 @@ public:
 	uint64_t lru_tick = 0;
 	// Resident image heap elements that select this image.
 	std::atomic<uint32_t> heap_refs {0};
+	// Order of the latest GPU write acquisition (render target, storage binding, stencil plane):
+	// every MarkGpuModified takes the next value of gpu_write_serials; copies do not (see
+	// MarkGpuModifiedByCopy). The texture collector frees a
+	// GPU-written image without a download when images written after it cover its guest range
+	// (TextureCache::CollectDeadAliases); alias_check_tick limits how often it checks one image.
+	static inline std::atomic<uint64_t> gpu_write_serials {0};
+	uint64_t                            gpu_write_seq    = 0;
+	uint64_t                            alias_check_tick = 0;
 
 private:
 	friend struct ImageTestAccess;

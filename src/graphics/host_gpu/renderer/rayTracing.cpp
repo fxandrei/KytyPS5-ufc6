@@ -13,12 +13,80 @@
 
 #include <algorithm>
 #include <bit>
+#include <chrono>
 #include <cstddef>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <span>
 
 namespace Libs::Graphics {
 namespace {
+
+// KYTY_RT_STATS=1 (diagnostic, 2026-12-07): every 5 s, the TLAS mirror's calls and work on stdout
+// ("rt-mirror:" lines). With KYTY_GPU_MARKERS its GPU phases are also timed ("emu: rt ..." markers).
+// Prepare runs on the GPU thread only, so the totals need no synchronization.
+struct MirrorStats {
+	uint64_t calls           = 0;
+	uint64_t area_waits      = 0;
+	uint64_t area_wait_ns    = 0;
+	uint64_t cpu_ns          = 0;
+	uint64_t walks           = 0;
+	uint64_t triangle_chunks = 0;
+	uint64_t box_chunks      = 0;
+	uint64_t rebuilds        = 0;
+	uint64_t updates         = 0;
+	uint64_t rebuild_prims   = 0;
+	uint64_t update_prims    = 0;
+	uint64_t readbacks       = 0;
+	uint64_t instance_slots  = 0;
+	uint64_t blases          = 0;
+	uint64_t pairs           = 0;
+	uint64_t tlases          = 0;
+	std::chrono::steady_clock::time_point last {};
+};
+MirrorStats g_mirror_stats;
+
+[[nodiscard]] bool MirrorStatsEnabled() {
+	static const bool enabled = std::getenv("KYTY_RT_STATS") != nullptr;
+	return enabled;
+}
+
+void ReportMirrorStats() {
+	auto&      s   = g_mirror_stats;
+	const auto now = std::chrono::steady_clock::now();
+	if (s.last == std::chrono::steady_clock::time_point {}) {
+		s.last = now;
+		return;
+	}
+	const auto elapsed = std::chrono::duration<double>(now - s.last).count();
+	if (elapsed < 5.0) {
+		return;
+	}
+	const auto unix_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+	                         std::chrono::system_clock::now().time_since_epoch())
+	                         .count();
+	std::printf("rt-mirror: unix_ms=%lld seconds=%.2f calls=%llu area_waits=%llu area_wait_ms=%.1f "
+	            "cpu_ms=%.1f walks=%llu triangle_chunks=%llu box_chunks=%llu rebuilds=%llu "
+	            "rebuild_prims=%llu updates=%llu update_prims=%llu readbacks=%llu "
+	            "last_instance_slots=%llu last_blases=%llu last_pairs=%llu last_tlases=%llu\n",
+	            static_cast<long long>(unix_ms), elapsed, static_cast<unsigned long long>(s.calls),
+	            static_cast<unsigned long long>(s.area_waits), static_cast<double>(s.area_wait_ns) / 1e6,
+	            static_cast<double>(s.cpu_ns) / 1e6, static_cast<unsigned long long>(s.walks),
+	            static_cast<unsigned long long>(s.triangle_chunks),
+	            static_cast<unsigned long long>(s.box_chunks),
+	            static_cast<unsigned long long>(s.rebuilds),
+	            static_cast<unsigned long long>(s.rebuild_prims),
+	            static_cast<unsigned long long>(s.updates),
+	            static_cast<unsigned long long>(s.update_prims),
+	            static_cast<unsigned long long>(s.readbacks),
+	            static_cast<unsigned long long>(s.instance_slots),
+	            static_cast<unsigned long long>(s.blases), static_cast<unsigned long long>(s.pairs),
+	            static_cast<unsigned long long>(s.tlases));
+	std::fflush(stdout);
+	s      = {};
+	s.last = now;
+}
 
 enum Mode : uint32_t { Walk, Triangles, Boxes, Instances };
 
@@ -392,13 +460,41 @@ void RayTracing::Apply(Area& area) {
 }
 
 vk::DeviceAddress RayTracing::Prepare(uint64_t tlas) {
+	const bool stats      = MirrorStatsEnabled();
+	const auto cpu_start  = stats ? std::chrono::steady_clock::now()
+	                              : std::chrono::steady_clock::time_point {};
+	struct StatsScope {
+		bool                                  enabled;
+		std::chrono::steady_clock::time_point start;
+		~StatsScope() {
+			if (enabled) {
+				g_mirror_stats.cpu_ns += static_cast<uint64_t>(
+				    std::chrono::duration_cast<std::chrono::nanoseconds>(
+				        std::chrono::steady_clock::now() - start)
+				        .count());
+				ReportMirrorStats();
+			}
+		}
+	} stats_scope {stats, cpu_start};
+	if (stats) {
+		g_mirror_stats.calls++;
+	}
 	Collect();
 	// A TLAS with no readback in flight waits for an area, so calls over other TLASes cannot take
 	// every area from it.
 	const auto busy = [&](const Area& area) { return area.tick != 0 && area.tlas == tlas; };
 	if (m_areas[m_next_area].tick != 0 && std::ranges::none_of(m_areas, busy)) {
+		const auto wait_start = stats ? std::chrono::steady_clock::now()
+		                              : std::chrono::steady_clock::time_point {};
 		m_scheduler.Wait(m_areas[m_next_area].tick);
 		Collect();
+		if (stats) {
+			g_mirror_stats.area_waits++;
+			g_mirror_stats.area_wait_ns += static_cast<uint64_t>(
+			    std::chrono::duration_cast<std::chrono::nanoseconds>(
+			        std::chrono::steady_clock::now() - wait_start)
+			        .count());
+		}
 	}
 	Area       unread;
 	const bool readback = m_areas[m_next_area].tick == 0;
@@ -505,6 +601,10 @@ vk::DeviceAddress RayTracing::Prepare(uint64_t tlas) {
 			builds.push_back(info);
 			ranges.push_back({pair.count, 0, 0, 0});
 			range_pointers.push_back(&ranges.back());
+			if (stats) {
+				(update ? g_mirror_stats.updates : g_mirror_stats.rebuilds)++;
+				(update ? g_mirror_stats.update_prims : g_mirror_stats.rebuild_prims) += pair.count;
+			}
 		}
 		if (ready) {
 			area.verified.push_back(index);
@@ -588,8 +688,20 @@ vk::DeviceAddress RayTracing::Prepare(uint64_t tlas) {
 	std::memcpy(mapped, upload.data(), upload.size());
 	stream.Commit();
 
+	if (stats) {
+		g_mirror_stats.walks += area.walks.size();
+		g_mirror_stats.triangle_chunks += triangle_chunks.size();
+		g_mirror_stats.box_chunks += box_chunks.size();
+		g_mirror_stats.readbacks += readback ? 1 : 0;
+		g_mirror_stats.instance_slots = top.instance_slots;
+		g_mirror_stats.blases         = m_blases.size();
+		g_mirror_stats.pairs          = m_pairs.size();
+		g_mirror_stats.tlases         = m_tlases.size();
+	}
+
 	m_scheduler.EndRendering();
-	const auto command = m_scheduler.Current().Handle();
+	const auto command        = m_scheduler.Current().Handle();
+	const auto compute_marker = m_scheduler.BeginGpuMarker();
 	Barrier(command);
 	const Context header {.valid = 1, .structure = top.structure.address};
 	command.updateBuffer(m_state->Handle(), 0, sizeof(header), &header);
@@ -626,6 +738,8 @@ vk::DeviceAddress RayTracing::Prepare(uint64_t tlas) {
 	}
 	Barrier(command);
 	dispatch(Instances, (top.instance_slots + GroupSize - 1) / GroupSize);
+	m_scheduler.EndGpuMarker(compute_marker, area.walks.empty() ? "emu: rt mirror compute"
+	                                                            : "emu: rt mirror compute+walk");
 
 	// BLAS builds in one call over disjoint scratch ranges, then the TLAS over the first.
 	Reserve(m_scratch, vk::BufferUsageFlagBits::eStorageBuffer,
@@ -634,11 +748,15 @@ vk::DeviceAddress RayTracing::Prepare(uint64_t tlas) {
 	for (auto& info: builds) {
 		info.scratchData.deviceAddress += scratch;
 	}
+	const auto blas_marker = m_scheduler.BeginGpuMarker();
 	if (!builds.empty()) {
 		command.buildAccelerationStructuresKHR(static_cast<uint32_t>(builds.size()), builds.data(),
 		                                       range_pointers.data());
 	}
 	Barrier(command);
+	m_scheduler.EndGpuMarker(blas_marker,
+	                         builds.empty() ? "emu: rt blas none" : "emu: rt blas builds");
+	const auto tlas_marker = m_scheduler.BeginGpuMarker();
 
 	const auto instances = InstanceGeometry(parameters.instances);
 	vk::AccelerationStructureBuildGeometryInfoKHR info {};
@@ -652,6 +770,7 @@ vk::DeviceAddress RayTracing::Prepare(uint64_t tlas) {
 	const vk::AccelerationStructureBuildRangeInfoKHR* range_pointer = &range;
 	command.buildAccelerationStructuresKHR(1, &info, &range_pointer);
 	Barrier(command);
+	m_scheduler.EndGpuMarker(tlas_marker, "emu: rt tlas build");
 
 	if (readback) {
 		Reserve(area.buffer, vk::BufferUsageFlagBits::eTransferDst, layout.size,

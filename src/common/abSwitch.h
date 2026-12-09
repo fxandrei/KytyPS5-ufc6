@@ -35,7 +35,7 @@ inline constexpr uint64_t DEFAULT_MASK = Bit(0) | Bit(1) | Bit(2) | Bit(3) | Bit
                                          Bit(22) | Bit(23) | Bit(24) | Bit(27) | Bit(28) | Bit(31) |
                                          Bit(32) | Bit(33) | Bit(34) | Bit(36) | Bit(37) | Bit(45) |
                                          Bit(46) | Bit(47) | Bit(49) | Bit(52) | Bit(54) | Bit(55) | Bit(57) | Bit(58) |
-                                         Bit(59) | Bit(60) | Bit(62) | Bit(7) | Bit(43) | Bit(44);
+                                         Bit(59) | Bit(60) | Bit(62) | Bit(7) | Bit(43) | Bit(44) | Bit(42);
 
 // The first call reads KYTY_AB; a mask stored meanwhile (KYTY_AB_FILE) is kept.
 [[nodiscard]] inline uint64_t ReadInitialMask() noexcept {
@@ -219,6 +219,9 @@ inline constexpr uint32_t BUFFER_IDLE_GC = 41;
 // label write, instead of as a priority operation that waits for the submission's tick (the
 // private UFC 6 build does this). Reads of GPU-written memory still wait on their write ticks,
 // so the guest cannot observe stale bytes; only the wake-up itself moves earlier.
+// In DEFAULT_MASK since 2026-12-07 (4K fight, same-process A/B in two sessions: FPS median 1.154 9/9 and
+// 1.141 8/8, 49.0 -> 56.6 and 49.7 -> 56.3 FPS; B-phase screenshots clean; runs 4k-7/4k-8 in
+// kyty-dev/handoff/2026-12-07/4k). At 4K the guest's wake-up waited for the host GPU on the critical path.
 inline constexpr uint32_t EOP_IRQ_AT_CP = 42;
 // Experimental, default off (2026-11-21): the resource-table walker (SrtWalker JIT) runs a second
 // code variant compiled next to the reference one, with the same results: the last page found

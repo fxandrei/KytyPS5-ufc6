@@ -152,9 +152,10 @@ NativeStorageBuffer(RenderContext& context, const PreparedBindings::BufferSource
 	if (size > graphics.GetPhysicalDeviceProperties().limits.maxStorageBufferRange) {
 		EXIT("storage buffer range is unsupported\n");
 	}
+	static constexpr BufferWriteOrigin origin {.site = "shader-binding"};
 	auto [buffer, offset] = context.GetBufferCache().ObtainBuffer(
 	    address, size, resource.written,
-	    resource.formatted || (resource.read && Config::SyncRawImageBuffersEnabled()), id);
+	    resource.formatted || (resource.read && Config::SyncRawImageBuffersEnabled()), id, &origin);
 	const auto aligned_offset = Common::AlignDown(offset, alignment);
 	const auto adjustment     = offset - aligned_offset;
 	const auto max_range      = graphics.GetPhysicalDeviceProperties().limits.maxStorageBufferRange;
@@ -1049,6 +1050,12 @@ void RenderExecutor::PrepareBindings(const ShaderStageRuntime& runtime,
 
 void RenderExecutor::FindBuffers(std::span<PreparedBindings* const> stages) {
 	KYTY_PROFILER_FUNCTION();
+	// On by default since 2026-12-07 (qualified with KYTY_UCONFIG_CLEAN_PAIR: 2026-11-25 1080p ABBA
+	// +6.7%, KO/replay flows; 4K runs 4k-4..4k-10). KYTY_NARROW_ZERO_STRIDE_WRITE=0 turns it off.
+	static const bool narrow_zero_stride_write = [] {
+		const auto* value = std::getenv("KYTY_NARROW_ZERO_STRIDE_WRITE");
+		return value == nullptr || std::strcmp(value, "0") != 0;
+	}();
 	auto& cache = m_context.GetBufferCache();
 	for (auto* stage: stages) {
 		auto&       prepared = *stage;
@@ -1078,7 +1085,21 @@ void RenderExecutor::FindBuffers(std::span<PreparedBindings* const> stages) {
 				source = {};
 				continue;
 			}
-			if (descriptor.NumRecords() == UINT32_MAX) {
+			const auto& fill = snapshot.uniform_fill;
+			if (narrow_zero_stride_write && program.stage == ShaderType::Compute &&
+			    fill.kind == ShaderRecompiler::IR::UniformFillKind::Buffer && fill.words == 1 &&
+			    fill.resource == resource && metadata.written && !metadata.read &&
+			    metadata.formatted && !metadata.scalar && metadata.max_byte_extent == 4 &&
+			    metadata.indirect_root == ShaderRecompiler::IR::BufferResource::NoIndirectBuffer &&
+			    descriptor.Stride() == 0 && !descriptor.SwizzleEnabled() &&
+			    descriptor.IndexStride() == 0 && !descriptor.AddTid() &&
+			    descriptor.Format() == Prospero::BufferFormat::k32UInt &&
+			    descriptor.NumRecords() != UINT32_MAX && (address & 3u) == 0 && size >= 4) {
+				// A proven fill has zero byte/constant offsets. With a zero stride, every
+				// invocation addresses the first DWORD. Keep the native shader store and
+				// restrict the binding/dirty span to the only word it can access.
+				size = 4;
+			} else if (descriptor.NumRecords() == UINT32_MAX) {
 				if (program.info.buffers[resource].written) {
 					// Sentinel write ranges end before tables captured by any bound stage.
 					for (const auto* reader: stages) {
@@ -1118,6 +1139,7 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 	const auto& layout   = program.bindings;
 	// KYTY_SRT_DIRTY_STATS: the written bindings obtained below are this shader's.
 	BufferCache::diag_writer = program.shader_hash;
+	BufferCache::diag_module = prepared.runtime->module->id;
 
 	prepared.buffers.resize(layout.descriptor_counts[static_cast<size_t>(BindingKind::Buffers)]);
 	std::fill(prepared.shader_data.begin() + layout.memory_offset_dword, prepared.shader_data.end(),
@@ -1145,6 +1167,7 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 		prepared.shader_data_buffer = NativeUpload(m_context, prepared.shader_data);
 	}
 	BufferCache::diag_writer = 0;
+	BufferCache::diag_module = 0;
 }
 
 void RenderExecutor::RebindImages(PreparedBindings& prepared) {
@@ -1576,7 +1599,8 @@ void RenderExecutor::CommitBindings(CommandBuffer&                     buffer,
 		if (TraceFilterBoundEnabled()) [[unlikely]] {
 			TraceFilterBound(m_context, *prepared);
 		}
-		if (GpuBufferWordProbeEnabled()) [[unlikely]] {
+		if (GpuBufferWordProbeEnabled() && !GpuGdsWordProbeEnabled() &&
+		    !GpuIndirectWordProbeEnabled() && !GpuComputeBindingProbeEnabled()) [[unlikely]] {
 			TraceGpuFilterBound(m_context, *prepared);
 		}
 		if (CommandScheduler::HangDiagEnabled()) [[unlikely]] {

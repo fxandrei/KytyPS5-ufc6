@@ -5,6 +5,7 @@
 #include "common/common.h"
 #include "common/debugCounters.h"
 #include "common/uniqueFunction.h"
+#include "graphics/host_gpu/renderer/cache/bufferWriteOrigin.h"
 #include "graphics/host_gpu/renderer/commandHooks.h"
 #include "graphics/host_gpu/renderer/dynamicState.h"
 #include "graphics/host_gpu/renderer/masterSemaphore.h"
@@ -35,6 +36,9 @@ namespace Libs::Graphics {
 [[nodiscard]] bool GpuCheckpointsEnabled() noexcept;
 void               MarkGpuCheckpoint(vk::CommandBuffer command, std::string_view name);
 [[nodiscard]] bool GpuBufferWordProbeEnabled() noexcept;
+[[nodiscard]] bool GpuComputeBindingProbeEnabled() noexcept;
+[[nodiscard]] bool GpuGdsWordProbeEnabled() noexcept;
+[[nodiscard]] bool GpuIndirectWordProbeEnabled() noexcept;
 
 class CommandScheduler {
 public:
@@ -112,6 +116,9 @@ public:
 	// Opt-in diagnostics: snapshot one native dword before a suspect operation, without
 	// submitting or waiting. Query availability permits reporting completed copies on a stall.
 	void ProbeBufferWord(vk::Buffer source, uint64_t offset, std::string_view label);
+	[[nodiscard]] bool ReserveBufferWordProbes(uint32_t count);
+	void ProbeIndirectWord(vk::Buffer source, uint64_t offset, uint64_t guest,
+	                       std::string_view phase);
 	void ReportBufferWordProbes();
 	// With KYTY_GPU_CHECKPOINTS: remembers the argument range of the latest indirect draws. A
 	// stall report then prints, for draws still in flight, the argument words as the GPU sees
@@ -130,11 +137,129 @@ public:
 	// of its work and the bound word as the GPU sees it (host mapping) and as the CPU backing has
 	// it. Also turns on the indirect-draw notes.
 	[[nodiscard]] static bool HangDiagEnabled() noexcept;
+	[[nodiscard]] static bool IndirectCopyNotesEnabled() noexcept;
+	struct IndirectCopyBinding {
+		vk::Buffer             buffer {};
+		uint64_t               offset = 0;
+		uint64_t               range = 0;
+		uint64_t               guest = 0;
+		uint64_t               size = 0;
+		uint64_t               last_write_tick = 0;
+		std::optional<int>     memory_usage;
+		std::optional<uint32_t> stream_first_word;
+		// The cached guest buffer behind `buffer` (live while its tick is unfinished), for a host
+		// read of the bound words at a stall.
+		const Buffer*          object = nullptr;
+	};
+	struct IndirectCopyNote {
+		uint64_t                            module = 0;
+		std::array<uint32_t, 3>              extent {};
+		std::array<IndirectCopyBinding, 2>  bindings {};
+		uint64_t                            source_writer = 0;
+		uint64_t                            source_writer_tick = 0;
+		uint64_t                            source_write_begin = 0;
+		uint64_t                            source_write_end = 0;
+		BufferWriteOrigin                   origin {};
+		uint64_t                            source_sequence = 0;
+	};
 	void NoteHangWork(char kind, uint64_t hash_a, uint64_t hash_b, uint32_t x, uint32_t y,
 	                  uint32_t z, const Buffer* args = nullptr, uint64_t args_offset = 0,
-	                  bool indexed = false, bool indirect = false);
+	                  bool indexed = false, bool indirect = false, uint64_t args_guest = 0,
+	                  const IndirectCopyNote* copy = nullptr);
 	void NoteHangBoundWord(const Buffer* buffer, uint64_t offset, uint64_t guest,
 	                       uint64_t shader_hash, uint32_t cpu_word_at_record, bool gpu_dirty);
+	[[nodiscard]] static bool GdsStallNotesEnabled() noexcept;
+	struct GdsNote {
+		enum class Kind { Fill, Copy, Dispatch, DispatchIndirect };
+		Kind                    kind {};
+		uint64_t                submit = 0;
+		uint64_t                tick = 0;
+		uint64_t                offset = 0;
+		uint64_t                size = 0;
+		uint64_t                source_guest = 0;
+		vk::Buffer              source_buffer {};
+		uint64_t                source_offset = 0;
+		uint64_t                shader = 0;
+		uint64_t                module = 0;
+		std::array<uint32_t, 3>  groups {};
+		std::array<uint32_t, 2>  words {};
+		uint32_t                word_count = 0;
+		BufferWriteOrigin       origin {};
+		uint64_t                source_sequence = 0;
+		const char*             packet = "none";
+		// Guest queue (0 graphics, 1 + n compute queue n) and GPU-thread slice of the operation.
+		uint32_t                queue = 0;
+		uint64_t                slice = 0;
+		// A copy from guest memory into GDS (a restore): the source as the CPU and the buffer
+		// cache saw it when the copy was recorded. cpu = 4 backing words from the source; mapped =
+		// the source buffer's host-mapped word after the cache synchronized it (a pending upload
+		// copy has not run yet then: see cpu_modified).
+		bool                    restore = false;
+		bool                    cpu_ok = false;
+		std::array<uint32_t, 4> cpu {};
+		bool                    mapped_ok = false;
+		uint32_t                mapped = 0;
+		bool                    registered = false; // A cached buffer held the source before.
+		bool                    cpu_modified = false;
+		bool                    gpu_modified = false;
+		bool                    gpu_dirty = false;
+		// The newest end-of-pipe label over the source word, and how it was stored.
+		bool                    label = false;
+		const char*             label_path = "none";
+		uint64_t                label_tick = 0;
+		uint64_t                label_submit = 0;
+		uint64_t                label_value = 0;
+	};
+	void NoteGdsOperation(GdsNote note);
+	// A restore of a GDS word other than 0 and 1: printed like theirs when its source word
+	// changes (and for 6 restores after), not kept for stall reports.
+	void NoteGdsRestore(GdsNote note);
+	// With KYTY_HANG_DIAG=1 or KYTY_GDS_STALL_NOTES=1 (diagnostic): the GPU thread processes the
+	// guest queues in slices (a submission until it completes or waits). A ring of the slices lets
+	// a stall report show how the graphics and compute queues interleaved around GDS operations.
+	void NoteGuestSlice(uint32_t queue, uint64_t submit, bool first);
+	void NoteGuestSliceEnd(bool complete);
+	// KYTY_BINDING_NOTES=<hash>[+<hash>...] or "all" with KYTY_HANG_DIAG=1 (diagnostic, default off, adds
+	// no GPU commands): the buffer bindings of the selected compute shaders and the newest
+	// registered GPU write covering each binding's first word. A stall report prints, for
+	// dispatches of unfinished ticks, the bound words as the GPU sees them (host mapping).
+	// KYTY_BINDING_DUMP=<dir> also writes, once per stuck tick holding a selected dispatch (with
+	// KYTY_BINDING_DUMP_TRIGGER=<hash>: holding that program), 4 times per process at most, the
+	// bound bytes of those bindings (16 MiB each at most) and the whole GDS to
+	// <dir>/report<k>-t<tick>/, with manifest.csv.
+	[[nodiscard]] static bool BindingNotesSelected(uint64_t shader_hash) noexcept;
+	struct BindingNoteSlot {
+		const Buffer*            object = nullptr; // Host-mapped guest buffer, or null.
+		vk::Buffer               native {};
+		uint64_t                 native_offset = 0;
+		uint64_t                 range = 0;
+		uint64_t                 guest = 0;
+		uint64_t                 size = 0;
+		uint64_t                 guest_offset = UINT64_MAX; // Guest byte 0 within `native`.
+		int                      usage = -1;
+		uint32_t                 record_count = 0; // Stream uploads: words copied when recorded.
+		std::array<uint32_t, 16> record_words {};
+		uint64_t                 writer_begin = 0;
+		uint64_t                 writer_end = 0;
+		uint64_t                 writer_tick = 0;
+		uint64_t                 writer_shader = 0;
+		BufferWriteOrigin        origin {};
+	};
+	struct BindingNote {
+		uint64_t                         tick = 0;
+		uint64_t                         submit = 0;
+		uint64_t                         slice = 0;
+		uint64_t                         shader = 0;
+		uint64_t                         module = 0;
+		uint32_t                         queue = 0;
+		std::array<uint32_t, 3>          groups {};
+		bool                             indirect = false;
+		uint32_t                         count = 0;
+		std::array<BindingNoteSlot, 12>  slots {};
+		uint32_t                         user_count = 0; // Shader user data (push constants).
+		std::array<uint32_t, 32>         user {};
+	};
+	void NoteBindings(const BindingNote& note);
 	// KYTY_READBACK_TIMING=1 (diagnostic): every direct readback wait is split into the time until
 	// the writer's command buffer was submitted (record stream lag included) and the time the GPU
 	// then needed; a summary line is printed every 5 s.
@@ -202,6 +327,7 @@ private:
 		const Buffer* args        = nullptr;
 		uint64_t      args_offset = 0;
 		uint64_t      tick        = 0;
+		uint64_t      args_guest  = 0;
 		uint64_t      hash_a      = 0;
 		uint64_t      hash_b      = 0;
 		uint32_t      x           = 0;
@@ -222,12 +348,49 @@ private:
 	};
 	static constexpr uint32_t                   HANG_WORK_NOTES  = 8192;
 	static constexpr uint32_t                   HANG_BOUND_NOTES = 64;
+	static constexpr uint32_t                   HANG_COPY_NOTES  = 4096;
+	struct HangCopyNote {
+		uint64_t         order = 0;
+		IndirectCopyNote copy {};
+	};
 	std::mutex                                  m_hang_mutex;
 	std::vector<HangWorkNote>                   m_hang_work;
+	std::vector<HangCopyNote>                   m_hang_copies;
 	std::array<HangBoundNote, HANG_BOUND_NOTES> m_hang_bounds {};
 	uint64_t                                    m_hang_work_next  = 0;
 	uint64_t                                    m_hang_bound_next = 0;
+	uint64_t                                    m_hang_copy_next = 0;
 	void                                        ReportHangNotes(uint64_t finished);
+	static constexpr uint32_t GDS_NOTES = 4096;
+	std::vector<GdsNote>       m_gds_notes;
+	uint64_t                  m_gds_note_next = 0;
+	struct RestoreTrack {
+		uint64_t source       = 0;
+		uint64_t since_switch = 0;
+	};
+	std::unordered_map<uint64_t, RestoreTrack> m_restore_tracks; // By GDS byte offset.
+	uint64_t                  m_restore_count = 0;
+	void PrintGdsRestore(const GdsNote& note); // m_hang_mutex held.
+	void ReportGdsStall(uint64_t finished, bool timeline_available);
+	struct SliceNote {
+		uint64_t slice = 0;
+		uint64_t submit = 0;
+		uint64_t start_tick = 0;
+		uint64_t end_tick = 0;
+		uint32_t queue = 0;
+		bool     first = false;
+		bool     complete = false;
+		bool     ended = false;
+	};
+	static constexpr uint32_t SLICE_NOTES = 4096;
+	std::vector<SliceNote>    m_slice_notes;
+	uint64_t                  m_slice_next = 0;
+	uint32_t                  m_guest_queue = 0;
+	uint64_t                  m_guest_slice = 0;
+	static constexpr uint32_t BINDING_NOTES = 2048;
+	std::vector<BindingNote>  m_binding_notes;
+	uint64_t                  m_binding_next = 0;
+	void ReportBindingNotes(uint64_t finished, bool timeline_available);
 
 	class CommandPool {
 	public:

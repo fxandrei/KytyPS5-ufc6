@@ -6,6 +6,7 @@
 #include "common/common.h"
 #include "common/debugCounters.h"
 #include "common/emulatorConfig.h"
+#include "common/frameTrace.h"
 #include "common/logging/log.h"
 #include "common/profiler.h"
 #include "common/stringUtils.h"
@@ -848,6 +849,19 @@ void VideoOutDriver::Impl::PresentThread(std::stop_token token) {
 			}
 		}
 		VblankEnd();
+		if (Common::FrameTrace::Open()) {
+			uint64_t count = 0;
+			{
+				Common::LockGuard lock(m_mutex);
+				for (int handle = 1; handle < VIDEO_OUT_NUM_MAX; handle++) {
+					if (m_video_out_ctx[handle].opened) {
+						count = m_video_out_ctx[handle].vblank_status.count;
+						break;
+					}
+				}
+			}
+			Common::FrameTrace::Note(Common::FrameTrace::Event::Vblank, count, presented ? 1 : 0);
+		}
 
 		total_wait += period - (Clock::now() - frame_begin);
 		if (total_wait.count() < 0) {
@@ -910,6 +924,8 @@ bool FlipQueue::Reserve(VideoOutConfig& cfg, int index, int64_t flip_arg, FlipRe
 
 	pending.push_back(r);
 	request_id = r.id;
+	Common::FrameTrace::Note(Common::FrameTrace::Event::FlipRequest, r.id,
+	                         source == FlipRequestSource::GpuEop ? 1 : 0);
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::FlipsRequested);
 
 	cfg.flip_status.flipPendingNum++;
@@ -1052,6 +1068,7 @@ void FlipQueue::Complete(uint64_t request_id) {
 	if (request != m_requests.end()) {
 		request->state = RequestState::Ready;
 		m_mutex.Unlock();
+		Common::FrameTrace::Note(Common::FrameTrace::Event::FlipReady, request_id);
 		return;
 	}
 	auto  cancelled = std::find_if(m_cancelled_requests.begin(), m_cancelled_requests.end(),
@@ -1173,6 +1190,7 @@ bool FlipQueue::Flip() {
 			m_presenter.Present(std::span(layers.data(), layer_count));
 		}
 		if (requests[0].cfg->bus == 0) {
+			Common::FrameTrace::Note(Common::FrameTrace::Event::FlipPresented, group);
 			Graphics::PerformanceOverlayRecordFlip(m_width, m_height);
 			if (tracy::ProfilerAvailable()) {
 				FrameMarkNamed("guest flip");

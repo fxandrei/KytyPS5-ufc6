@@ -14,6 +14,10 @@ struct ResolveStamp {
 	// FindImage read color clear keys, which the guest may rewrite outside a draw window or between
 	// submissions: the result holds only in its draw window and scheduler tick.
 	bool clear_keys = false;
+	// FindImage saw several images at the range (KYTY_RESOLVE_MULTI): its first loop's result is
+	// then still a function of the image set and of the images' fixed infos only, because no image
+	// there could be a block-compression alias or a stencil plane record.
+	bool multi = false;
 };
 
 } // namespace Libs::Graphics

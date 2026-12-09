@@ -134,7 +134,7 @@ public:
 	void WriteReferenceClock(uint64_t dst_address, uint32_t num_bytes);
 	void GetLodStats(volatile uint32_t* dst, uint32_t size, bool reset);
 	void DmaData(uint8_t dst_sel, uint64_t dst_address_or_offset, uint8_t src_sel,
-	             uint64_t src_address_or_offset_or_immediate, uint32_t num_bytes);
+	             uint64_t src_address_or_offset_or_immediate, uint32_t num_bytes, const char* packet);
 	void SetPredication(uint32_t condition, uint32_t op, uint32_t wait_op,
 	                    const volatile void* address);
 	[[nodiscard]] bool ShouldSkipPredicatedPackets() const { return m_predicate_skip; }

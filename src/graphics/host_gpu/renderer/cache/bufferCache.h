@@ -7,6 +7,7 @@
 #include "common/slotVector.h"
 #include "graphics/host_gpu/memoryTracker.h"
 #include "graphics/host_gpu/rangeSet.h"
+#include "graphics/host_gpu/renderer/cache/bufferWriteOrigin.h"
 #include "graphics/host_gpu/renderer/cache/faultManager.h"
 #include "graphics/host_gpu/renderer/cache/multiLevelPageTable.h"
 #include "graphics/host_gpu/renderer/cache/streamBuffer.h"
@@ -15,6 +16,7 @@
 #include <map>
 #include <mutex>
 #include <span>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -54,6 +56,9 @@ public:
 
 	void                   InvalidateMemory(uint64_t vaddr, uint64_t size);
 	void                   ReadMemory(uint64_t vaddr, uint64_t size, bool is_write = false);
+	// KYTY_READBACK_GUEST_WAIT: the GPU write tick a guest thread's ReadMemory would wait for on the
+	// GPU thread (0: none pending); submits the open command buffer if the writes are in it.
+	[[nodiscard]] uint64_t PendingReadbackTick(uint64_t vaddr, uint64_t size, bool is_write);
 	// Ends the draw window, whose draws share the stream copies of CPU-written ranges.
 	void                   EndDrawWindow() noexcept { m_draw_window++; }
 	[[nodiscard]] uint64_t DrawWindow() const noexcept { return m_draw_window; }
@@ -62,7 +67,8 @@ public:
 	[[nodiscard]] std::pair<Buffer*, uint64_t> ObtainBuffer(uint64_t vaddr, uint64_t size,
 	                                                        bool     is_written,
 	                                                        bool     is_texel_buffer = false,
-	                                                        BufferId id              = {});
+	                                                        BufferId id              = {},
+	                                                        const BufferWriteOrigin* origin = nullptr);
 	[[nodiscard]] StreamBuffer&                GetUtilityBuffer(MemoryUsage usage) noexcept {
 		switch (usage) {
 			case MemoryUsage::Upload: return m_staging_buffer;
@@ -77,9 +83,10 @@ public:
 	[[nodiscard]] Buffer* GetBdaPageTableBuffer() noexcept { return &m_bda_pagetable_buffer; }
 	[[nodiscard]] Buffer* GetFaultBuffer() noexcept { return m_fault_manager.GetFaultBuffer(); }
 	[[nodiscard]] std::pair<Buffer*, uint64_t> ObtainBufferForImage(uint64_t vaddr, uint64_t size);
-	void FillBuffer(uint64_t vaddr, uint64_t size, uint32_t value, bool is_gds);
+	void FillBuffer(uint64_t vaddr, uint64_t size, uint32_t value, bool is_gds, uint64_t submit = 0,
+	                const char* packet = "none");
 	void CopyBuffer(uint64_t dst_vaddr, uint64_t src_vaddr, uint64_t size, bool dst_gds,
-	                bool src_gds);
+	                bool src_gds, uint64_t submit = 0, const char* packet = "none");
 	// Cache-index and exact dirty-range queries require GPU-thread serialization.
 	[[nodiscard]] bool IsRegionRegistered(uint64_t vaddr, uint64_t size);
 	[[nodiscard]] bool HasGpuDirtyBytes(uint64_t vaddr, uint64_t size);
@@ -90,6 +97,55 @@ public:
 	// work recorded so far, to the cached copy, so the GPU bytes under it need no download.
 	// False when it cannot; then store through the guest mapping.
 	[[nodiscard]] bool WriteLabelInOrder(uint64_t vaddr, const void* value, uint64_t size);
+	// KYTY_GDS_STALL_NOTES (2026-12-03): the newest end-of-pipe labels and how each was stored,
+	// so a GDS restore note can name the label that wrote its source. GPU thread only.
+	struct LabelNote {
+		enum class Path : uint8_t {
+			Mapping,       // Through the guest mapping (its fault keeps the cached copy current).
+			BackingOnly,   // Beside GPU-written bytes, guest memory only: the cached copy keeps
+			               // its old bytes (KYTY_LABEL_BESIDE_BACKING_ONLY=1, upstream behavior).
+			BesideInOrder, // Beside GPU-written bytes, guest memory and cached copy in order.
+			DirtyInOrder,  // Over GPU-written bytes (AbSwitch LABEL_IN_ORDER).
+		};
+		uint64_t vaddr  = 0;
+		uint64_t size   = 0;
+		uint64_t value  = 0;
+		uint64_t tick   = 0;
+		uint64_t submit = 0;
+		Path     path   = Path::Mapping;
+	};
+	void NoteLabel(LabelNote note);
+	[[nodiscard]] const LabelNote* FindLabel(uint64_t vaddr) const;
+	[[nodiscard]] static const char* LabelPathName(LabelNote::Path path);
+	// KYTY_COUNT_TRACE=<file> (2026-12-04, diagnostic, no added GPU commands): every write the
+	// cache makes or observes in guest buffer memory, in recording order, in a ring; a selected
+	// consumer binding (KYTY_COUNT_TRACE_SLOT=<hex shader>:<slot>, default the UFC 6 hair counts
+	// b37644325c6f10c6:5) reports the ones overlapping its range since its previous report.
+	struct TraceEvent {
+		uint64_t    begin    = 0;
+		uint64_t    end      = 0;
+		uint64_t    tick     = 0;
+		uint64_t    sequence = 0;
+		uint64_t    shader   = 0; // diag_writer when recorded.
+		uint64_t    module   = 0; // diag_module when recorded.
+		// Fill value, copy source, image read address, or an upload's first nonzero byte address.
+		uint64_t    value    = 0;
+		// Submit, a packed image description, or an upload's end of its last nonzero dword.
+		uint64_t    detail   = 0;
+		const char* kind     = "";
+		const char* packet   = "";
+		bool        gpu_thread = true;
+	};
+	[[nodiscard]] static bool CountTraceEnabled() noexcept;
+	// The consumer selected by KYTY_COUNT_TRACE_SLOT, as {shader, slot}.
+	[[nodiscard]] static std::pair<uint64_t, uint32_t> CountTraceConsumer() noexcept;
+	void NoteTraceEvent(const char* kind, uint64_t begin, uint64_t end, uint64_t value = 0,
+	                    uint64_t detail = 0, const char* packet = "");
+	// A guest flip: a range seen for the first time reports from the start of the previous frame.
+	void NoteTraceFlip();
+	void ReportCountTrace(uint64_t shader, uint64_t submit, uint64_t vaddr, uint64_t size);
+	// The module of the shader whose bindings RebindBuffers prepares, else 0 (KYTY_COUNT_TRACE).
+	static inline uint64_t diag_module = 0;
 	// The GPU-dirty range holding `vaddr` as {begin, end}, or {0, 0}. For diagnostics.
 	[[nodiscard]] std::pair<uint64_t, uint64_t> GpuDirtyRangeAt(uint64_t vaddr) const {
 		return m_gpu_modified_ranges.Containing(vaddr);
@@ -102,7 +158,8 @@ public:
 		uint64_t tick   = 0;
 		uint64_t writer = 0;
 	};
-	[[nodiscard]] CoveringWrite NewestCoveringWrite(uint64_t vaddr) const;
+	[[nodiscard]] CoveringWrite NewestCoveringWrite(uint64_t vaddr, BufferWriteOrigin* origin = nullptr) const;
+	uint64_t NextWriteTraceSequence() { return ++m_write_trace_sequence; }
 	// True when a recorded GPU write the GPU has not completed yet (as far as the CPU knows) may
 	// cover `vaddr`, conservatively true when such a write left the ring (AbSwitch
 	// SRT_OPTIONAL_DIRTY_UNKNOWN). GPU thread only.
@@ -191,7 +248,7 @@ private:
 	// A command recorded right now into the current command buffer uses the buffer.
 	void NoteRecordedUse(Buffer& buffer);
 	// A GPU write into [vaddr, vaddr + size) at the current tick (AbSwitch RANGE_WRITE_TICKS).
-	void RecordGpuWrite(uint64_t vaddr, uint64_t size);
+	void RecordGpuWrite(uint64_t vaddr, uint64_t size, const Buffer& dest, const BufferWriteOrigin* origin);
 	// The tick a readback of `copies` must wait for: the newest write in flight that covers them.
 	[[nodiscard]] uint64_t      ReadbackWriteTick(const Buffer& buffer, uint64_t buffer_address,
 	                                              std::span<const vk::BufferCopy> copies);
@@ -254,6 +311,22 @@ private:
 	};
 	static constexpr size_t GPU_WRITE_RING   = 2048;
 	std::vector<GpuWrite>   m_gpu_writes     = std::vector<GpuWrite>(GPU_WRITE_RING);
+	std::vector<BufferWriteOrigin> m_write_origins; // Same slots, allocated only for indirect copy notes.
+	static constexpr size_t LABEL_NOTES = 4096;
+	std::vector<LabelNote>  m_label_notes; // Allocated by the first NoteLabel.
+	uint64_t                m_label_note_next = 0;
+	std::array<uint64_t, 4> m_label_path_counts {};
+	uint64_t m_write_trace_sequence = 0;
+	// KYTY_COUNT_TRACE ring (allocated only when enabled); fault handlers on guest threads add
+	// invalidations, so it has its own lock.
+	std::mutex              m_trace_mutex;
+	std::vector<TraceEvent> m_trace_events;
+	uint64_t                m_trace_next     = 0;
+	// Sequence numbers of the last three flips, newest first.
+	std::array<uint64_t, 3> m_trace_flips {};
+	uint64_t                m_trace_flip_count = 0;
+	// Per reported range ((vaddr, size) hashed): the sequence number its last report reached.
+	std::unordered_map<uint64_t, uint64_t> m_trace_reported;
 	size_t                  m_next_gpu_write = 0;
 	// The newest tick of a write that left the ring.
 	uint64_t m_evicted_write_tick = 0;

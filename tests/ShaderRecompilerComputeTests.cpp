@@ -1,5 +1,6 @@
 #define SPV_ENABLE_UTILITY_CODE
 
+#include "common/abSwitch.h"
 #include "common/assert.h"
 #include "common/debugCounters.h"
 #include "common/emulatorConfig.h"
@@ -40,6 +41,7 @@
 #include "graphics/host_gpu/renderer/debug.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
+#include "graphics/host_gpu/renderer/pipeline/shaderResourceBarrier.h"
 #include "graphics/host_gpu/renderer/renderDraw.h"
 #include "graphics/host_gpu/renderer/renderTarget.h"
 #include "graphics/host_gpu/renderer/sync.h"
@@ -4443,6 +4445,21 @@ public:
     constexpr uint32_t clean_fill_value = 0xdecafbad;
     gpu.SendCommandSync([&] {
       auto &buffer_cache = resources.GetBufferCache();
+      if (Libs::Graphics::CommandScheduler::IndirectCopyNotesEnabled()) {
+        Libs::Graphics::BufferWriteOrigin first, second;
+        const auto first_write = buffer_cache.NewestCoveringWrite(immediate_dst, &first);
+        const auto second_write = buffer_cache.NewestCoveringWrite(memory_dst, &second);
+        Require("GpuCommandLane", "GDS copy writer attribution",
+                first_write.begin == immediate_dst && second_write.begin == memory_dst &&
+                    std::string_view(first.site) == "copy-from-gds" &&
+                    std::string_view(second.site) == "copy-from-gds" &&
+                    std::string_view(first.packet) == "DMA_DATA" &&
+                    std::string_view(second.packet) == "DMA_DATA" &&
+                    first.input == gds_immediate_offset && second.input == gds_memory_offset &&
+                    first.input_native != 0 && first.input_native == second.input_native &&
+                    first.sequence != 0 && first.sequence < second.sequence,
+                "write trace lost the packet, GDS offset, native handle or recording order");
+      }
       Require("GpuCommandLane", "clean cached setup",
               buffer_cache.IsRegionRegistered(clean_cached_fill,
                                               sizeof(source_words)) &&
@@ -4703,6 +4720,22 @@ public:
         release_label(label_beside_address) &&
         buffer_cache.HasGpuDirtyBytes(label_gpu_address,
                                       sizeof(label_gpu_value));
+    // A GPU read of that label after the packet, like UFC 6's DMA_DATA
+    // restore of a GDS counter from a slot it reset with a label, sees the
+    // label: the cached copy keeps no older bytes under it. With
+    // KYTY_LABEL_BESIDE_BACKING_ONLY=1 (guest memory only) this check fails.
+    constexpr uint32_t label_gds_offset = 0xff00;
+    std::array<uint32_t, 2> label_beside_gds{};
+    gpu.SendCommandSync([&] {
+      buffer_cache.CopyBuffer(label_gds_offset, label_beside_address,
+                              sizeof(label_value), true, false);
+      scheduler.Finish();
+      Sync::ReadGds(*buffer_cache.GetGdsBuffer(), label_beside_gds.data(),
+                    label_gds_offset / 4, 2);
+    });
+    uint64_t label_beside_gpu = 0;
+    std::memcpy(&label_beside_gpu, label_beside_gds.data(),
+                sizeof(label_beside_gpu));
     const bool label_over_stored =
         release_label(label_gpu_address) &&
         !buffer_cache.HasGpuDirtyBytes(label_gpu_address, sizeof(label_value));
@@ -4714,6 +4747,16 @@ public:
     Require("GpuCommandLane", "RELEASE_MEM label beside GPU-written bytes",
             label_beside_stored,
             "a label downloaded the GPU-written bytes beside it");
+    if (label_beside_gpu != label_value) {
+      std::printf("label beside GPU-written bytes: GPU read 0x%016" PRIx64
+                  ", label 0x%016" PRIx64 "\n",
+                  label_beside_gpu, label_value);
+    }
+    Require("GpuCommandLane",
+            "RELEASE_MEM label beside GPU-written bytes reaches the GPU",
+            label_beside_gpu == label_value,
+            "a GPU read after a label beside GPU-written bytes saw the "
+            "cached copy's older bytes");
     Require("GpuCommandLane", "RELEASE_MEM label over GPU-written bytes",
             label_over_stored,
             "a label over GPU-written bytes left them to a later download");
@@ -4769,6 +4812,51 @@ public:
     bool walker_unmapped_zero = false;
     LibKernel::Memory::InstallGpuResources(&resources);
     gpu.SendCommandSync([&] {
+      // A CPU fill over two watched pages (the case upstream fixed in
+      // dfd10f6a9) leaves both pages CPU-modified with the filled bytes, and a
+      // later GPU read of the second page sees them. Faults are allowed here.
+      {
+        constexpr uint64_t fill = fault_base + 0x22000;
+        constexpr uint32_t bytes = 2 * TRACKER_PAGE_SIZE;
+        constexpr uint32_t fill_gds_offset = 0xfe00;
+        (void)buffer_cache.FindBuffer(fill, bytes);
+        (void)buffer_cache.ObtainBufferForImage(fill, bytes);
+        Require("GpuCommandLane", "watched CPU fill setup",
+                !buffer_cache.IsRegionCpuModified(fill, bytes) &&
+                    !buffer_cache.IsRegionGpuModified(fill, bytes),
+                "the fill destination was not fully write-watched");
+        Common::DebugCounters::SetEnabled(true);
+        const auto faults =
+            Common::DebugCounters::Get(Common::DebugCounters::Counter::GpuFaults);
+        buffer_cache.FillBuffer(fill, bytes, 0xababababu, false);
+        const auto after =
+            Common::DebugCounters::Get(Common::DebugCounters::Counter::GpuFaults);
+        Common::DebugCounters::SetEnabled(false);
+        const auto *words = reinterpret_cast<const uint32_t *>(fill);
+        const bool fill_bytes = std::all_of(
+            words, words + bytes / sizeof(*words),
+            [](uint32_t word) { return word == 0xababababu; });
+        const bool first_page = buffer_cache.IsRegionCpuModified(fill, 1);
+        const bool second_page =
+            buffer_cache.IsRegionCpuModified(fill + bytes - 1, 1);
+        std::array<uint32_t, 2> fill_gds{};
+        buffer_cache.CopyBuffer(fill_gds_offset, fill + bytes - 8, 8, true,
+                                false);
+        scheduler.Finish();
+        Sync::ReadGds(*buffer_cache.GetGdsBuffer(), fill_gds.data(),
+                      fill_gds_offset / 4, 2);
+        std::printf("CPU fill of watched pages: faults %llu, bytes %d, first "
+                    "page CPU-modified %d, second page CPU-modified %d, GPU "
+                    "read of the second page 0x%08x 0x%08x\n",
+                    static_cast<unsigned long long>(after - faults),
+                    fill_bytes ? 1 : 0, first_page ? 1 : 0, second_page ? 1 : 0,
+                    fill_gds[0], fill_gds[1]);
+        Require("GpuCommandLane", "CPU fill of watched pages",
+                fill_bytes && first_page && second_page &&
+                    fill_gds[0] == 0xababababu && fill_gds[1] == 0xababababu,
+                "the fill left a page clean, wrote incorrect bytes, or the GPU "
+                "read older bytes");
+      }
       (void)buffer_cache.ObtainBuffer(table_gpu_address, sizeof(uint32_t), true,
                                       false);
       buffer_cache.FillBuffer(table_gpu_address, sizeof(uint32_t), 0x7ab1e5u,
@@ -5682,6 +5770,20 @@ public:
   }
 
   void CheckBufferCacheDirtyGarbageCollection() {
+    // This fixture asserts exact staging offsets and a 512 KiB publication boundary.
+    // The UFC runtime defaults may use BAR reads or a smaller download window.
+    const struct StagedReadbackPolicy {
+      uint64_t previous = Common::AbSwitch::Mask();
+      StagedReadbackPolicy() {
+        using namespace Common::AbSwitch;
+        g_mask.store(previous & ~(Bit(DIRECT_READBACK) | Bit(SMALL_DOWNLOAD_WINDOW) |
+                                  Bit(DOWNLOAD_WINDOW_16K) | Bit(DOWNLOAD_WINDOW_4K)),
+                     std::memory_order_relaxed);
+      }
+      ~StagedReadbackPolicy() {
+        Common::AbSwitch::g_mask.store(previous, std::memory_order_relaxed);
+      }
+    } staged_readback_policy;
     constexpr const char *name = "BufferCacheDirtyGarbageCollection";
     constexpr uintptr_t base = 0x0000000200700000ull;
     constexpr uint64_t allocation_size = 0x5000000;
@@ -13840,6 +13942,58 @@ public:
           }
         }
       }
+      constexpr auto fill_address = base + 0x3000;
+      constexpr u32 binding_size = 2048;
+      constexpr uint64_t register_offset = 176;
+      const auto *option = std::getenv("KYTY_NARROW_ZERO_STRIDE_WRITE");
+      const bool narrowing = option != nullptr && std::string_view(option) == "1";
+      std::array<std::vector<u32>, 2> fill_codes;
+      for (const bool proven_fill : {false, true}) {
+        auto &code = fill_codes[proven_fill];
+        if (proven_fill) {
+          AppendVop3(&code, 0x346u, 0, 4, InlineU32(6), Vgpr(0));
+        } else {
+          // Same zero-stride destination, but no linear-index fill proof.
+          code.push_back(EncodeVop1(0x01u, 0, InlineU32(0)));
+        }
+        code.push_back(EncodeVop1(0x01u, 1, InlineU32(42)));
+        code.push_back(EncodeMubuf0(0x04u, 0, true, false));
+        code.push_back(EncodeMubuf1(1, 0, 0));
+        AppendEnd(&code);
+        const auto shader_address = reinterpret_cast<uint64_t>(code.data());
+        ShaderMapUserData(shader_address, {.type = Prospero::ShaderBinaryType::kCs,
+            .code_size_bytes = static_cast<u32>(code.size() * sizeof(u32))});
+        shaders.SetCsShader({.data_addr = shader_address,
+            .num_thread_x = 64, .num_thread_y = 1, .num_thread_z = 1,
+            .wave_size = 64, .user_sgpr = 4, .tgid_x_en = true});
+        cache.FillBuffer(fill_address, binding_size, fill, false);
+        cache.FillBuffer(fill_address + register_offset, 4, 0x242, false);
+        cache.FillBuffer(fill_address + register_offset + 4, 4, 6, false);
+        ShaderBufferResource descriptor{};
+        descriptor.UpdateAddress48(fill_address);
+        descriptor.fields[2] = binding_size;
+        descriptor.fields[3] = DstSel(4, 5, 6, 7) |
+            (static_cast<u32>(Prospero::BufferFormat::k32UInt) << 12u) | (2u << 28u);
+        for (u32 i = 0; i < 4; ++i) {
+          shaders.SetCsUserSgpr(i, descriptor.fields[i]);
+        }
+        processor.DispatchDirect(1, 1, 1, 0x41u);
+        const bool reduced = narrowing && proven_fill;
+        Require(name, "uniform write tracking",
+                cache.HasGpuDirtyBytes(fill_address, 4) &&
+                    cache.HasGpuDirtyBytes(fill_address + register_offset, 8) == !reduced,
+                "tracked write range does not match the bound fill and proof");
+        cache.ReadMemory(fill_address, binding_size);
+        u32 first{};
+        std::array<u32, 2> pair{};
+        Require(name, "native zero-stride store",
+                LibKernel::Memory::TryReadBacking(fill_address, &first, sizeof(first)) &&
+                    first == 42 &&
+                    LibKernel::Memory::TryReadBacking(fill_address + register_offset,
+                                                     pair.data(), sizeof(pair)) &&
+                    pair == std::array<u32, 2>{0x242, 6},
+                "the dispatch changed the neighboring register pair or failed to write the first DWORD");
+      }
       context.UnmapMemory(base, size);
       context.GetCommandScheduler().Finish();
     });
@@ -13910,6 +14064,34 @@ public:
       context.MapMemory(base, size);
       auto &cache = context.GetBufferCache();
       auto &shaders = processor.GetShCtx();
+      if (Libs::Graphics::GpuIndirectWordProbeEnabled()) {
+        auto &scheduler = context.GetCommandScheduler();
+        constexpr auto source = base + 4;
+        constexpr auto destination = base + 260;
+        cache.FillBuffer(source, sizeof(u32), 7, false);
+        cache.FillBuffer(destination, sizeof(u32), 2, false);
+        // Force a GPU-owned range. Otherwise CopyBuffer can write to guest
+        // memory while the probes still refer to the read-only stream copies.
+        const auto [buffer, offset] =
+            cache.ObtainBuffer(base, destination + sizeof(u32) - base, true);
+        const auto source_offset = offset + source - base;
+        const auto destination_offset = offset + destination - base;
+        Require(name, "reserve indirect probes", scheduler.ReserveBufferWordProbes(5),
+                "could not reserve readback slots");
+        const auto sample = [&](const char *source_phase, const char *destination_phase) {
+          scheduler.ProbeIndirectWord(buffer->Handle(), source_offset, source,
+                                      source_phase);
+          scheduler.ProbeIndirectWord(buffer->Handle(), destination_offset,
+                                      destination, destination_phase);
+          Libs::Graphics::GuestFlushBarrier(scheduler.Current().Handle());
+        };
+        sample("copy-source-before", "copy-destination-before");
+        cache.CopyBuffer(destination, source, sizeof(u32), false, false);
+        sample("copy-source-after", "copy-destination-after");
+        scheduler.ProbeIndirectWord(buffer->Handle(), destination_offset,
+                                    destination, "draw-before");
+        Libs::Graphics::GuestFlushBarrier(scheduler.Current().Handle());
+      }
       for (u32 wave_size : {32u, 64u}) {
         for (const auto groups :
              {std::array{3u, 1u, 1u}, std::array{2u, 2u, 2u}}) {

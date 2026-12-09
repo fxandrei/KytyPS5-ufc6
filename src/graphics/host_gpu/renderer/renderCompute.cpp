@@ -34,6 +34,7 @@
 #include <bit>
 #include <array>
 #include <atomic>
+#include <charconv>
 #include <cmath>
 #include <cstring>
 #include <chrono>
@@ -48,6 +49,37 @@
 #include <vector>
 
 namespace Libs::Graphics {
+namespace {
+
+// KYTY_GPU_MARKERS (diagnostic, 2026-12-07): GPU time of what a dispatch records before its own
+// timer (texture refreshes, buffer syncs, barriers and, for ray queries, the TLAS mirror) as
+// "prep cs h<hash>[ rq]". Without KYTY_GPU_MARKERS BeginGpuMarker returns UINT32_MAX.
+class DispatchPrepMarker final {
+public:
+	DispatchPrepMarker(CommandScheduler& scheduler, uint64_t hash, bool ray_query)
+	    : m_scheduler(scheduler), m_scope(scheduler.BeginGpuMarker()), m_hash(hash),
+	      m_ray_query(ray_query) {}
+	~DispatchPrepMarker() { End(); }
+	DispatchPrepMarker(const DispatchPrepMarker&)            = delete;
+	DispatchPrepMarker& operator=(const DispatchPrepMarker&) = delete;
+
+	void End() {
+		if (m_scope != UINT32_MAX) {
+			m_scheduler.EndGpuMarker(
+			    m_scope, fmt::format("prep cs h{:016x}{}", m_hash, m_ray_query ? " rq" : ""));
+			m_scope = UINT32_MAX;
+		}
+	}
+
+private:
+	CommandScheduler& m_scheduler;
+	uint32_t          m_scope;
+	uint64_t          m_hash;
+	bool              m_ray_query;
+};
+
+} // namespace
+
 static bool FillSourcesDisjoint(std::span<const ShaderRecompiler::IR::DescriptorValue> sources,
                                 GuestRange destination, uint32_t output_buffer = UINT32_MAX) {
 	for (uint32_t i = 0; i < sources.size(); ++i) {
@@ -289,6 +321,252 @@ static bool ComputeDiagnosticEnabled() {
 	return enabled;
 }
 
+static CommandScheduler::IndirectCopyNote DescribeIndirectCopy(RenderContext& context,
+                                                               const PreparedBindings& bindings,
+                                                               uint64_t module) {
+	CommandScheduler::IndirectCopyNote note {};
+	note.module = module;
+	if (bindings.shader_data.size() >= note.extent.size()) {
+		std::copy_n(bindings.shader_data.begin(), note.extent.size(), note.extent.begin());
+	}
+	auto& cache = context.GetBufferCache();
+	const auto& stream = cache.GetUtilityBuffer(MemoryUsage::Stream);
+	for (size_t i = 0; i < note.bindings.size(); ++i) {
+		const auto& guest = bindings.buffer_sources[i];
+		const auto& native = bindings.buffers[i];
+		auto& binding = note.bindings[i];
+		binding.buffer = native.buffer;
+		binding.offset = native.offset;
+		binding.range  = native.range;
+		binding.guest  = guest.address;
+		binding.size   = guest.size;
+		if (!native.buffer) continue;
+		if (native.buffer == stream.Handle()) {
+			binding.memory_usage = static_cast<int>(MemoryUsage::Stream);
+			// This buffer holds an upload made by the recording thread. Capture
+			// its first guest word now, before the stream can recycle the range.
+			if (guest.size >= sizeof(uint32_t) && native.range != vk::WholeSize &&
+			    native.range >= guest.size) {
+				const auto offset = native.offset + (native.range - guest.size);
+				const auto mapped = stream.Mapped();
+				if (offset <= mapped.size() && mapped.size() - offset >= sizeof(uint32_t)) {
+					uint32_t word = 0;
+					std::memcpy(&word, mapped.data() + offset, sizeof(word));
+					binding.stream_first_word = word;
+				}
+			}
+		} else if (guest.id) {
+			const auto& buffer = cache.GetBuffer(guest.id);
+			if (buffer.Handle() == native.buffer) {
+				binding.memory_usage = static_cast<int>(buffer.Usage());
+				binding.last_write_tick = buffer.LastGpuWriteTick();
+				binding.object          = &buffer;
+			}
+		}
+	}
+	const auto& source = note.bindings[0];
+	if (source.size == sizeof(uint32_t) &&
+	    source.memory_usage == static_cast<int>(MemoryUsage::Guest)) {
+		BufferWriteOrigin origin;
+		const auto writer = cache.NewestCoveringWrite(source.guest, &origin);
+		note.source_sequence = cache.NextWriteTraceSequence();
+		if (writer.end > source.guest && writer.end - source.guest >= source.size) {
+			note.origin              = origin;
+			note.source_writer       = writer.writer;
+			note.source_writer_tick  = writer.tick;
+			note.source_write_begin  = writer.begin;
+			note.source_write_end    = writer.end;
+		}
+	}
+	return note;
+}
+
+// KYTY_BINDING_NOTES: the buffer bindings of a selected dispatch, for the stall report.
+static void NoteSelectedBindings(RenderContext& context, CommandScheduler& scheduler,
+                                 const PreparedBindings& bindings, uint64_t submit,
+                                 uint64_t shader, uint64_t module, uint32_t x, uint32_t y,
+                                 uint32_t z, bool indirect) {
+	CommandScheduler::BindingNote note {};
+	note.submit   = submit;
+	note.shader   = shader;
+	note.module   = module;
+	note.groups   = {x, y, z};
+	note.indirect = indirect;
+	note.user_count =
+	    static_cast<uint32_t>(std::min<size_t>(bindings.shader_data.size(), note.user.size()));
+	std::copy_n(bindings.shader_data.begin(), note.user_count, note.user.begin());
+	auto&       cache  = context.GetBufferCache();
+	const auto& stream = cache.GetUtilityBuffer(MemoryUsage::Stream);
+	const auto  count  = std::min(bindings.buffers.size(), bindings.buffer_sources.size());
+	note.count         = static_cast<uint32_t>(std::min<size_t>(count, note.slots.size()));
+	for (uint32_t i = 0; i < note.count; ++i) {
+		const auto& guest  = bindings.buffer_sources[i];
+		const auto& native = bindings.buffers[i];
+		auto&       slot   = note.slots[i];
+		slot.native        = native.buffer;
+		slot.native_offset = native.offset;
+		slot.range         = native.range;
+		slot.guest         = guest.address;
+		slot.size          = guest.size;
+		if (!native.buffer) continue;
+		if (native.range != vk::WholeSize && native.range >= guest.size) {
+			slot.guest_offset = native.offset + (native.range - guest.size);
+		}
+		if (native.buffer == stream.Handle()) {
+			slot.usage = static_cast<int>(MemoryUsage::Stream);
+			// A CPU upload the stream may recycle: copy its first words now.
+			const auto mapped = stream.Mapped();
+			if (slot.guest_offset != UINT64_MAX && slot.guest_offset <= mapped.size()) {
+				const auto words = static_cast<uint32_t>(std::min<uint64_t>(
+				    {guest.size / 4u, slot.record_words.size(),
+				     (mapped.size() - slot.guest_offset) / 4u}));
+				std::memcpy(slot.record_words.data(), mapped.data() + slot.guest_offset, words * 4u);
+				slot.record_count = words;
+			}
+		} else if (guest.id) {
+			const auto& buffer = cache.GetBuffer(guest.id);
+			if (buffer.Handle() == native.buffer) {
+				slot.usage  = static_cast<int>(buffer.Usage());
+				slot.object = &buffer;
+			}
+		}
+		if (guest.address != 0 && guest.size >= 4u) {
+			BufferWriteOrigin origin;
+			const auto        writer = cache.NewestCoveringWrite(guest.address, &origin);
+			slot.writer_begin        = writer.begin;
+			slot.writer_end          = writer.end;
+			slot.writer_tick         = writer.tick;
+			slot.writer_shader       = writer.writer;
+			slot.origin              = origin;
+		}
+	}
+	scheduler.NoteBindings(note);
+}
+
+// This copy shader uses the same DWORD index for both bindings. Target small
+// writes covering the instance word of the observed 256-byte-aligned records.
+struct IndirectCopyProbe {
+	struct Word {
+		vk::Buffer buffer;
+		uint64_t offset;
+		uint64_t guest;
+	};
+	Word source {};
+	Word destination {};
+
+	static IndirectCopyProbe Find(const PreparedBindings& bindings) {
+		if (bindings.buffer_sources.size() != 2 || bindings.buffers.size() != 2) return {};
+		const auto& destination = bindings.buffer_sources[1];
+		const auto relative = (4u - destination.address) & 255u;
+		if (destination.size > sizeof(vk::DrawIndirectCommand) ||
+		    relative + sizeof(uint32_t) > destination.size)
+			return {};
+		const auto word = [&](size_t index) -> Word {
+			const auto& guest = bindings.buffer_sources[index];
+			const auto& native = bindings.buffers[index];
+			if (guest.address == 0 || relative + sizeof(uint32_t) > guest.size ||
+			    native.buffer == nullptr || native.range == vk::WholeSize ||
+			    native.range < guest.size)
+				return {};
+			const auto offset = native.offset + (native.range - guest.size) + relative;
+			if ((offset & 3u) != 0) return {};
+			return {native.buffer, offset, guest.address + relative};
+		};
+		return {word(0), word(1)};
+	}
+
+	void Capture(CommandScheduler& scheduler, vk::CommandBuffer command, bool before) const {
+		if (source.buffer != nullptr)
+			scheduler.ProbeIndirectWord(source.buffer, source.offset, source.guest,
+			                            before ? "copy-source-before" : "copy-source-after");
+		scheduler.ProbeIndirectWord(destination.buffer, destination.offset, destination.guest,
+		                            before ? "copy-destination-before" : "copy-destination-after");
+		// The instrumentation adds transfer reads. Keep subsequent writes behind them.
+		GuestFlushBarrier(command);
+	}
+};
+
+// Ordered GPU-side samples from the final Vulkan descriptor. The same guest range
+// can move between native buffers between dispatches. Keep both identities in the CSV.
+// KYTY_COUNT_TRACE: what reached the selected consumer binding since its previous dispatch, after
+// its bindings are prepared and before its work is recorded.
+static void ReportCountTrace(RenderContext& context, const PreparedBindings& bindings, uint64_t hash,
+                             uint64_t submit) {
+	if (!BufferCache::CountTraceEnabled()) [[likely]] return;
+	const auto [shader, slot] = BufferCache::CountTraceConsumer();
+	if (hash != shader || slot >= bindings.buffer_sources.size()) return;
+	const auto& guest = bindings.buffer_sources[slot];
+	context.GetBufferCache().ReportCountTrace(hash, submit, guest.address, guest.size);
+}
+
+struct ComputeBindingProbe {
+	vk::Buffer buffer {};
+	uint64_t offset {}, guest {}, size {}, hash {}, submit {};
+	uint32_t slot {}, extra {};
+
+	static ComputeBindingProbe Find(CommandScheduler& scheduler, const PreparedBindings& bindings,
+	                                uint64_t hash, uint64_t submit) {
+		if (!GpuComputeBindingProbeEnabled()) return {};
+		static const auto slots = [] {
+			std::unordered_map<uint64_t, uint32_t> result;
+			const char* value = std::getenv("KYTY_GPU_BUFFER_WORD_SLOTS");
+			std::string_view list = value ? value : "";
+			// One hex shader hash and decimal buffer slot per entry, e.g. abcd:3+ef01:1.
+			while (!list.empty()) {
+				const auto end = list.find('+');
+				const auto entry = list.substr(0, end);
+				const auto colon = entry.find(':');
+				if (colon == entry.npos) return decltype(result){};
+				const auto* first = entry.data();
+				const auto* last = first + entry.size();
+				uint64_t shader {};
+				uint32_t slot {};
+				const auto h = std::from_chars(first, first + colon, shader, 16);
+				const auto s = std::from_chars(first + colon + 1, last, slot);
+				if (h.ec != std::errc{} || h.ptr != first + colon || s.ec != std::errc{} ||
+				    s.ptr != last || !result.emplace(shader, slot).second) return decltype(result){};
+				if (end == list.npos) break;
+				list.remove_prefix(end + 1);
+			}
+			return result;
+		}();
+		const auto selected = slots.find(hash);
+		if (selected == slots.end()) return {};
+		const auto slot = selected->second;
+		if (slot >= bindings.buffers.size() || slot >= bindings.buffer_sources.size()) return {};
+		const auto& native = bindings.buffers[slot];
+		const auto& guest = bindings.buffer_sources[slot];
+		if (!native.buffer || !guest.address || guest.size < 4 || native.range == vk::WholeSize ||
+		    native.range < guest.size || native.range > UINT64_MAX - native.offset) return {};
+		const uint64_t offset = native.offset + (native.range - guest.size);
+		if ((offset & 3u) != 0) return {};
+		static const uint32_t extra_offset = [] {
+			const char* value = std::getenv("KYTY_GPU_BUFFER_WORD_BYTE_OFFSET");
+			if (!value) return 0u;
+			uint32_t bytes {};
+			const char* end = value + std::strlen(value);
+			const auto parsed = std::from_chars(value, end, bytes);
+			return parsed.ec == std::errc{} && parsed.ptr == end && (bytes & 3u) == 0 ? bytes : 0u;
+		}();
+		const uint32_t extra = extra_offset <= guest.size - 4 ? extra_offset : 0;
+		if (!scheduler.ReserveBufferWordProbes(extra ? 4 : 2)) return {};
+		return {native.buffer, offset, guest.address, guest.size, hash, submit, slot, extra};
+	}
+
+	void Capture(CommandScheduler& scheduler, vk::CommandBuffer command, const char* phase) const {
+		if (!buffer) return;
+		const auto handle = std::bit_cast<uint64_t>(static_cast<VkBuffer>(buffer));
+		const auto sample = [&](uint32_t relative) {
+			scheduler.ProbeBufferWord(buffer, offset + relative,
+			    fmt::format("cs-binding h{:016x} {} submit={} slot={} guest={:#x} size={} native={:#x} rel={}",
+			                hash, phase, submit, slot, guest, size, handle, relative));
+		};
+		sample(0);
+		if (extra) sample(extra);
+		GuestFlushBarrier(command);
+	}
+};
+
 static bool TraceComputeDiagnostic(RenderContext& context, const ShaderComputeInputInfo& input,
                                    const PreparedBindings& bindings, bool indirect, bool& isolate) {
 	struct Trace {
@@ -504,7 +782,8 @@ bool RenderExecutor::TryConsumeComputeFill(const ShaderComputeInputInfo& input,
 		}
 		// Metadata need not have an image backing yet. Keep proven fills in guest memory
 		// when CPU-owned, so color-clear discovery can read them without a GPU download.
-		m_context.GetBufferCache().FillBuffer(descriptor.Base48(), size, packed_clear, false);
+		m_context.GetBufferCache().FillBuffer(descriptor.Base48(), size, packed_clear, false, 0,
+		                                      "compute-fill");
 	}
 	static std::atomic<uint32_t> logged_clears {0};
 	if (logged_clears.fetch_add(1, std::memory_order_relaxed) < 32) {
@@ -736,6 +1015,9 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
 	                         thread_group_z, mode);
 
 	buffer.EndRendering();
+	DispatchPrepMarker prep_marker {
+	    m_context.GetCommandScheduler(), program.shader_hash,
+	    program.bindings.ray_query_dword != ShaderRecompiler::IR::PushData::NoStart};
 	auto& pipeline = m_context.GetPipelineCache().GetComputePipeline(input_info);
 	auto& bindings = m_compute_bindings;
 	PrepareBindings(input_info.stage, bindings);
@@ -843,7 +1125,34 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
 	bool isolate = false;
 	const bool diagnostic = ComputeDiagnosticEnabled() &&
 	                        TraceComputeDiagnostic(m_context, input_info, bindings, false, isolate);
+	// Sample the first two GDS words around a selected direct dispatch. The GPU copies
+	// preserve the ordering of DMA writes and shader atomics to this shared buffer.
+	const bool probe_gds = diagnostic && program.info.uses_gds && GpuGdsWordProbeEnabled() &&
+	                       scheduler.ReserveBufferWordProbes(4);
+	IndirectCopyProbe indirect_copy {};
+	if (GpuIndirectWordProbeEnabled() && program.shader_hash == 0x87ed4ea1bccbd79a &&
+	    (thread_group_x | thread_group_y | thread_group_z) == 1u) [[unlikely]] {
+		indirect_copy = IndirectCopyProbe::Find(bindings);
+	}
+	const bool probe_indirect_copy = indirect_copy.destination.buffer != nullptr &&
+	                                 scheduler.ReserveBufferWordProbes(4);
+	const auto sample_gds = [&](const char* phase) {
+		const auto gds = bindings.gds.buffer;
+		for (uint32_t word = 0; word < 2; ++word) {
+			scheduler.ProbeBufferWord(gds, word * sizeof(uint32_t),
+			    fmt::format("cs-h{:016x} {} gds[{}] groups={}x{}x{}", program.shader_hash,
+			                phase, word, thread_group_x, thread_group_y, thread_group_z));
+		}
+		// Order reads by the transfer commands before subsequent GDS writes.
+		GuestFlushBarrier(vk_buffer);
+	};
+	if (probe_gds) sample_gds("before");
+	if (probe_indirect_copy) indirect_copy.Capture(scheduler, vk_buffer, true);
+	const auto binding_probe = ComputeBindingProbe::Find(scheduler, bindings, program.shader_hash, submit_id);
+	binding_probe.Capture(scheduler, vk_buffer, "before");
+	ReportCountTrace(m_context, bindings, program.shader_hash, submit_id);
 	if (isolate) GuestFlushBarrier(vk_buffer);
+	prep_marker.End();
 	const auto gpu_timer = diagnostic ? scheduler.BeginGpuMarker() : scheduler.BeginGpuShaderTimer();
 	// A timestamp orders earlier work but does not gate later work. Keep the
 	// diagnostic dispatch after its start stamp, and its successor after the end stamp.
@@ -858,8 +1167,20 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
 	};
 	scheduler.GpuCheckpoint(label);
 	if (CommandScheduler::HangDiagEnabled()) [[unlikely]] {
+		std::optional<CommandScheduler::IndirectCopyNote> copy;
+		if (CommandScheduler::IndirectCopyNotesEnabled() && program.shader_hash == 0x87ed4ea1bccbd79a &&
+		    (thread_group_x | thread_group_y | thread_group_z) == 1u &&
+		    bindings.buffers.size() == 2 && bindings.buffer_sources.size() == 2) {
+			copy = DescribeIndirectCopy(m_context, bindings, input_info.stage.module->id);
+		}
 		scheduler.NoteHangWork('C', program.shader_hash, cs_regs.cs_regs.data_addr, thread_group_x,
-		                       thread_group_y, thread_group_z);
+		                       thread_group_y, thread_group_z, nullptr, 0, false, false, 0,
+		                       copy ? &*copy : nullptr);
+		if (CommandScheduler::BindingNotesSelected(program.shader_hash)) {
+			NoteSelectedBindings(m_context, scheduler, bindings, submit_id, program.shader_hash,
+			                     input_info.stage.module->id, thread_group_x, thread_group_y,
+			                     thread_group_z, false);
+		}
 	}
 	constexpr uint32_t DISPATCH_INITIATOR_ORDERED_APPEND_ENABLE = 1u << 3u;
 	const uint64_t     group_threads = uint64_t {std::max(input_info.threads_num[0], 1u)} *
@@ -877,8 +1198,18 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
 	}();
 	const bool ordered_serial = ordered_serial_mode == 1 ||
 	                            (ordered_serial_mode == 2 && Common::AbSwitch::Enabled(40));
-	if ((mode & DISPATCH_INITIATOR_ORDERED_APPEND_ENABLE) != 0 && program.info.uses_gds &&
-	    (ordered_serial || (group_threads <= input_info.wave_size && !input_info.lds_storage))) {
+	const bool split_ordered = (mode & DISPATCH_INITIATOR_ORDERED_APPEND_ENABLE) != 0 &&
+	                           program.info.uses_gds &&
+	                           (ordered_serial ||
+	                            (group_threads <= input_info.wave_size && !input_info.lds_storage));
+	const bool dispatch = split_ordered || !SkipComputeShader(program.shader_hash);
+	if (dispatch && program.info.uses_gds && CommandScheduler::GdsStallNotesEnabled()) [[unlikely]] {
+		scheduler.NoteGdsOperation({
+		    .kind = CommandScheduler::GdsNote::Kind::Dispatch, .submit = submit_id,
+		    .shader = program.shader_hash, .module = input_info.stage.module->id,
+		    .groups = {thread_group_x, thread_group_y, thread_group_z}});
+	}
+	if (split_ordered) {
 		// A single guest wave per group can run in launch order without a device-wide
 		// spinlock. Keep the guest workgroup IDs when splitting the dispatch.
 		for (uint32_t z = 0; z < thread_group_z; ++z) {
@@ -891,7 +1222,7 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
 				}
 			}
 		}
-	} else if (!SkipComputeShader(input_info.stage.module->info.shader_hash)) {
+	} else if (dispatch) {
 		vk_buffer.dispatch(thread_group_x, thread_group_y, thread_group_z);
 	}
 	if (isolate) GuestFlushBarrier(vk_buffer);
@@ -900,6 +1231,12 @@ void RenderExecutor::DispatchDirect(uint64_t submit_id, CommandBuffer& buffer,
 		scheduler.EndGpuMarker(gpu_timer, diagnostic ? (isolate ? "isolated " : "selected ") + label() : label());
 		if (isolate) GuestFlushBarrier(vk_buffer);
 	}
+	if (probe_gds) {
+		scheduler.GpuCheckpoint([&] { return "after " + label(); });
+		sample_gds("after");
+	}
+	if (probe_indirect_copy) indirect_copy.Capture(scheduler, vk_buffer, false);
+	binding_probe.Capture(scheduler, vk_buffer, "after");
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::Dispatches);
 	// Groups are non-zero here, so an OR of 1 means 1x1x1.
 	if ((thread_group_x | thread_group_y | thread_group_z) == 1u) {
@@ -975,6 +1312,10 @@ void RenderExecutor::DispatchIndirect(uint64_t submit_id, CommandBuffer& buffer,
 	timer.Phase(Common::DebugCounters::Counter::DispatchProgramNs);
 	TraceByteStorageFallback("indirect-unresolved", input_info, args.x, args.y, args.z, mode);
 	buffer.EndRendering();
+	DispatchPrepMarker prep_marker {
+	    m_context.GetCommandScheduler(), input_info.stage.module->info.shader_hash,
+	    input_info.stage.module->info.bindings.ray_query_dword !=
+	        ShaderRecompiler::IR::PushData::NoStart};
 	auto& pipeline = m_context.GetPipelineCache().GetComputePipeline(input_info);
 	auto& bindings = m_compute_bindings;
 	PrepareBindings(input_info.stage, bindings);
@@ -1021,7 +1362,11 @@ void RenderExecutor::DispatchIndirect(uint64_t submit_id, CommandBuffer& buffer,
 	bool isolate = false;
 	const bool diagnostic = ComputeDiagnosticEnabled() &&
 	                        TraceComputeDiagnostic(m_context, input_info, bindings, true, isolate);
+	const auto binding_probe = ComputeBindingProbe::Find(scheduler, bindings, program.shader_hash, submit_id);
+	binding_probe.Capture(scheduler, vk_buffer, "before");
+	ReportCountTrace(m_context, bindings, program.shader_hash, submit_id);
 	if (isolate) GuestFlushBarrier(vk_buffer);
+	prep_marker.End();
 	const auto gpu_timer = diagnostic ? scheduler.BeginGpuMarker() : scheduler.BeginGpuShaderTimer();
 	if (isolate && gpu_timer != UINT32_MAX) GuestFlushBarrier(vk_buffer);
 	const auto label = [&] {
@@ -1031,10 +1376,20 @@ void RenderExecutor::DispatchIndirect(uint64_t submit_id, CommandBuffer& buffer,
 	if (CommandScheduler::HangDiagEnabled()) [[unlikely]] {
 		scheduler.NoteHangWork('C', program.shader_hash, cs_regs.cs_regs.data_addr, 0, 0, 0,
 		                       nullptr, 0, false, true);
+		if (CommandScheduler::BindingNotesSelected(program.shader_hash)) {
+			NoteSelectedBindings(m_context, scheduler, bindings, submit_id, program.shader_hash,
+			                     input_info.stage.module->id, 0, 0, 0, true);
+		}
 	}
 	if (!SkipComputeShader(program.shader_hash)) {
+		if (program.info.uses_gds && CommandScheduler::GdsStallNotesEnabled()) [[unlikely]] {
+			scheduler.NoteGdsOperation({
+			    .kind = CommandScheduler::GdsNote::Kind::DispatchIndirect, .submit = submit_id,
+			    .shader = program.shader_hash, .module = input_info.stage.module->id});
+		}
 		vk_buffer.dispatchIndirect(args_buffer->Handle(), args_offset);
 	}
+	binding_probe.Capture(scheduler, vk_buffer, "after");
 	if (isolate) GuestFlushBarrier(vk_buffer);
 	m_context.GetBufferCache().RetagGpuWrites();
 	if (gpu_timer != UINT32_MAX) {

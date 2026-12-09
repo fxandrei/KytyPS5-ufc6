@@ -4,6 +4,7 @@
 #include "common/assert.h"
 #include "common/profiler.h"
 #include "graphics/host_gpu/graphicContext.h"
+#include "graphics/host_gpu/memoryGauges.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
 
 #include <cstring>
@@ -46,6 +47,21 @@ constexpr vk::AccessFlags MEMORY_ACCESS =
 		case MemoryUsage::Download: return VMA_MEMORY_USAGE_AUTO_PREFER_HOST;
 	}
 	return VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE;
+}
+
+// MemoryGauges owner of a buffer: by usage when VMA placed it in device-local memory.
+[[nodiscard]] MemoryGauges::Kind BufferGaugeKind(MemoryUsage usage, VkMemoryPropertyFlags properties) {
+	if ((properties & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) == 0) {
+		return MemoryGauges::KindHostMemory;
+	}
+	switch (usage) {
+		case MemoryUsage::Guest: return MemoryGauges::KindGuestBuffer;
+		case MemoryUsage::DeviceLocal: return MemoryGauges::KindDeviceBuffer;
+		case MemoryUsage::Stream: return MemoryGauges::KindStreamBuffer;
+		case MemoryUsage::Upload: return MemoryGauges::KindUploadBuffer;
+		case MemoryUsage::Download: return MemoryGauges::KindDownloadBuffer;
+	}
+	return MemoryGauges::KindDeviceBuffer;
 }
 
 [[nodiscard]] bool AlignUp(uint64_t value, uint64_t alignment, uint64_t& result) {
@@ -106,6 +122,8 @@ Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, MemoryUsag
 	VkMemoryPropertyFlags properties = 0;
 	vmaGetAllocationMemoryProperties(graphics.allocator, m_allocation, &properties);
 	m_coherent = (properties & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0;
+	MemoryGauges::Add(BufferGaugeKind(usage, properties),
+	                  static_cast<int64_t>(allocation_result.size), 1);
 	if (allocation_result.pMappedData != nullptr) {
 		m_mapped = {static_cast<uint8_t*>(allocation_result.pMappedData),
 		            static_cast<size_t>(size)};
@@ -114,6 +132,12 @@ Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, MemoryUsag
 
 Buffer::~Buffer() {
 	if (m_buffer != nullptr) {
+		VmaAllocationInfo     allocation {};
+		VkMemoryPropertyFlags properties = 0;
+		vmaGetAllocationInfo(m_graphics->allocator, m_allocation, &allocation);
+		vmaGetAllocationMemoryProperties(m_graphics->allocator, m_allocation, &properties);
+		MemoryGauges::Add(BufferGaugeKind(m_usage, properties),
+		                  -static_cast<int64_t>(allocation.size), -1);
 		vmaDestroyBuffer(m_graphics->allocator, m_buffer, m_allocation);
 	}
 }

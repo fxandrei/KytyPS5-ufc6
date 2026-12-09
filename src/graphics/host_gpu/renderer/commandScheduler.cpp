@@ -4,6 +4,7 @@
 #include "common/assert.h"
 #include "common/corePlacement.h"
 #include "common/debugCounters.h"
+#include "common/frameTrace.h"
 #include "common/logging/log.h"
 #include "common/profiler.h"
 #include "graphics/guest_gpu/graphicsRun.h"
@@ -21,9 +22,11 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <mutex>
 #include <optional>
 #include <string>
+#include <system_error>
 #include <unordered_map>
 #include <utility>
 
@@ -95,6 +98,30 @@ bool GpuBufferWordProbeEnabled() noexcept {
 	return enabled;
 }
 
+bool GpuGdsWordProbeEnabled() noexcept {
+	static const bool enabled = [] {
+		const char* stage = std::getenv("KYTY_GPU_BUFFER_WORD_STAGE");
+		return GpuBufferWordProbeEnabled() && stage != nullptr && std::string_view(stage) == "gds";
+	}();
+	return enabled;
+}
+
+bool GpuComputeBindingProbeEnabled() noexcept {
+	static const bool enabled = [] {
+		const char* stage = std::getenv("KYTY_GPU_BUFFER_WORD_STAGE");
+		return GpuBufferWordProbeEnabled() && stage && std::string_view(stage) == "cs-binding";
+	}();
+	return enabled;
+}
+
+bool GpuIndirectWordProbeEnabled() noexcept {
+	static const bool enabled = [] {
+		const char* stage = std::getenv("KYTY_GPU_BUFFER_WORD_STAGE");
+		return GpuBufferWordProbeEnabled() && stage != nullptr && std::string_view(stage) == "indirect";
+	}();
+	return enabled;
+}
+
 struct CommandScheduler::BufferWordProbe {
 	static constexpr uint32_t CAPACITY = 4096;
 	struct Sample {
@@ -110,6 +137,7 @@ struct CommandScheduler::BufferWordProbe {
 	uint64_t stride = 4;
 	uint32_t next = 0;
 	uint32_t reported = 0;
+	uint64_t sample_base = 0;
 
 	BufferWordProbe(GraphicContext& graphics_, CommandScheduler& scheduler): graphics(graphics_) {
 		const auto* path = std::getenv("KYTY_GPU_BUFFER_WORD_PROBE");
@@ -152,21 +180,47 @@ struct CommandScheduler::BufferWordProbe {
 			uint32_t word = 0;
 			std::memcpy(&word, readback->Mapped().data() + offset, sizeof(word));
 			const auto& sample = samples[reported];
-			std::fprintf(file, "%u,%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%u,%" PRId32 ",%s\n",
-			             reported, sample.tick, sample.source_offset, result[0], word,
+			std::fprintf(file, "%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%" PRIu64 ",%u,%" PRId32 ",%s\n",
+			             sample_base + reported, sample.tick, sample.source_offset, result[0], word,
 			             std::bit_cast<int32_t>(word), sample.label.c_str());
 		}
 		std::fflush(file);
 		if (stalled) {
-			std::printf("GPU buffer word probe: %u/%u copies available (capacity %u; no slot reuse)\n",
-			            reported, next, CAPACITY);
+			std::printf("GPU buffer word probe: %" PRIu64 "/%" PRIu64 " copies available (capacity %u)\n",
+			            sample_base + reported, sample_base + next, CAPACITY);
 			for (uint32_t i = reported; i < next; ++i) {
-				std::printf("GPU buffer word probe: pending sample %u tick %" PRIu64 " %s\n",
-				            i, samples[i].tick, samples[i].label.c_str());
+				std::printf("GPU buffer word probe: pending sample %" PRIu64 " tick %" PRIu64 " %s\n",
+				            sample_base + i, samples[i].tick, samples[i].label.c_str());
 			}
 		}
 	}
 };
+
+bool CommandScheduler::ReserveBufferWordProbes(uint32_t count) {
+	if (!m_buffer_word_probe) m_buffer_word_probe = std::make_unique<BufferWordProbe>(m_graphics, *this);
+	auto& probe = *m_buffer_word_probe;
+	if (!probe.file) return false;
+	if (probe.next + count <= BufferWordProbe::CAPACITY) return true;
+	// Admit the whole group. Recycle only after every copy has retired,
+	// its CPU value has been saved, and its timestamp can safely be reset.
+	const auto completed = m_master.KnownGpuTick();
+	if (completed < probe.samples[probe.next - 1].tick) return false;
+	probe.Report(false, completed);
+	if (probe.reported != probe.next) return false;
+	if (m_graphics.host_query_reset_enabled) {
+		m_graphics.device.resetQueryPool(probe.queries, 0, BufferWordProbe::CAPACITY);
+	}
+	probe.sample_base += probe.next;
+	probe.next = probe.reported = 0;
+	return true;
+}
+
+void CommandScheduler::ProbeIndirectWord(vk::Buffer source, uint64_t offset, uint64_t guest,
+                                         std::string_view phase) {
+	const auto handle = std::bit_cast<uint64_t>(static_cast<VkBuffer>(source));
+	ProbeBufferWord(source, offset, fmt::format("indirect {} guest={:#x} native={:#x}", phase, guest,
+	                                           handle));
+}
 
 void CommandScheduler::ProbeBufferWord(vk::Buffer source, uint64_t offset, std::string_view label) {
 	if (!GpuBufferWordProbeEnabled() || source == nullptr || (offset & 3u) != 0) return;
@@ -174,7 +228,7 @@ void CommandScheduler::ProbeBufferWord(vk::Buffer source, uint64_t offset, std::
 	auto& probe = *m_buffer_word_probe;
 	if (probe.file == nullptr) return;
 	probe.Report(false, m_master.KnownGpuTick());
-	// Every slot/query is written only once, so an old availability bit cannot publish a new copy.
+	// Dispatch and indirect batches reserve retired slots first. Filter probes use one batch.
 	if (probe.next == BufferWordProbe::CAPACITY) return;
 	EndRendering();
 	const auto command = Current().Handle();
@@ -288,15 +342,414 @@ bool CommandScheduler::HangDiagEnabled() noexcept {
 	return enabled;
 }
 
+bool CommandScheduler::IndirectCopyNotesEnabled() noexcept {
+	static const bool enabled = [] {
+		const char* value = std::getenv("KYTY_INDIRECT_COPY_NOTES");
+		return HangDiagEnabled() && value != nullptr && std::string_view(value) == "1";
+	}();
+	return enabled;
+}
+
+bool CommandScheduler::GdsStallNotesEnabled() noexcept {
+	static const bool enabled = [] {
+		const char* value = std::getenv("KYTY_GDS_STALL_NOTES");
+		return value != nullptr && std::string_view(value) == "1";
+	}();
+	return enabled;
+}
+
+static void PrintSourceOrigin(const char* consumer, uint64_t tick, uint64_t order, uint64_t sequence,
+                              uint64_t guest, const char* packet, const BufferWriteOrigin& origin) {
+	std::printf("word-origin: consumer=%s tick=%" PRIu64 " order=%" PRIu64 " seq=%" PRIu64
+	            " guest=%#" PRIx64 " packet=%s site=%s writer-packet=%s writer-submit=%" PRIu64
+	            " writer-seq=%" PRIu64 " record-tick=%" PRIu64 " writer-native=%#" PRIx64
+	            " writer-offset=%" PRIu64 " input=%#" PRIx64 " input-native=%#" PRIx64
+	            " input-offset=%" PRIu64 " stream-word=%" PRId64 "\n",
+	            consumer, tick, order, sequence, guest, packet, origin.site, origin.packet,
+	            origin.submit, origin.sequence, origin.record_tick, origin.native, origin.offset,
+	            origin.input, origin.input_native, origin.input_offset, origin.stream_word);
+}
+
+bool CommandScheduler::BindingNotesSelected(uint64_t shader_hash) noexcept {
+	// "all" selects every compute dispatch (for the test fixtures).
+	static const bool all = [] {
+		const char* value = std::getenv("KYTY_BINDING_NOTES");
+		return HangDiagEnabled() && value != nullptr && std::string_view(value) == "all";
+	}();
+	static const std::vector<uint64_t> selected = [] {
+		std::vector<uint64_t> hashes;
+		const char*           value = std::getenv("KYTY_BINDING_NOTES");
+		if (!HangDiagEnabled() || value == nullptr || all) return hashes;
+		// Hex hashes; any other character separates them ('+' in comma-separated launchers).
+		uint64_t hash   = 0;
+		int      digits = 0;
+		for (const char* c = value;; ++c) {
+			const char ch    = *c;
+			const int  digit = ch >= '0' && ch <= '9'   ? ch - '0'
+			                   : ch >= 'a' && ch <= 'f' ? ch - 'a' + 10
+			                   : ch >= 'A' && ch <= 'F' ? ch - 'A' + 10
+			                                            : -1;
+			if (digit >= 0) {
+				hash = (hash << 4u) | static_cast<uint64_t>(digit);
+				++digits;
+				continue;
+			}
+			if (digits != 0) hashes.push_back(hash);
+			hash   = 0;
+			digits = 0;
+			if (ch == '\0') break;
+		}
+		std::printf("binding-note: enabled hashes=%zu capacity=%u\n", hashes.size(), BINDING_NOTES);
+		return hashes;
+	}();
+	if (all) return true;
+	return !selected.empty() &&
+	       std::find(selected.begin(), selected.end(), shader_hash) != selected.end();
+}
+
+void CommandScheduler::NoteGuestSlice(uint32_t queue, uint64_t submit, bool first) {
+	if (!HangDiagEnabled() && !GdsStallNotesEnabled()) return;
+	std::lock_guard lock(m_hang_mutex);
+	if (m_slice_notes.empty()) m_slice_notes.resize(SLICE_NOTES);
+	m_guest_queue = queue;
+	m_guest_slice = ++m_slice_next;
+	m_slice_notes[m_guest_slice % SLICE_NOTES] = {
+	    .slice = m_guest_slice, .submit = submit, .start_tick = CurrentTick(), .queue = queue,
+	    .first = first};
+}
+
+void CommandScheduler::NoteGuestSliceEnd(bool complete) {
+	if (!HangDiagEnabled() && !GdsStallNotesEnabled()) return;
+	std::lock_guard lock(m_hang_mutex);
+	if (m_slice_notes.empty() || m_guest_slice == 0) return;
+	auto& note = m_slice_notes[m_guest_slice % SLICE_NOTES];
+	if (note.slice != m_guest_slice) return;
+	note.end_tick = CurrentTick();
+	note.complete = complete;
+	note.ended    = true;
+}
+
+void CommandScheduler::NoteBindings(const BindingNote& note) {
+	std::lock_guard lock(m_hang_mutex);
+	if (m_binding_notes.empty()) m_binding_notes.resize(BINDING_NOTES);
+	auto& slot  = m_binding_notes[m_binding_next++ % BINDING_NOTES];
+	slot        = note;
+	slot.tick   = CurrentTick();
+	slot.queue  = m_guest_queue;
+	slot.slice  = m_guest_slice;
+}
+
+void CommandScheduler::ReportBindingNotes(uint64_t finished, bool timeline_available) {
+	std::lock_guard lock(m_hang_mutex);
+	if (m_binding_notes.empty()) return;
+	const auto count = m_binding_next;
+	const auto first = count - std::min<uint64_t>(BINDING_NOTES, count);
+	// 24 finished dispatches for context, then the unfinished ones from the oldest tick on.
+	uint64_t first_live = count;
+	while (first_live > first &&
+	       m_binding_notes[(first_live - 1) % BINDING_NOTES].tick > finished) {
+		--first_live;
+	}
+	const auto start   = first_live - std::min<uint64_t>(24, first_live - first);
+	uint64_t   printed = 0;
+	// KYTY_BINDING_DUMP: the bound bytes while the mappings are readable, once per stuck tick
+	// that holds a selected dispatch, 4 times per process at most, each in its own folder.
+	static const char* dump_root    = std::getenv("KYTY_BINDING_DUMP");
+	static int         dump_reports = 0;
+	static uint64_t    dumped_tick  = 0;
+	std::string        dump_dir;
+	std::FILE*         manifest   = nullptr;
+	uint64_t           dump_total = 0;
+	constexpr uint64_t DUMP_BINDING_CAP = 16ull << 20u;
+	constexpr uint64_t DUMP_TOTAL_CAP   = 512ull << 20u;
+	const auto write_dump = [&](const std::string& name, const uint8_t* data, uint64_t bytes) {
+		const auto path = dump_dir + "/" + name;
+		std::FILE* file = std::fopen(path.c_str(), "wb");
+		if (file == nullptr) {
+			std::printf("binding-dump: cannot write %s\n", path.c_str());
+			return false;
+		}
+		const auto written = std::fwrite(data, 1, static_cast<size_t>(bytes), file);
+		std::fclose(file);
+		dump_total += written;
+		return written == bytes;
+	};
+	// KYTY_BINDING_DUMP_TRIGGER=<hash>: only a stuck tick holding that program is dumped.
+	static const uint64_t dump_trigger = [] {
+		const char* value = std::getenv("KYTY_BINDING_DUMP_TRIGGER");
+		return value != nullptr ? std::strtoull(value, nullptr, 16) : uint64_t {0};
+	}();
+	bool stuck_selected = false;
+	for (auto i = first_live; i < count; ++i) {
+		const auto& note = m_binding_notes[i % BINDING_NOTES];
+		stuck_selected |= note.tick == finished + 1 && (dump_trigger == 0 || note.shader == dump_trigger);
+	}
+	if (dump_root != nullptr && *dump_root != '\0' && timeline_available && stuck_selected &&
+	    dump_reports < 4 && dumped_tick != finished + 1) {
+		dumped_tick = finished + 1;
+		dump_dir    = std::string(dump_root) + "/report" + std::to_string(++dump_reports) + "-t" +
+		           std::to_string(finished + 1);
+		std::error_code error;
+		std::filesystem::create_directories(dump_dir, error);
+		manifest = std::fopen((dump_dir + "/manifest.csv").c_str(), "w");
+		if (manifest != nullptr) {
+			std::fprintf(manifest, "file,order,tick,shader,slot,guest,size,bytes,native,offset,range,"
+			                       "writer,writer_tick,finished\n");
+			// The whole GDS, read without synchronization like the snapshot.
+			const auto& gds = *m_context.GetBufferCache().GetGdsBuffer();
+			if (gds.IsCoherent() && !gds.Mapped().empty() &&
+			    write_dump("gds.bin", gds.Mapped().data(), gds.Mapped().size())) {
+				std::fprintf(manifest, "gds.bin,0,0,0,0,0,%zu,%zu,0,0,0,0,0,%" PRIu64 "\n",
+				             gds.Mapped().size(), gds.Mapped().size(), finished);
+			}
+		} else {
+			std::printf("binding-dump: cannot write %s/manifest.csv\n", dump_dir.c_str());
+		}
+	}
+	for (auto i = start; i < count && printed < 96; ++i, ++printed) {
+		const auto& note = m_binding_notes[i % BINDING_NOTES];
+		const bool  live = note.tick > finished;
+		std::printf("binding-note: order=%" PRIu64 " tick=%" PRIu64 " %s submit=%" PRIu64
+		            " queue=%u slice=%" PRIu64 " shader=%016" PRIx64 " module=%016" PRIx64
+		            " groups=%u,%u,%u indirect=%u bindings=%u\n",
+		            i, note.tick, live ? "unfinished" : "finished", note.submit, note.queue,
+		            note.slice, note.shader, note.module, note.groups[0], note.groups[1],
+		            note.groups[2], note.indirect ? 1u : 0u, note.count);
+		{
+			std::string text;
+			for (uint32_t w = 0; w < note.user_count; ++w) {
+				char word[12];
+				std::snprintf(word, sizeof(word), " %08x", note.user[w]);
+				text += word;
+			}
+			std::printf("binding-note:  user[%u]%s\n", note.user_count, text.c_str());
+		}
+		for (uint32_t s = 0; s < note.count && s < note.slots.size(); ++s) {
+			const auto& b      = note.slots[s];
+			const auto  native = std::bit_cast<uint64_t>(static_cast<VkBuffer>(b.native));
+			std::printf("binding-note:  slot=%u guest=%#" PRIx64 " size=%" PRIu64 " native=%#" PRIx64
+			            " offset=%" PRIu64 " range=%" PRIu64 " usage=%d writer=%016" PRIx64
+			            " writer-tick=%" PRIu64 " write=[%#" PRIx64 ",%#" PRIx64 ") site=%s"
+			            " packet=%s writer-submit=%" PRIu64 " record-tick=%" PRIu64 "\n",
+			            s, b.guest, b.size, native, b.native_offset, b.range, b.usage,
+			            b.writer_shader, b.writer_tick, b.writer_begin, b.writer_end, b.origin.site,
+			            b.origin.packet, b.origin.submit, b.origin.record_tick);
+			std::array<uint32_t, 64> words {};
+			uint32_t                 n      = 0;
+			const char*              source = "none";
+			if (b.record_count != 0) {
+				n = b.record_count;
+				std::copy_n(b.record_words.begin(), n, words.begin());
+				source = "recorded";
+			} else if (live && timeline_available && b.object != nullptr &&
+			           b.guest_offset != UINT64_MAX) {
+				// Buffers of an unfinished tick stay alive until it completes.
+				const auto mapped = b.object->Mapped();
+				const auto want   = static_cast<uint32_t>(std::min<uint64_t>(b.size / 4u, 64u));
+				if (!b.object->IsCoherent()) {
+					source = "noncoherent";
+				} else if (b.guest_offset <= mapped.size() &&
+				           (mapped.size() - b.guest_offset) / 4u >= want) {
+					n = want;
+					std::memcpy(words.data(), mapped.data() + b.guest_offset, n * 4u);
+					source = "in-flight-mapping";
+					const auto bytes =
+					    std::min({b.size, uint64_t {mapped.size() - b.guest_offset}, DUMP_BINDING_CAP});
+					if (manifest != nullptr && bytes != 0 && dump_total + bytes <= DUMP_TOTAL_CAP) {
+						char name[96];
+						std::snprintf(name, sizeof(name), "o%" PRIu64 "-t%" PRIu64 "-%016" PRIx64 "-s%u.bin",
+						              i, note.tick, note.shader, s);
+						if (write_dump(name, mapped.data() + b.guest_offset, bytes)) {
+							std::fprintf(manifest,
+							             "%s,%" PRIu64 ",%" PRIu64 ",%016" PRIx64 ",%u,%#" PRIx64 ",%" PRIu64
+							             ",%" PRIu64 ",%#" PRIx64 ",%" PRIu64 ",%" PRIu64 ",%016" PRIx64
+							             ",%" PRIu64 ",%" PRIu64 "\n",
+							             name, i, note.tick, note.shader, s, b.guest, b.size, bytes,
+							             native, b.native_offset, b.range, b.writer_shader, b.writer_tick,
+							             finished);
+						}
+					}
+				} else {
+					source = mapped.empty() ? "unmapped" : "out-of-range";
+				}
+			}
+			std::string text;
+			for (uint32_t w = 0; w < n; ++w) {
+				char word[12];
+				std::snprintf(word, sizeof(word), " %08x", words[w]);
+				text += word;
+			}
+			std::printf("binding-note:  slot=%u words[%s]%s\n", s, source, text.c_str());
+		}
+	}
+	if (manifest != nullptr) {
+		std::fclose(manifest);
+		std::printf("binding-dump: dir=%s bytes=%" PRIu64 "\n", dump_dir.c_str(), dump_total);
+	}
+	std::printf("binding-note: retained=%" PRIu64 " total=%" PRIu64 " shown=%" PRIu64 "\n",
+	            count - first, count, printed);
+	std::fflush(stdout);
+}
+
+void CommandScheduler::NoteGdsRestore(GdsNote note) {
+	std::lock_guard lock(m_hang_mutex);
+	note.tick  = CurrentTick();
+	note.queue = m_guest_queue;
+	note.slice = m_guest_slice;
+	PrintGdsRestore(note);
+}
+
+void CommandScheduler::PrintGdsRestore(const GdsNote& note) {
+	// A GDS restore from a new guest word: what the CPU backing and the cache held there. Also
+	// the next 6 restores of that GDS word after a switch, and every 512th restore, for the
+	// normal state.
+	auto&      track    = m_restore_tracks[note.offset];
+	const auto old      = track.source;
+	const bool switched = note.source_guest != old;
+	track.source        = note.source_guest;
+	track.since_switch  = switched ? 0 : track.since_switch + 1;
+	if (!switched && track.since_switch > 6 && ++m_restore_count % 512 != 0) {
+		return;
+	}
+	const auto native = std::bit_cast<uint64_t>(static_cast<VkBuffer>(note.source_buffer));
+	std::printf("%s: tick=%" PRIu64 " submit=%" PRIu64 " queue=%u slice=%" PRIu64
+	            " old=%#" PRIx64 " new=%#" PRIx64 " gds-offset=%" PRIu64 " size=%" PRIu64
+	            " native=%#" PRIx64 " native-offset=%" PRIu64
+	            " cpu[%s] %08x %08x %08x %08x mapped[%s] %08x registered=%u cpu-modified=%u"
+	            " gpu-modified=%u gpu-dirty=%u writer-site=%s writer-packet=%s writer-submit=%" PRIu64
+	            " writer-record-tick=%" PRIu64 " since-switch=%" PRIu64 " label=%s label-tick=%" PRIu64
+	            " label-submit=%" PRIu64 " label-value=%#" PRIx64 "\n",
+	            switched ? "gds-restore-source" : "gds-restore-sample", note.tick, note.submit,
+	            note.queue, note.slice, old, note.source_guest, note.offset, note.size, native,
+	            note.source_offset, note.cpu_ok ? "ok" : "unreadable", note.cpu[0], note.cpu[1],
+	            note.cpu[2], note.cpu[3], note.mapped_ok ? "ok" : "none", note.mapped,
+	            note.registered ? 1u : 0u, note.cpu_modified ? 1u : 0u,
+	            note.gpu_modified ? 1u : 0u, note.gpu_dirty ? 1u : 0u, note.origin.site,
+	            note.origin.packet, note.origin.submit, note.origin.record_tick, track.since_switch,
+	            note.label_path, note.label_tick, note.label_submit, note.label_value);
+	std::fflush(stdout);
+}
+
+void CommandScheduler::NoteGdsOperation(GdsNote note) {
+	std::lock_guard lock(m_hang_mutex);
+	if (m_gds_notes.empty()) {
+		m_gds_notes.resize(GDS_NOTES);
+		const auto& gds = *m_context.GetBufferCache().GetGdsBuffer();
+		std::printf("gds-note: enabled capacity=%u mapped=%u coherent=%u\n", GDS_NOTES,
+		            !gds.Mapped().empty() ? 1u : 0u, gds.IsCoherent() ? 1u : 0u);
+	}
+	note.tick  = CurrentTick();
+	note.queue = m_guest_queue;
+	note.slice = m_guest_slice;
+	if (note.restore) {
+		PrintGdsRestore(note);
+	}
+	// Sparse samples identify ordinary producers even if no stall occurs.
+	if (note.source_sequence && (m_gds_note_next < 64 || (m_gds_note_next % 257) == 0)) {
+		PrintSourceOrigin("gds-sample", note.tick, m_gds_note_next, note.source_sequence,
+		                  note.source_guest, note.packet, note.origin);
+	}
+	m_gds_notes[m_gds_note_next++ % GDS_NOTES] = note;
+}
+
+void CommandScheduler::ReportGdsStall(uint64_t finished, bool timeline_available) {
+	if (!GdsStallNotesEnabled()) return;
+	std::lock_guard lock(m_hang_mutex);
+	if (m_gds_notes.empty()) return;
+	const auto& gds = *m_context.GetBufferCache().GetGdsBuffer();
+	std::array<uint32_t, 16> words {};
+	const char* state = "timeline-unavailable";
+	if (timeline_available) {
+		if (gds.Mapped().size() < sizeof(words)) {
+			state = "unmapped";
+		} else if (!gds.IsCoherent()) {
+			state = "noncoherent";
+		} else {
+			// A diagnostic observation during GPU execution. The timeline predates
+			// this read, and the words need not come from the same GPU instant.
+			std::memcpy(words.data(), gds.Mapped().data(), sizeof(words));
+			state = "in-flight-mapping";
+		}
+	}
+	const auto count = m_gds_note_next;
+	const auto first = count - std::min<uint64_t>(GDS_NOTES, count);
+	auto after = count;
+	while (after > first && m_gds_notes[(after - 1) % GDS_NOTES].tick > finished + 1) --after;
+	const auto start = after - std::min<uint64_t>(40, after - first);
+	const auto end = std::min(count, after + 16);
+	std::printf("gds-note: snapshot finished=%" PRIu64 " oldest=%" PRIu64 " state=%s"
+	            " limit=%u ticket=%u retained=%" PRIu64 " total=%" PRIu64 "\n",
+	            finished, finished + 1, state, words[0], words[1], count - first, count);
+	std::printf("gds-note: words[0..15]");
+	for (const auto word: words) std::printf(" %08x", word);
+	std::printf("\n");
+	for (auto i = start; i < end; ++i) {
+		const auto& note = m_gds_notes[i % GDS_NOTES];
+		if (note.kind == GdsNote::Kind::Dispatch || note.kind == GdsNote::Kind::DispatchIndirect) {
+			std::printf("gds-note: dispatch order=%" PRIu64 " tick=%" PRIu64 " submit=%" PRIu64
+			            " queue=%u slice=%" PRIu64 " shader=%016" PRIx64 " module=%016" PRIx64
+			            " groups=%u,%u,%u indirect=%u\n",
+			            i, note.tick, note.submit, note.queue, note.slice, note.shader, note.module,
+			            note.groups[0], note.groups[1], note.groups[2],
+			            note.kind == GdsNote::Kind::DispatchIndirect ? 1u : 0u);
+		} else {
+			const auto source = std::bit_cast<uint64_t>(static_cast<VkBuffer>(note.source_buffer));
+			std::printf("gds-note: %s order=%" PRIu64 " tick=%" PRIu64 " submit=%" PRIu64
+			            " queue=%u slice=%" PRIu64 " offset=%" PRIu64 " size=%" PRIu64
+			            " source_guest=%#" PRIx64 " source_buffer=%#" PRIx64
+			            " source_offset=%" PRIu64 " word_count=%u word0=%u word1=%u\n",
+			            note.kind == GdsNote::Kind::Fill ? "fill" : "copy", i, note.tick,
+			            note.submit, note.queue, note.slice, note.offset, note.size,
+			            note.source_guest, source, note.source_offset, note.word_count,
+			            note.words[0], note.words[1]);
+			if (note.source_sequence) PrintSourceOrigin("gds", note.tick, i, note.source_sequence,
+			                                          note.source_guest, note.packet, note.origin);
+			if (note.restore) {
+				std::printf("gds-note: restore-state order=%" PRIu64 " cpu[%s] %08x %08x %08x %08x"
+				            " mapped[%s] %08x registered=%u cpu-modified=%u gpu-modified=%u"
+				            " gpu-dirty=%u label=%s label-tick=%" PRIu64 " label-value=%#" PRIx64 "\n",
+				            i, note.cpu_ok ? "ok" : "unreadable", note.cpu[0], note.cpu[1],
+				            note.cpu[2], note.cpu[3], note.mapped_ok ? "ok" : "none", note.mapped,
+				            note.registered ? 1u : 0u, note.cpu_modified ? 1u : 0u,
+				            note.gpu_modified ? 1u : 0u, note.gpu_dirty ? 1u : 0u, note.label_path,
+				            note.label_tick, note.label_value);
+			}
+		}
+	}
+	// How the guest queues interleaved on the GPU thread over the same span.
+	if (!m_slice_notes.empty() && start < end) {
+		const auto from_slice = m_gds_notes[start % GDS_NOTES].slice;
+		const auto slices     = m_slice_next;
+		auto       s          = std::max<uint64_t>(from_slice, slices > 192 ? slices - 192 : 1);
+		if (slices >= SLICE_NOTES && s <= slices - SLICE_NOTES) s = slices - SLICE_NOTES + 1;
+		for (; s <= slices; ++s) {
+			const auto& slice = m_slice_notes[s % SLICE_NOTES];
+			if (slice.slice != s) continue;
+			std::printf("gds-slice: slice=%" PRIu64 " queue=%u submit=%" PRIu64 " first=%u"
+			            " ticks=%" PRIu64 "..%" PRIu64 " %s\n",
+			            s, slice.queue, slice.submit, slice.first ? 1u : 0u, slice.start_tick,
+			            slice.end_tick,
+			            !slice.ended ? "open" : (slice.complete ? "complete" : "waiting"));
+		}
+	}
+	std::fflush(stdout);
+}
+
 void CommandScheduler::NoteHangWork(char kind, uint64_t hash_a, uint64_t hash_b, uint32_t x,
                                     uint32_t y, uint32_t z, const Buffer* args,
-                                    uint64_t args_offset, bool indexed, bool indirect) {
+                                    uint64_t args_offset, bool indexed, bool indirect,
+                                    uint64_t args_guest, const IndirectCopyNote* copy) {
 	if (!HangDiagEnabled()) return;
 	std::lock_guard lock(m_hang_mutex);
 	if (m_hang_work.empty()) m_hang_work.resize(HANG_WORK_NOTES);
-	m_hang_work[m_hang_work_next++ % HANG_WORK_NOTES] = {
-	    args, args_offset, CurrentTick(), hash_a, hash_b, x, y, z, kind, indexed,
+	const auto order = m_hang_work_next++;
+	m_hang_work[order % HANG_WORK_NOTES] = {
+	    args, args_offset, CurrentTick(), args_guest, hash_a, hash_b, x, y, z, kind, indexed,
 	    indirect || args != nullptr};
+	if (copy != nullptr) {
+		if (m_hang_copies.empty()) m_hang_copies.resize(HANG_COPY_NOTES);
+		m_hang_copies[m_hang_copy_next++ % HANG_COPY_NOTES] = {order, *copy};
+	}
 }
 
 void CommandScheduler::NoteHangBoundWord(const Buffer* buffer, uint64_t offset, uint64_t guest,
@@ -361,11 +814,62 @@ void CommandScheduler::ReportHangNotes(uint64_t finished) {
 			            shown, note.hash_a, note.hash_b, note.x, note.y, note.z,
 			            note.indirect ? " indirect" : "", state, args[0], args[1], args[2],
 			            args[3], args[4]);
+			if (note.args_guest != 0 && note.args != nullptr) {
+				const auto native = std::bit_cast<uint64_t>(static_cast<VkBuffer>(note.args->Handle()));
+				std::printf("hang-copy: draw tick=%" PRIu64 " order=%" PRIu64
+				            " guest=%#" PRIx64 " native=%#" PRIx64 " offset=%" PRIu64
+				            " indexed=%u mapped=%s instance=%u\n",
+				            stuck, i, note.args_guest, native, note.args_offset,
+				            note.indexed ? 1u : 0u, state, args[1]);
+			}
 		} else {
 			std::printf("hang-diag: #%" PRIu64 " dispatch cs-h%016" PRIx64 " g%ux%ux%u%s\n",
 			            shown, note.hash_a, note.x, note.y, note.z,
 			            note.indirect ? " indirect" : "");
 		}
+	}
+	const auto copy_start = m_hang_copy_next > HANG_COPY_NOTES ? m_hang_copy_next - HANG_COPY_NOTES : 0;
+	uint64_t printed_copies = 0;
+	for (auto i = copy_start; i < m_hang_copy_next; ++i) {
+		const auto& entry = m_hang_copies[i % HANG_COPY_NOTES];
+		if (entry.order < first || m_hang_work[entry.order % HANG_WORK_NOTES].tick != stuck)
+			continue;
+		if (++printed_copies > 96) continue;
+		if (entry.copy.source_sequence) {
+			PrintSourceOrigin("compute", stuck, entry.order, entry.copy.source_sequence,
+			                  entry.copy.bindings[0].guest, "dispatch", entry.copy.origin);
+		}
+		for (size_t j = 0; j < entry.copy.bindings.size(); ++j) {
+			const auto& b = entry.copy.bindings[j];
+			const auto native = std::bit_cast<uint64_t>(static_cast<VkBuffer>(b.buffer));
+			const auto& extent = entry.copy.extent;
+			std::printf("hang-copy: binding tick=%" PRIu64 " order=%" PRIu64
+			            " slot=%zu module=%" PRIx64 " extent=%u,%u,%u"
+			            " guest=%#" PRIx64 " size=%" PRIu64 " native=%#" PRIx64
+			            " offset=%" PRIu64 " range=%" PRIu64 " usage=%d last-write=%" PRIu64
+				            " stream-first=%" PRId64 " source-writer=%016" PRIx64
+				            " source-writer-tick=%" PRIu64 " source-write-begin=%#" PRIx64
+				            " source-write-end=%#" PRIx64 "\n",
+			            stuck, entry.order, j, entry.copy.module, extent[0], extent[1], extent[2],
+			            b.guest, b.size, native, b.offset, b.range, b.memory_usage.value_or(-1),
+				            b.last_write_tick, b.stream_first_word ? int64_t{*b.stream_first_word} : -1,
+				            entry.copy.source_writer, entry.copy.source_writer_tick,
+				            entry.copy.source_write_begin, entry.copy.source_write_end);
+			// The bound guest word now, through the live buffer of this unfinished tick.
+			if (b.object != nullptr && b.range != VK_WHOLE_SIZE && b.range >= b.size && b.size >= 4) {
+				uint32_t   word  = 0;
+				const auto state = read_word(b.object, b.offset + (b.range - b.size), &word, 1);
+				std::printf("hang-copy: live-word tick=%" PRIu64 " order=%" PRIu64 " slot=%zu"
+				            " guest=%#" PRIx64 " gpu[%s] %u (%#x)\n",
+				            stuck, entry.order, j, b.guest, state, word, word);
+			}
+		}
+	}
+	if (IndirectCopyNotesEnabled()) {
+		std::printf("hang-copy: retained=%" PRIu64 " total=%" PRIu64 " tick=%" PRIu64
+		            " copies=%" PRIu64 " shown=%" PRIu64 "\n",
+		            m_hang_copy_next - copy_start, m_hang_copy_next, stuck, printed_copies,
+		            std::min<uint64_t>(printed_copies, 96));
 	}
 	// The filter loop bound (signed compare: a word in [bound, INT32_MAX] loops that many times).
 	for (uint64_t i = m_hang_bound_next; i > 0 && i + HANG_BOUND_NOTES > m_hang_bound_next; --i) {
@@ -1053,10 +1557,20 @@ CommandScheduler::FindRecentSubmit(uint64_t tick) const {
 void CommandScheduler::ReportStall(uint64_t tick) {
 	// Not Refresh(): it exits on a lost device, which is when this report matters most.
 	uint64_t finished = 0;
-	(void)m_graphics.device.getSemaphoreCounterValue(m_master.Handle(), &finished);
-	std::printf("GPU stall: still waiting for tick %" PRIu64 "; the GPU finished tick %" PRIu64
-	            ", recording tick %" PRIu64 "\n",
-	            tick, finished, CurrentTick());
+	const auto result = m_graphics.device.getSemaphoreCounterValue(m_master.Handle(), &finished);
+	const bool timeline_available = result == vk::Result::eSuccess && finished != UINT64_MAX;
+	if (timeline_available) {
+		std::printf("GPU stall: still waiting for tick %" PRIu64 "; the GPU finished tick %" PRIu64
+		            ", recording tick %" PRIu64 "\n", tick, finished, CurrentTick());
+	} else {
+		// Some drivers return UINT64_MAX after device loss. It is not a completion tick.
+		finished = m_master.KnownGpuTick();
+		std::printf("GPU stall: waiting for tick %" PRIu64 "; counter unavailable (%s), "
+		            "last confirmed tick %" PRIu64 ", recording tick %" PRIu64 "\n",
+		            tick, vk::to_string(result).c_str(), finished, CurrentTick());
+	}
+	ReportGdsStall(finished, timeline_available);
+	ReportBindingNotes(finished, timeline_available);
 	if (m_stream != nullptr) {
 		std::printf("GPU stall: record stream: %" PRIu64 " of %" PRIu64 " bytes recorded, "
 		            "consumer %s\n",
@@ -1141,6 +1655,8 @@ void CommandScheduler::ReadGpuTimers() {
 				// the gaps in which the GPU had no command buffer at all.
 				const auto start = static_cast<uint64_t>(static_cast<double>(stamps[0]) * period);
 				const auto end   = static_cast<uint64_t>(static_cast<double>(stamps[1]) * period);
+				Common::FrameTrace::Note(Common::FrameTrace::Event::GpuCbStart, timer.tick, start);
+				Common::FrameTrace::Note(Common::FrameTrace::Event::GpuCbEnd, timer.tick, end);
 				if (m_gpu_busy_end != 0 && start > m_gpu_busy_end) {
 					const auto gap = start - m_gpu_busy_end;
 					// Gaps longer than a second are pauses (loading, the menu idle), not bubbles.
@@ -1206,6 +1722,7 @@ uint64_t CommandScheduler::Submit(SubmitInfo submit) {
 		m_stream->Route(VK_NULL_HANDLE);
 		m_stream->Push([this, job] { SubmitQueuedJob(job); });
 		m_stream->Wake();
+		Common::FrameTrace::Note(Common::FrameTrace::Event::TickPushed, tick, 0);
 		Common::DebugCounters::Add(Common::DebugCounters::Counter::QueueSubmits);
 		EndGpuTimer(tick);
 		m_recorded_since_submit = 0;
@@ -1225,6 +1742,7 @@ uint64_t CommandScheduler::Submit(SubmitInfo submit) {
 			}
 		}
 		m_submit_changed.notify_all();
+		Common::FrameTrace::Note(Common::FrameTrace::Event::TickPushed, tick, 1);
 		Common::DebugCounters::Add(Common::DebugCounters::Counter::QueueSubmits);
 		EndGpuTimer(tick);
 		m_recorded_since_submit = 0;
@@ -1259,6 +1777,8 @@ uint64_t CommandScheduler::Submit(SubmitInfo submit) {
 		}
 		result = graphics.queue.submit(1, &submit_info, nullptr);
 	}
+	Common::FrameTrace::Note(Common::FrameTrace::Event::TickPushed, tick, 2);
+	Common::FrameTrace::Note(Common::FrameTrace::Event::TickSubmitted, tick, 2);
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::QueueSubmits);
 
 	if (result != vk::Result::eSuccess) {
@@ -1366,6 +1886,7 @@ void CommandScheduler::SubmitQueuedJob(const QueuedSubmit& job) {
 		}
 		result = m_graphics.queue.submit(1, &submit_info, nullptr);
 	}
+	Common::FrameTrace::Note(Common::FrameTrace::Event::TickSubmitted, job.tick, 0);
 	if (result != vk::Result::eSuccess) {
 		ReportStall(job.tick); // A lost device still reports its last checkpoints.
 		ReportVulkanFatal("vkQueueSubmit", result, job.tick, job.debug_op, job.debug_submit, 0, 0,

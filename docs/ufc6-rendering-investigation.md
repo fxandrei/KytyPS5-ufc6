@@ -1,5 +1,588 @@
 # UFC 6 rendering investigation
 
+## December 5, A/B: the FPS drop comes from the machine, not the code
+
+An alternating test in one session ran the November 25 executable and the
+current one twice each, with the November 25 protocol and identical shader
+seeds. The current build reached 44.4 frames per second and the old one 42.9.
+The old executable had reached 52.5 to 52.8 with the same protocol on November
+25. The work per frame and the GPU time were the same; every emulator thread
+needed about 39 percent more time per frame. The Razer Synapse app engine used
+about 1.2 processor threads continuously, most of the background load. A
+controlled run with it closed has not been made yet. The NVIDIA shader cache
+move to drive D did not complete, and its logon script empties the caches at
+each logon. Evidence is in `D:/Projects/kyty-dev/handoff/2026-12-05/abba/`.
+
+## December 5, T3 and the combat FPS regression
+
+The repeat `count-trace-150225` used the same build after T2 had refilled the
+NVIDIA shader cache, so the shader prewarm took 1.2 seconds. The automatic KO
+replay played normally. The script then made six replay restarts, which is
+the first live use of the new replay detector. The run exited cleanly without
+a device loss. The count trace found no incomplete or missing clear and no
+large count word. The two foreign-write flags were again ordered buffer
+merges before combat.
+
+The user reported that Apex combat used to exceed 50 FPS. The December 3
+quiet run had the same environment as the November 25 control without
+optional changes, and made 38.9 FPS against 51.6. The workload per frame was
+the same. The command processor thread was saturated in both and needed about
+30 percent more time per frame. The new diagnostics return early when
+disabled. A stale October 30 profile-guided optimization file and the system
+state remain to be separated by an alternating test of both executables.
+Evidence is in `D:/Projects/kyty-dev/handoff/2026-12-05/perf-regression.md`.
+
+## December 5, traced repeat: no device loss, the automatic replay froze
+
+Run `count-trace-135643` repeated the December 4 setup with build `2E0D21DC`,
+warm seeds and 1080p. It ended at the 908-second harness limit with exit code
+0 and no device loss. The count trace covered 30,176 hair dispatches. It found
+no incomplete CPU clear, no missing clear, no ring overflow and no large count
+word. The two foreign-write flags were ordered buffer merges before combat.
+Family A did not reproduce and remains open.
+
+The KO came at 14:01:51 in round 1. After the KO cinematic and the UFC wipe,
+the automatic replay stopped on one clinch pose for the rest of the run, more
+than eight minutes. The crowd kept animating and white-flash or black cuts
+returned to the same pose. The results popup never appeared, so the script
+sent no replay restart. The same executable on December 4 reached the popup 42
+seconds after its KO. The cause is unknown. The flash and black frames also
+show a column of corrupted pixels at the right edge. The observer gate of 160
+seconds lost to a 161-second macro and needs a longer deadline. Details are in
+`D:/Projects/kyty-dev/handoff/2026-12-05/t2/RESULT.md`.
+
+## December 5, replay recognition verified on the saved KO sequence
+
+The December 4 trace entered the replay, then missed the controls on screen.
+The old detector included bright arena pixels in its white-text comparison.
+The restart script now checks the brightest parts of the replay labels and
+requires visible scene content in the middle of the frame. Two black camera
+transitions still displayed both controls and correctly waited for the scene.
+
+The production detector recognized all 9 labeled replay captures and rejected
+all 39 controls, including menus, transitions and combat. It recognized the
+first archived check at 18:38:19, within the original timeout. This offline
+result validates recognition. Sending the restart input and reproducing the
+GPU failure still require the consented live run with build `2E0D21DC`.
+The case list and outputs are in
+`D:/Projects/kyty-dev/handoff/2026-12-05/replay-detection/verification.json`.
+
+## December 4 evening, the traced run did not reproduce the loss
+
+Run `count-trace-183320` used build `2E0D21DC` with `KYTY_COUNT_TRACE` and the
+GPU word probe at 1080p. It reached the KO at 18:37:49 and then played the
+replay for about ten minutes. The harness stopped it at 900 seconds with exit
+code 0. The device was not lost.
+
+Across 28,950 hair dispatches the game zeroed the count table on the GPU,
+either with shader `1bc3f95f9a62d03b` and its zero module or as a GPU buffer
+fill after the emulator's compute-fill conversion. Two clears took the CPU fill
+path, and both reached the GPU before the count writer. Every frame had a clear
+before the writer. After the clear only three buffer merges touched the table,
+and their copies are ordered after earlier writes. The largest sampled count
+word was 2,872. No colour image was copied into a buffer during combat, the KO
+or the replay. Before the fight the run copied 48 depth surfaces, read at their
+stencil address, and published 14 block-compressed textures.
+
+The reading of the KO table as render-target colour was probably wrong. Forty
+of 312 sampled 64-byte runs of the bad table appear unchanged in the segment
+buffer bound to the same hair dispatch, at a slowly drifting offset. The table
+also has the segment buffer's 8-byte groups whose fourth half-float is 1.0.
+So it most likely holds hair segment records left in that memory by an earlier
+use. The scene is frozen at the KO popup, so the same records recur from frame
+to frame in a different order.
+
+Reading the code rules out three mechanisms in this configuration. A merge
+cannot leave a descriptor on a merged-away buffer. Every storage-writing
+dispatch is preceded by a full hazard barrier. Image memory is released only
+after its last tick completes. For the KO frame four causes remain possible: a
+CPU clear that was not uploaded, a stale upload, a missing clear, or a write the
+buffer cache does not see. Only a traced reproduction can tell them apart.
+Details are in `D:/Projects/kyty-dev/handoff/2026-12-04/count-trace/HANDOFF.txt`.
+
+## December 4, the bad hair counts are not counts
+
+Corrected the same evening: the bytes match hair segment records better than
+render-target colour (see the section above).
+
+The bad count table from the KO incident is not a set of over-incremented
+counts. Of its 182,528 words, 125,931 are at least 100 million. Read as colour,
+the bytes after offset 262,144 are plausible RGBA16F pixels: 99% of the red,
+green and blue values lie in [0, 16], and 49% of the alpha values are 1.0. The
+first 262,144 bytes look like R11G11B10F pixels. So the range held
+render-target data, and it was not cleared before the count writer ran, or it
+was overwritten after the clear.
+
+The clean diagnostic run `count-writer-171024` on `EC795AA5` sampled the table
+around every count writer, tiler and hair dispatch. In every frame both sampled
+words were zero before the first of about eight `085e9fdd34251ae7` dispatches.
+No sampled value reached 100 million. The range moved 2,347 times with dynamic
+resolution and often reused memory of an earlier frame's segment buffer. The KO
+frame itself followed such a move. Texture downloads were zero during the KO
+run, which rules out the texture garbage collector's write-back path.
+
+The mechanism that clears the table is still unknown. Upstream `dfd10f6a9`
+adds explicit invalidation before CPU-path DMA fills, which currently rely on
+write faults. That commit is not in this branch, and the change is not adopted
+without evidence that the table uses this path. The opt-in `KYTY_COUNT_TRACE`
+records every buffer-cache write and reports, at each hair dispatch, the writes
+to the count range since its previous use. It adds no GPU commands. It flags a
+CPU clear whose pages were not uploaded before the writer, and any write other
+than the writer's after the zero clear. No game run has used it yet. Details and
+evidence are in `D:/Projects/kyty-dev/handoff/2026-12-04/count-trace/HANDOFF.txt`.
+
+## December 3, invalid hair segment counts at the Apex KO transition
+
+The warm quiet retry on `B938930F` lost the Vulkan device 97 seconds after
+launch, after fighter selection and before the combat gate. The last sample
+had 5.59 GiB RAM free. The first unfinished command buffer carried a
+`DrawIndex` tag. The quiet profile cannot identify a shader within it.
+
+With the same build and seed, the diagnostic run reached combat and the KO
+results popup, then exited with code 321 after 333 seconds. Each incident has
+its own Windows GPU watchdog report. The diagnostic run captured the inputs
+of hair shader `b37644325c6f10c6` in the oldest unfinished tick, 1391602.
+The host report cut off during the buffer dump, before final checkpoint output.
+
+The earlier tile-selection and prefix-sum passes give independent checks on
+the dump. All 5,700 tile masks match the nonzero segment counts. All 64 bins
+of the tile histogram match an independent reconstruction, giving 5,253
+valid tiles and the same limit in GDS. But every one of the first 144 issued
+tickets references at least one segment count larger than the entire segment
+buffer (6,029,312 entries). The first ticket starts with 4,293,927,450 segments
+in bin zero. The generated hair shader uses that number as a loop bound and
+advances by 64. Every one of the 182,399 adjacent segment-start differences
+matches its corresponding count in unsigned 32-bit arithmetic. This places
+the bad values upstream of the hair loop. It also explains why checking only
+the tile total or limiting that total would miss the failure.
+
+The segment-count buffer was last registered for writing by
+`085e9fdd34251ae7`, 19 timeline ticks before the stalled command buffer.
+Its warm-cache module increments the per-tile bin by one through descriptor
+slot 3. The trace lacks that descriptor and its contents on entry to the
+writer. Compare slot 3 before and after the writer with slot 1 of the first
+tiled read, including the last initialization of the same guest and native
+range. Relative byte 410,240 addresses the first ticket's bin in this capture.
+The two runs do not establish that the earlier post-selection
+loss has the same cause. The existing fix for indirect-draw counters remains
+independently supported. No FPS comparison was made.
+
+Evidence and the reproducible offline check are in
+`D:/Projects/kyty-dev/handoff/2026-12-03/binding-notes/b938-loss-followup/binding-loss-followup-220514/count-chain.json`.
+
+## December 3, the same build without the fix lost two resets
+
+A control run used the same build with the old behaviour switched back on
+(`KYTY_LABEL_BESIDE_BACKING_ONLY=1`). Two zero labels reset GDS word 2 at a
+slot switch, on the same kind of page as in the fixed run. Neither reset
+reached the GPU. On the next visit the GPU had added 13 to the old cached word.
+65,535 became 65,548, and 230,297,017 became 230,297,030. With the fix, five
+of the six slots gave counts of 12 to 16 on subsequent visits. The sixth
+slot, at `0x128b3ffeb8`, gave 512 on all six revisits.
+
+The second failed reset happened in combat at about 16:48:15. The frame data
+for the next second shows a 167.4 ms frame. Nearby frames took 33 to 35 ms.
+This suggests the stale count went into an indirect draw, as `0xbf8cc08b` did
+in earlier stall reports. The draw itself was not printed. The control had no
+device loss. Its replay-restart windows peaked at 75 to 109 ms, against 51 to
+67 ms in the fixed run, but those peaks do not line up with either failed
+reset. A stability run with the fix and no diagnostic notes stopped early.
+The test harness closed it when free RAM fell to 1.35 GiB, during the
+automatic KO replay and before any manual restart. That run needs to be
+repeated with more free memory.
+
+Upstream still stores these labels only in guest memory, as of `86a5da13e`
+(November 30). After our last merge, upstream also changed CPU fills
+(`dfd10f6a9`): they now invalidate their whole range before writing. Our tree
+does not have that change. A new test runs upstream's case here: a CPU fill
+over two watched pages. Both pages were marked as CPU-written, and a GPU read
+of the second page saw the filled bytes. So in this case our fill path stays
+correct, with one fault per page. The hair device loss remains open.
+
+## December 3, six corrected GDS counter resets in the game
+
+The first live run of B938930F reached six zero labels on the new in-order path
+when UFC 6 switched the source of GDS word 2. At two of those resets the cached
+word still showed `0xbf8cc07f` while the CPU was recording commands. On the next
+visits to that same native word, the reported counts were 12, 12, 13, 13, 14
+and 14. Adding 12 to the old bits gives the historical bad count `0xbf8cc08b`.
+These are host observations. They do not sample the executing draw directly.
+
+The fight reached KO and the results menu after six manual replay restarts.
+The worst frame in the six measured windows was 66.7 ms. The last label summary
+counted 106,397 transfers on the new path among 6,819,840 labels (1.56%).
+The separate hair device loss is still open. Full provenance, matches and
+windows are in `D:/Projects/kyty-dev/handoff/2026-12-03/binding-notes/HANDOFF.txt`.
+
+## December 3, end-of-pipe labels left the GPU copy stale
+
+A second diagnostic run recorded what guest memory and the buffer cache held
+each time the game moved a GDS counter to a new slot. Usually the new slot's
+page had been written by the CPU, and the GPU read 0 from it. Once, the slot's
+page already held bytes written by the GPU. Guest memory held 0 there, but
+the cached GPU copy still held an old word (`0x0ff69f2c`). The cache treated
+the copy as current and gave it to the GPU. A fight stall in the same run came
+from a second counter (GDS word 2), with an instance count of 3.2 billion.
+
+The code shows how this state arises. When a `RELEASE_MEM` label lands on a
+page with GPU-written bytes but not on those bytes, Kyty writes it to guest
+memory only. This is the upstream commit `2463e3aaf`. The cached copy keeps
+the old bytes, and nothing marks them for upload. A new GPU test reproduces it
+without the game. A copy of such a label into GDS read 0 instead of the label.
+With the fix, the label is also written to the cached copy in command order,
+and the test passes. The fix is in the working tree and has not run in the
+game yet. The next run must show that UFC 6 resets its counter slots with
+these labels and that the huge instance counts stop. Details are in
+`D:/Projects/kyty-dev/handoff/2026-12-03/binding-notes/HANDOFF.txt`.
+
+## December 3, indirect stalls start at a new GDS save slot
+
+The game keeps a counter across frames in GDS word 0. Each frame it restores
+the word from guest memory, adds to it with `09fc2c6f382fc2d1`, and saves it back.
+The copy shader `87ed4ea1bccbd79a` then writes the saved word into the
+`instanceCount` of an indirect draw. The binding-notes build tags every GDS
+operation with its guest queue. It recorded two recovered stalls, one in the
+pre-fight transition and one in the fight.
+
+In both, the restore had just moved to a new guest address that no GPU save had
+written yet. The values read there were `0x005e0085` and `0xbcf14fe3`. The draw
+then had 6.16 million and 3.17 billion instances of a four-vertex quad. After
+the second stall, the screen stayed black with a frozen round clock for at
+least 40 seconds. All GDS work in both windows ran on the graphics queue, so
+the compute queues did not interleave with it. What the game expects at the new
+address, and which write Kyty misses, remains open. The next build records the
+CPU backing and cache state of the source at each switch. See
+`D:/Projects/kyty-dev/handoff/2026-12-03/binding-notes/HANDOFF.txt`.
+
+## December 3, the hair limit came from the bin-count sum
+
+The word-producer build replayed the Apex knockout six times. Restarts 1 to 4
+survived. About 3.7 seconds after restart 5, the GPU stopped at tick 1661075
+and Vulkan then reported `ErrorDeviceLost`. Both NVIDIA checkpoints named the
+hair dispatch `b37644325c6f10c6`. While the timeline was still readable, the
+GDS mapping showed limit 5873 and ticket 144. Normal limits in earlier stalls
+were 134 and 135.
+
+The decoded `1285995486ad7bb5` shader runs one guest wave per group. It sums 64
+bin counts and writes GDS word 0 with the total and word 1 with zero, from lane 0
+of every group. It ran in the same submission directly before the hair dispatch.
+The limit therefore is the bin-count sum that this shader read. Its 94 groups
+cover 5974 tiles of the 1640×928 target, so 5873 marks 98% of the tiles as
+containing hair. At the same replay time, restarts 1 to 4 showed an overhead
+camera with both fighters. The ticket of 144 means that each persistent group
+took one tile and none finished it. The counts or their inputs were probably
+stale or corrupted, but this has not been verified.
+
+Every GDS restore in the run reads a word that the previous frame's GDS save
+wrote. The dynamic resolution changed the hair tile grid one frame before the
+hang, from 100 to 94 groups. Cross-queue GDS interleaving, stale per-tile data
+and a wrong cached binding remain hypotheses. The next build records the guest
+queue of each GDS operation and the bindings of the producer shaders, with their
+mapped words at a stall. See
+`D:/Projects/kyty-dev/handoff/2026-12-03/word-producer/HANDOFF.txt`.
+
+## December 3, a common source for GDS and indirect draw corruption
+
+In the next launch, the pre-fight transition stopped presenting at tick 224909.
+The in-flight GDS mapping showed limit `0xB94C3905` and ticket 167. The mapped
+arguments of two indirect draws showed that same value in `instanceCount`.
+The recorded DMA to GDS byte 0 and the compute copy to the indirect argument
+used the same guest and native source word, at guest `0x1165455000`. The latest
+covering write record spans four bytes in the same tick and has no shader tag.
+That record still needs a caller or guest packet identity.
+
+The hair dispatch was recorded later, at tick 224916. The two NVIDIA markers
+were on the indirect draw and a different compute shader. The test stopped
+before combat and was closed after more than 100 seconds without another flip.
+The observations connect two consumers in this incident. The actual source
+value, its producer, and the relation to the earlier hair device loss remain
+open. See `D:/Projects/kyty-dev/handoff/2026-12-03/indirect-source-notes/HANDOFF.txt`.
+
+## December 3, traced the indirect instance word to its copy source
+
+In the six-restart Apex control at 1080p, restarts 1 and 4 reached 1950.7 and
+1941.7 ms. Both recovered and the game returned to results. The source binding
+was guest `0x11653c8c00` in the same native guest buffer for both incidents. The
+copy destination matched the draw's exact native instance-count word, at guest
+`0x116002b204` in this fight. Its mapped value was `0xBF8CC08B` during both stalls.
+The source buffer's write tag was one tick earlier. The writer of those four
+bytes and the value actually read at the source still require evidence.
+
+The CPU-side GDS report observed limits and tickets of (134,278) and (135,279)
+during those indirect stalls. The difference is 144, consistent with preceding
+completed hair work. There was no hair dispatch in either oldest unfinished
+command buffer. This control did not reproduce the separate hair device loss.
+See `D:/Projects/kyty-dev/handoff/2026-12-03/gds-stall-notes/HANDOFF.txt`.
+
+## December 3, device loss during replay with CPU binding notes
+
+The local build records the exact storage bindings of the selected copy shader
+and the draw argument addresses alongside the existing hang notes. This mode
+adds no Vulkan commands. In the first live run, both UCONFIG options were off.
+On the second restart, 7.98 seconds after confirmation, the priority operations
+worker timed out. Both NVIDIA checkpoints named the hair dispatch
+`b37644325c6f10c6`, with 144 groups of 16×16 threads. The oldest unfinished
+buffer contained eight operations and no indirect draw. Vulkan then reported
+`ErrorDeviceLost`, and Windows logged NVIDIA event 153.
+
+The cached SPIR-V matches the November 25 intro incident byte for byte. It passes
+standalone SPIR-V validation. The hair failure has now been observed in both the
+intro and replay. A second run reached two knockouts without a Vulkan device loss.
+Neither results menu offered View Replay, so that run cannot qualify replay
+stability. The separate replay hitch with the indirect instance count `0xBF8CC08B`
+remains open. See
+`D:/Projects/kyty-dev/handoff/2026-12-03/indirect-copy-notes/HANDOFF.txt` for the
+executable, cached module, symbolized wait and driver event.
+
+## December 3, capture of indirect instance counts
+
+The local build adds an opt-in GPU snapshot before and after the selected copy
+dispatch and before the matching plain indirect draw. The trace records guest
+address, Vulkan buffer, byte offset and submission tick. Copy and draw samples
+can be compared where all four identify the same word. The copy filter covers
+small output ranges through the instance count of 256-byte-aligned records.
+Readback barriers affect execution timing.
+
+An isolated native copy fixture read 7 at the source, 2 at the destination before
+the copy, and 7 at both the destination and simulated draw read afterward. The
+Khronos device layer reported zero errors for the fixture. The seven selected
+functional tests passed separately. The first two live attempts reached fighter
+selection and the main menu, respectively. The harness closed those sessions on
+its available physical memory guard. Builds, settings, and sample reductions are
+indexed in `D:/Projects/kyty-dev/handoff/2026-12-03/HANDOFF.txt`.
+
+The third attempt used the harness's default 0.75 GiB physical memory cutoff.
+It reached two knockouts with both UCONFIG options disabled. The second fight's
+results offered View Replay. Four restarts peaked at 91.9, 75.5, 112.2 and 83.3 ms.
+Only the first 6.37 s of the fourth restart were visually bounded before the
+harness reached its runtime limit.
+
+Across that session, 59,819 draws matched a preceding copy by guest address,
+native buffer, offset and tick. All agreed with the value read after the copy.
+The specific value `0xBF8CC08B` did not appear in the sampled words. Different
+fight footage and the added transfer barriers limit the comparison to December 2.
+The source of the earlier value remains unresolved. A trace of the bindings and
+draw arguments in CPU recording order can narrow the source without additional
+GPU dependencies.
+
+## December 2, recovered replay stall at an indirect draw
+
+The December 2 control reached KO in Apex at 1080p with spectators, then restarted
+that fight's replay six times with **both UCONFIG options disabled**. Restarts 1, 2
+and 5 contained **2099.7, 1991.7 and 1817.0 ms** frames. No shaders or pipelines
+compiled in their peak telemetry intervals. Each wait was reported 5.58–5.62 s after
+the restart input. Both NVIDIA checkpoints showed the same 2048×2048 indirect draw
+signature. The mapped instance count was `0xBF8CC08B` in all three incidents, at a
+different guest address each time. The immediately preceding recorded operation was a
+1×1×1 dispatch of the same copy shader. In the first two incidents the command processor
+waited on a buffer download. In the third a scheduler worker reported the wait. The
+oldest unfinished GPU buffer still showed the same copy and draw. Restarts 3 and 4
+peaked at 58.6 and 108.5 ms. Only the first 6.33 s of restart 6 were visually bounded
+(83.7 ms peak). The harness closed the game at its 650 s limit before the menu check.
+
+The trace sampled 630 copy destinations at most once per second. None covered any of
+the three affected argument words. A follow-up should capture the actual commands and
+bound offsets for the copy and draw. The same signature now has four observations in
+two fights across both UCONFIG settings. These diagnostics do not establish its
+frequency in normal play or its contribution to steady combat frame time.
+
+In the November 30 diagnostic run, Apex at 1080p with spectators reached KO and returned
+to results after four restarts of the same replay. The maximum fully contained frame in
+each restart was 92.0, 133.3, 83.0 and **1808.2 ms**. At the fourth restart's peak neither
+shader nor pipeline compilation was recorded. The command processor waited for a buffer
+download at tick 1919588. Both NVIDIA queue checkpoints identified the same indirect
+draw signature. The host read four vertices and **3,213,672,587 instances** from the mapped GPU
+argument buffer at guest `0x1160029200`. The CPU backing held four vertices and zero
+instances. The other three draws at the same tick showed 2, 1 and 512 mapped instances.
+These reads were taken during the wait. The value consumed by the device is unknown.
+
+The nearby compute shader `87ed4ea1bccbd79a` copies 32-bit words from one binding to
+another. The source of that particular instance count and the last writer are still
+unknown. Capture source and destination around the copy and match them to the native
+buffer, offset and command order at the draw. A clamp would destroy the evidence.
+
+All 17,090 completed direct hair dispatches in this run started with ticket zero and
+ended with the expected ticket count. The separate November 25 intro device loss
+remains open. The November 30 diagnostic build passed 7 functional tests. A separate
+ordered-dispatch fixture returned 16/16 expected words with Khronos validation active
+and zero messages. Neither result measures combat FPS. Machine-specific evidence,
+binary and cache provenance, per-restart timings and symbolized stacks are indexed
+in `D:/Projects/kyty-dev/handoff/2026-12-02/HANDOFF.txt`.
+
+## November 30, intro device loss and replay hitches
+
+The last November 25 control restarted the same replay four times with both UCONFIG
+options disabled. The worst fully contained frames were 91.6, 75.2, 75.4 and **925.2 ms**.
+The fourth pause coincided with a CP wait and zero shader or pipeline compilations.
+Playback resumed and the game returned to results. The enabled session's earlier
+1,815 ms frame and this 925 ms frame still lack a shared command attribution.
+
+A separate enabled run lost the Vulkan device **during the intro**. Both NVIDIA queue
+checkpoints named the hair compute shader `b37644325c6f10c6`. Tick 206754 was the oldest
+unfinished command buffer. Its recorded PM4 tag was DrawIndex. The guest shader loads
+its tile limit from GDS byte offset 0 and allocates its next tile from the counter at
+offset 4. The local diagnostic samples these two GPU values around a selected direct
+dispatch and records its dimensions. The November 30 handoff indexes builds, fixtures,
+live controls and the limits of the evidence.
+
+## November 25, extended replay qualification
+
+The same diagnostic executable and warm cache seeds were used for two longer sessions at
+1080p in Apex with spectators. With both UCONFIG options enabled, two consecutive fights
+reached KO, played their automatic replays and returned to results. Fully bounded combat
+samples without shader or pipeline compilations measured **55.76 FPS** in the first fight
+and **57.38 FPS** in the rematch. The disabled control measured **51.52 FPS** in its first
+fight, then reached KO, played the automatic replay and returned to results. Each session
+had a separate fight workload. The four-run comparison below remains the performance baseline.
+
+Both sessions exercised View Replay, Restart Replay, and exit to results. An enabled
+restart produced a **1,815 ms frame** during playback before the rematch. The timeline
+counter was waiting for tick 1385594 after completing 1385593. The interval reported no
+shader or pipeline compilations. Playback recovered without input, and the rematch
+subsequently reached combat. The matching disabled restart window peaked at **83 ms**
+and produced no timeline timeout. One transition per mode leaves attribution open. Logs
+and images are indexed in the November 25 local handoff.
+
+Both options remain off by default. Replay stability, the earlier device loss, sustained
+60 FPS and 4K are still open. The next diagnostic should attribute the oldest unfinished
+submission during a replay stall across the GPU scheduler and readback path. Resume CPU-side
+profiling of SRT traversal and graphics bindings for the remaining combat frame budget
+after the stability investigation has a focused capture.
+
+## November 25, zero-stride producer of UCONFIG readbacks
+
+Two observed Apex combat captures at 1080p record 832 (cold-store run) and 925 (warm-store run)
+one-pair UCONFIG read faults in fully bounded compilation-free rows. All used direct BAR
+readback and were attributed to shader `1bc3f95f9a62d03b`. The before/after pair was unchanged
+in all rows, with no pending image publication. Measured wait and priority completion totalled
+1.799 and 1.583 ms per flip. The cached tick was below the requested tick in almost all
+events. A matching pair alone cannot establish byte independence.
+
+Twelve warm-run events join the recorded writer to the same dispatch tick and buffer base,
+including three during the screenshot-bounded fight. The joined module `4b0546738643aea7`
+binds at zero stride and the fight reads the register pair at +176 in a 2048-byte view.
+The actual SPIR-V exported from this run's shader store computes both stores at the first
+DWORD after compensating for host descriptor alignment. The IR fill proof excludes additional
+stores and nonzero guest address offsets. Kyty had marked the entire declared binding dirty.
+
+The opt-in `KYTY_NARROW_ZERO_STRIDE_WRITE` restricts only proven aligned, write-only single-DWORD
+zero-stride compute bindings to one DWORD. It preserves the native shader and the reader.
+The focused headless `--zero-stride-binding-only` case executes a translated native Vulkan
+dispatch, verifies both the first DWORD and the neighboring register pair, and checks that
+bindings without the fill proof stay on the wider path. It passed with and without the flag
+under the explicit Khronos Vulkan validation layer, with zero reported VUIDs. The functional
+suite selection passed 7/7 with the flag active. In the live narrowing-only diagnostic, all 884
+bounded fault events found clean UCONFIG pairs. The first DWORD still shared the protected
+page, so the original reader incurred 1.337 ms of GPU wait per flip.
+
+The second opt-in, `KYTY_UCONFIG_CLEAN_PAIR`, uses the current clean-backing guard for an
+eight-byte, one-pair UCONFIG packet. It falls back on the ordinary mapped read for all other
+tables or when the guard fails. The verification setting compares both DWORDs with the mapped
+path and exercised at least 1024 equal reads in the cold live run. After adding it, 7/7
+functional tests passed.
+
+Four warm runs with the same executable, initial shader and native cache, settings and timing
+patch used the order enabled, disabled, disabled, enabled. Apex combat at 1080p with spectators
+averaged **52.66 to 56.17 FPS (+6.7%)** across completely bounded zero-compilation rows.
+CP GPU wait decreased from **1.887 to 0.056 ms per flip**. The two enabled runs independently
+measured 56.20 and 56.14 FPS. There was variation in the combat workload. The four windows
+covered about 120 seconds total. Both options remain off by default. The extended replay
+control above uses the same executable and initial cache seeds. 4K remains unverified.
+
+RyGT uses shadGT's Vulkan renderer. Its async readback publication validates guest mapping
+lifetime and invalidates stale results on intervening writes. Its PM4 handlers cover the PS4
+UCONFIG path. The indirect PS5 table at
+issue here needs its own byte-range proof. Compare shadGT's immutable upload reuse once Kyty
+measures repetition and command-buffer lifetime in its own binding path.
+[RyGT revision](https://github.com/RyGT-Team/RyGT/tree/cd475bb2c49260f377edfa65e0b3d023f8005024)
+and [shadGT revision](https://github.com/RyGT-Team/shadGT/tree/69926bc899992b6f7d31d00131f5a0a2e4ae3585).
+
+## November 25 evening, indirect UCONFIG readbacks
+
+A quiet warm 1080p Apex run reproduced `VK_ERROR_DEVICE_LOST` in the intro, with 7.70 GiB free
+RAM at the last sample. The last successful counter was 212245. The unfinished buffer's recorder
+tag was DrawIndex, guest submit 78509. The NVIDIA System event is record 1447595. The three
+subsequent same-executable runs reached visible combat. The quiet repeat measured **45.09 FPS**
+over 22 compilation-free rows. It used 10.399 ms GPU busy and 11.776 ms between GPU command
+buffers per flip. The captures cover the observed frames and the replay report remains open.
+
+The on-demand Tracy capture gives 3.645 ms in the SRT walk and 1.560 ms post-walk per presenter
+call. PrepareBindings took 1.673 ms, FindBuffers 0.470, RebindBuffers 1.760, RebindImages 0.448
+and CommitBindings 1.310. These normalize by 827 presenter calls and include graphics/compute.
+The entire SRT dirty-readback child zone took 0.137 ms/present. Both CPU work and any unzoned
+stalls are included in the self times. This capture is for attribution.
+
+Same-thread event containment attributes 804 buffer downloads to indirect UCONFIG packet
+execution, accounting for 1.675 of the 1.761 ms/present in the direct wait and priority completion
+zone. UCONFIG itself accounts for just 0.042 ms/present of self time. The renderer takes the fault
+path for mapped register reads on protected pages.
+
+The local `KYTY_UCONFIG_BACKING` experiment ran seven passing functional CTests, verified eligible
+tables against the mapped path, and tested the shortcut live with the same binary and cloned warm
+caches. A full enabled run had fewer than 32 hits across every phase. The combat intervals measured
+39.83 FPS with 2.254 ms of CP GPU waits per flip (enabled) and 40.63 FPS with 2.170 ms of CP GPU
+waits per flip (disabled). Workload differed between the two fights. The experiment showed
+little coverage and no demonstrated benefit. It was reverted and its patch and binary archived.
+The next diagnostic should record the exact bytes read and the writer's completion state at actual
+UCONFIG faults, including reads that fail the clean-backing guard. The local handoff records
+the source patch, exact seeds and captures.
+
+## November 25 afternoon profiling checkpoint
+
+The same diagnostic executable and source diff as below were used throughout. With spectators in
+Apex at 1080p, 21 fully bounded, compilation-free combat rows recorded 49.68 FPS under instrumentation.
+GPU busy intervals totalled 9.70 ms per flip, idle gaps 10.43 ms, and CP GPU waits 2.27 ms.
+The CP wall-stack profile attributes 13.22% of samples to graphics binding preparation and 12.17%
+to graphics program resolution, including 5.85% in resource materialization. Buffer readback stacks
+accounted for 11.86%, mostly in timeline polling and waits. These are inclusive stack shares.
+
+A separate combat probe covered 2.98 million draws. Native index ranges repeated in 2.09% of
+eligible consecutive draws and in 4.93% of comparisons with the last draw using the same program.
+All 210 sampled consecutive vertex repeats used the transient stream. The acquisition cost of
+consecutive repeats was about 0.49 ms per second, or 0.011 ms per flip, before validity checks.
+The narrow recent-range vertex/index memo is rejected on this evidence.
+
+Two new 4K Apex runs ended at the RAM guard before combat. The prior observed 4K fight recalculates
+to 35.35 FPS using 14 fully bounded, duration-weighted rows. It had 15.27 ms GPU busy and 13.02 ms
+idle gaps per flip. Texture uploads averaged 48.41 MiB per flip versus 2.99 MiB in the 1080p capture.
+The runs differ in scene and cache conditions, so the upload difference needs a controlled comparison.
+
+One warm 1080p default-BAR run failed in the intro with `VK_ERROR_DEVICE_LOST` and 3.82 GiB free
+RAM. The last confirmed timeline tick was 204596. `DrawIndex` is the last recorded operation for
+the next command buffer. The offending command remains unidentified. Two follow-ups reached
+combat. Replay stability and Vulkan validation remain open.
+
+Reproduce from `D:/Projects/kyty-dev/handoff/2026-11-25/HANDOFF.txt` and `investigation.json`.
+Next, time specialization and materialization separately from binding-buffer acquisition in observed
+combat. At 4K, classify texture uploads and live allocation owners before changing the VMA policy.
+
+## Current entry point, 2026-11-25
+
+Read the latest entries in `D:/Projects/kyty-dev/handoff/2026-11-25/HANDOFF.txt` and
+`investigation.json`. Existing source at `598512b70` plus the recorded working diff builds.
+The inherited download-stride assertion was a test policy mismatch. The fixture requires 512 KiB
+staged downloads while the UFC default selects a 4 KiB window and permits direct BAR reads. The
+original test passes with the fixture policy supplied externally. The test now applies it locally
+and restores the mask on exit. Production is unchanged. Isolated controls passed under both
+allocation modes, and the full GPU functional suite and five CPU/resource CTests passed.
+
+The exact Vulkan result and last confirmed timeline tick are reported when timeline waits fail.
+Existing driver events 153 coincide with the two prior unmapped failures. These events do not
+identify the responsible GPU command. The next test runs use opt-in VMA heap telemetry and a
+private working directory with cloned saves and cache, without timestamp bypass.
+
+Two default 256 MiB controls stopped because available RAM fell below 1.5 GiB before combat.
+The second reached SELECT CORNER with severe slowdown. The 64 MiB variant reached clean observed
+4K Apex combat with spectators and accepted four test attacks. 15 compilation-free rows from a
+screenshot-bounded 20.163 s interval averaged 35.30 FPS, median 35.08, at 3840x2160 depth. GPU busy
+union was 540 ms/s, idle gaps 460 ms/s and CP GPU waits 127 ms/s. These measurements describe one
+fight. Further work must isolate why allocation demand grows and where GPU feed is delayed.
+The repeat default run reached corner at +76 s, then stopped at 1.31 GiB RAM (+98 s). The
+unmapped 4K run also reached selection before a low RAM stop. An unmapped 1080p run with a
+same-executable shader cache reached combat and ran until the 160 s time limit without the
+previous Vulkan failure. A narrow dark stripe is visible in one capture and remains unclassified.
+No default or performance change is adopted. RTSS active, so no Vulkan-validation claim.
+
 ## Current entry point, 2026-11-24
 
 The owner authorized refresh of all known repositories, push to the personal fork and a published
