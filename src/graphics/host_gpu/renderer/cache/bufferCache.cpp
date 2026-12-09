@@ -1206,7 +1206,7 @@ void BufferCache::FillBuffer(uint64_t vaddr, uint64_t size, uint32_t value, bool
 		if (!m_trace_events.empty()) [[unlikely]] {
 			NoteTraceEvent("cpu-fill", vaddr, vaddr + size, value, submit, packet);
 		}
-		// Access the guest mapping so write faults invalidate cached buffers and images.
+		(void)m_scheduler.Context().InvalidateMemory(vaddr, size);
 		auto* destination = reinterpret_cast<uint32_t*>(vaddr);
 		std::fill(destination, destination + size / sizeof(uint32_t), value);
 		return;

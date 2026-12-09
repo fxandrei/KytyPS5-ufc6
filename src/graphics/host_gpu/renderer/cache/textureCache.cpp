@@ -38,6 +38,7 @@
 #include <tuple>
 #include <utility>
 #include <vulkan/vulkan_format_traits.hpp>
+#include <xxhash.h>
 
 namespace Libs::Graphics {
 
@@ -86,6 +87,15 @@ namespace {
 constexpr uint64_t NumFramesBeforeRemoval = 16;
 // Largest GPU-written tiled image (in texels) that is written back to guest memory on submit.
 constexpr uint64_t SmallTiledReadbackTexels = 64 * 64;
+
+// Hashes at most one tracker page of guest backing.
+[[nodiscard]] uint64_t HashBackingMemory(uint64_t address, uint64_t size) {
+	std::array<uint8_t, TRACKER_PAGE_SIZE> bytes;
+	if (!LibKernel::Memory::TryReadBacking(address, bytes.data(), size)) {
+		EXIT("TextureCache: failed to hash guest backing\n");
+	}
+	return XXH3_64bits(bytes.data(), size);
+}
 
 [[nodiscard]] bool DecodeColorClear(const TextureCache::ImageDesc& desc, uint8_t code,
                                     vk::ClearColorValue& clear) {
@@ -497,52 +507,21 @@ void TextureCache::TrackImage(ImageId id) {
 		return;
 	}
 	if (!image.IsTracked()) {
-		image.track_addr     = image_begin;
-		image.track_addr_end = image_end;
 		m_page_manager.UpdatePageWatchers<true>(image_begin, image.info.data.size);
-		return;
+	} else {
+		if (image_begin < image.track_addr) {
+			m_page_manager.UpdatePageWatchers<true>(image_begin, image.track_addr - image_begin);
+		}
+		if (image.track_addr_end < image_end) {
+			m_page_manager.UpdatePageWatchers<true>(image.track_addr_end,
+			                                        image_end - image.track_addr_end);
+		}
 	}
-	if (image_begin < image.track_addr) {
-		TrackImageHead(id);
-	}
-	if (image.track_addr_end < image_end) {
-		TrackImageTail(id);
-	}
-}
-
-void TextureCache::TrackImageHead(ImageId id) {
-	auto& image = m_slot_images[id];
-	if (!image.registered) {
-		return;
-	}
-	const auto image_begin = image.info.data.address;
-	if (image_begin == image.track_addr) {
-		return;
-	}
-	if (!image.IsTracked() || image_begin > image.track_addr) {
-		EXIT("TextureCache: invalid image head tracking range\n");
-	}
-	const auto size  = image.track_addr - image_begin;
-	image.track_addr = image_begin;
-	m_page_manager.UpdatePageWatchers<true>(image_begin, size);
-}
-
-void TextureCache::TrackImageTail(ImageId id) {
-	auto& image = m_slot_images[id];
-	if (!image.registered) {
-		return;
-	}
-	const auto image_end = image.info.data.End();
-	if (image_end == image.track_addr_end) {
-		return;
-	}
-	if (!image.IsTracked() || image.track_addr_end > image_end) {
-		EXIT("TextureCache: invalid image tail tracking range\n");
-	}
-	const auto address   = image.track_addr_end;
-	const auto size      = image_end - address;
+	image.track_addr     = image_begin;
 	image.track_addr_end = image_end;
-	m_page_manager.UpdatePageWatchers<true>(address, size);
+	MarkDirtyIfEdgesModified(image);
+	image.head_hash = 0;
+	image.tail_hash = 0;
 }
 
 void TextureCache::UntrackImage(ImageId id) {
@@ -567,6 +546,7 @@ void TextureCache::UntrackImageHead(ImageId id) {
 	}
 	const auto address = Common::AlignDown(begin + TRACKER_PAGE_SIZE, TRACKER_PAGE_SIZE);
 	const auto size    = address - begin;
+	image.head_hash    = HashBackingMemory(begin, size);
 	image.track_addr   = address;
 	image.HeapChanged();
 	if (image.track_addr == image.track_addr_end) {
@@ -585,6 +565,7 @@ void TextureCache::UntrackImageTail(ImageId id) {
 	}
 	const auto address   = Common::AlignDown(end, TRACKER_PAGE_SIZE);
 	const auto size      = end - address;
+	image.tail_hash      = HashBackingMemory(address, size);
 	image.track_addr_end = address;
 	image.HeapChanged();
 	if (image.track_addr == image.track_addr_end) {
@@ -592,6 +573,28 @@ void TextureCache::UntrackImageTail(ImageId id) {
 	}
 	if (size != 0) {
 		m_page_manager.UpdatePageWatchers<false>(address, size);
+	}
+}
+
+void TextureCache::MarkDirtyIfEdgesModified(Image& image) {
+	// PS5: readback writes a GPU-written image's own bytes over its edge pages without a fault.
+	if (image.IsGpuModified() &&
+	    (m_readback_linear_images || m_readback_tiled_images || m_readback_storage_images)) {
+		return;
+	}
+	const auto begin = image.info.data.address;
+	const auto end   = image.info.data.End();
+	if (image.head_hash != 0) {
+		const auto head_end = Common::AlignDown(begin + TRACKER_PAGE_SIZE, TRACKER_PAGE_SIZE);
+		if (HashBackingMemory(begin, head_end - begin) != image.head_hash) {
+			image.MarkCpuDirty();
+		}
+	}
+	if (image.tail_hash != 0) {
+		const auto tail_begin = Common::AlignDown(end, TRACKER_PAGE_SIZE);
+		if (HashBackingMemory(tail_begin, end - tail_begin) != image.tail_hash) {
+			image.MarkCpuDirty();
+		}
 	}
 }
 
@@ -714,6 +717,23 @@ bool TextureCache::CopyD16(Image& destination, Image& source) {
 	return true;
 }
 
+// maintenance8 allows bitwise copies between these color formats and a depth or stencil aspect.
+static bool CanCopyAspectToColor(vk::Format depth, vk::Format color) {
+	switch (DepthStencilTransferBytes(depth)) {
+		case 1:
+			return color == vk::Format::eR8Uint || color == vk::Format::eR8Sint ||
+			       color == vk::Format::eR8Unorm || color == vk::Format::eR8Snorm;
+		case 2:
+			return color == vk::Format::eR16Uint || color == vk::Format::eR16Sint ||
+			       color == vk::Format::eR16Unorm || color == vk::Format::eR16Snorm ||
+			       color == vk::Format::eR16Sfloat;
+		case 4:
+			return color == vk::Format::eR32Uint || color == vk::Format::eR32Sint ||
+			       color == vk::Format::eR32Sfloat;
+		default: return false;
+	}
+}
+
 void TextureCache::CopyImage(ImageId destination_id, ImageId source_id) {
 	RefreshCopySource(source_id);
 	auto& destination = m_slot_images[destination_id];
@@ -735,7 +755,11 @@ void TextureCache::CopyImage(ImageId destination_id, ImageId source_id) {
 	    source.info.GetColorTransform() == destination.info.GetColorTransform() &&
 	    (source.backing.format == destination.backing.format ||
 	     (!source_depth && !dest_depth &&
-	      vk::blockSize(source.backing.format) == vk::blockSize(destination.backing.format)));
+	      vk::blockSize(source.backing.format) == vk::blockSize(destination.backing.format)) ||
+	     (m_graphics.maintenance8_enabled && source_depth != dest_depth &&
+	      source.backing.image_type == destination.backing.image_type &&
+	      CanCopyAspectToColor(source_depth ? source.backing.format : destination.backing.format,
+	                           source_depth ? destination.backing.format : source.backing.format)));
 	const auto  marker = m_scheduler.BeginGpuMarker();
 	const char* kind   = "emu: copy-image direct";
 	if (direct_copy) {
@@ -814,15 +838,13 @@ ImageId TextureCache::ResolveDepthOverlap(const ImageInfo& requested, BindingTyp
 	const bool stencil_match = requested.HasStencil() == cached.info.HasStencil();
 	const bool bpp_match     = requested.bytes_per_block == cached.info.bytes_per_block;
 	// PPSA04264, PPSA04288
-	// A partial view retains the entire matching array layout. HTile belongs to
-	// the depth source, independently of the data slices copied into color storage.
+	// A depth or storage view can cover a prefix of the same array. HTile describes the
+	// depth view separately from the texel layout preserved in either direction.
 	const bool retain_cached_layout =
 	    requested.samples == 1 && cached.info.samples == 1 && cached.backing.samples == 1 &&
-	    requested.bytes_per_block == cached.info.bytes_per_block &&
-	    requested.data.address == cached.info.data.address &&
 	    requested.data.size < cached.info.data.size && requested.extent == cached.info.extent &&
 	    requested.resources.levels == 1 && cached.info.resources.levels == 1 &&
-	    requested.resources.layers != 0 && cached.info.resources.layers != 0 &&
+	    requested.resources.layers != 0 &&
 	    requested.resources.layers < cached.info.resources.layers &&
 	    requested.type == cached.info.type && requested.pitch == cached.info.pitch &&
 	    requested.mip_layout[0].offset == 0 && cached.info.mip_layout[0].offset == 0 &&
@@ -832,7 +854,9 @@ ImageId TextureCache::ResolveDepthOverlap(const ImageInfo& requested, BindingTyp
 	    cached.info.data.size % cached.info.resources.layers == 0 &&
 	    requested.data.size / requested.resources.layers ==
 	        cached.info.data.size / cached.info.resources.layers &&
-	    !requested.HasStencil() && !cached.info.HasStencil() && !requested.HasMetadata() &&
+	    !requested.HasStencil() && !cached.info.HasStencil() &&
+	    (requested.metadata.kind == ImageMetadataKind::None ||
+	     requested.metadata.kind == ImageMetadataKind::Htile) &&
 	    (cached.info.metadata.kind == ImageMetadataKind::None ||
 	     cached.info.metadata.kind == ImageMetadataKind::Htile);
 	// A padded pitch lets a larger depth target match a smaller one at the same address.
@@ -897,6 +921,20 @@ ImageId TextureCache::ResolveDepthOverlap(const ImageInfo& requested, BindingTyp
 	if (cached.binding.is_bound || cached.binding.is_target) {
 		cached.binding.needs_rebind = true;
 	}
+	// The last depth image to acquire an HTile range holds its pending clears. A texel alias has no
+	// HTile and may write only some tiles before the next depth bind, so a single-subresource owner
+	// first applies the clear that bind would load. Array clears may be stale or outside the HTile.
+	const auto metadata  = m_surface_metas.find(cached.info.metadata.range.address);
+	const bool owns_meta = metadata != m_surface_metas.end() && metadata->second.owner == cached_id;
+	if (owns_meta && metadata->second.clear_mask.test(0) && !info.IsDepth() &&
+	    cached.info.resources == ImageSubresources {} &&
+	    (ImageAspectMask(cached.backing.format) & vk::ImageAspectFlagBits::eDepth)) {
+		vk::ClearValue clear {};
+		clear.depthStencil.depth =
+		    std::bit_cast<float>(static_cast<uint32_t>(cached.info.metadata.clear_word));
+		ClearImage(m_scheduler.Current(), cached_id, cached.backing.format,
+		           {vk::ImageAspectFlagBits::eDepth, 0, 1, 0, 1}, clear);
+	}
 	// The copy below covers only the cached layers and levels; the rest start from guest memory.
 	if (info.resources.levels > cached.info.resources.levels ||
 	    info.resources.layers > cached.info.resources.layers) {
@@ -938,12 +976,9 @@ ImageId TextureCache::ResolveDepthOverlap(const ImageInfo& requested, BindingTyp
 		           "TextureCache: unsupported unequal-sample depth overlap copy (%u -> %u)\n",
 		           cached.backing.samples, replacement.backing.samples);
 	}
-	if (grow_depth) {
+	if (grow_depth && owns_meta) {
 		// The grown image keeps the pending HTile clears of every slice.
-		const auto metadata = m_surface_metas.find(info.metadata.range.address);
-		if (metadata != m_surface_metas.end() && metadata->second.owner == cached_id) {
-			metadata->second.owner = replacement_id;
-		}
+		metadata->second.owner = replacement_id;
 	}
 	FreeImage(cached_id);
 	return replacement_id;
@@ -999,7 +1034,7 @@ void Resolve(TextureCache& cache, ImageId cached_id, ImageId merged_id) {
 
 TextureCache::OverlapResult TextureCache::ResolveOverlap(const ImageInfo& requested,
                                                          BindingType binding, ImageId cached_id,
-                                                         ImageId merged_id) {
+                                                         ImageId merged_id, bool exact_format) {
 	auto& cached = m_slot_images[cached_id];
 	if (!cached.registered) {
 		return {merged_id};
@@ -1026,13 +1061,20 @@ TextureCache::OverlapResult TextureCache::ResolveOverlap(const ImageInfo& reques
 		if (const auto depth_id = ResolveDepthOverlap(requested, binding, cached_id)) {
 			return {depth_id};
 		}
-		// Equal pitch does not imply equal mip placement: a changed extent can move
-		// a level into or out of the mip tail. These are separate guest layouts.
+		// Compare the levels both layouts store. A new texture at a recycled address can
+		// have the same extent and pitch but place mip zero after a different mip tail.
+		const auto shared_levels =
+		    std::min(requested.resources.levels, cached.info.resources.levels);
+		const bool guest_texture = binding == BindingType::Texture &&
+		                           (!cached.IsGpuModified() || cached.IsDefinitelyCpuDirty() ||
+		                            cached.IsBufferModified());
+		const bool compare_mips =
+		    requested.resources == cached.info.resources ||
+		    (guest_texture && requested.resources.levels != cached.info.resources.levels);
 		if (requested.tile_mode != cached.info.tile_mode ||
-		    (requested.resources == cached.info.resources &&
-		     !std::equal(requested.mip_layout.begin(),
-		                 requested.mip_layout.begin() + requested.resources.levels,
-		                 cached.info.mip_layout.begin()))) {
+		    (compare_mips && !std::equal(requested.mip_layout.begin(),
+		                                 requested.mip_layout.begin() + shared_levels,
+		                                 cached.info.mip_layout.begin()))) {
 			if (safe_to_delete) {
 				FreeImage(cached_id);
 			}
@@ -1056,9 +1098,10 @@ TextureCache::OverlapResult TextureCache::ResolveOverlap(const ImageInfo& reques
 		}
 		// PPSA08394
 		// A view cannot change the native image type or grow its extent.
+		const bool compatible_format =
+		    ImageViewOps::FormatsCompatible(cached.info.pixel_format, requested.pixel_format);
 		if (requested.data.size == cached.info.data.size &&
-		    requested.resources == cached.info.resources &&
-		    ImageViewOps::FormatsCompatible(cached.info.pixel_format, requested.pixel_format) &&
+		    requested.resources == cached.info.resources && compatible_format &&
 		    (requested.type != cached.info.type
 		         ? requested.extent == cached.info.extent
 		         : requested.extent.width > cached.info.extent.width &&
@@ -1066,8 +1109,12 @@ TextureCache::OverlapResult TextureCache::ResolveOverlap(const ImageInfo& reques
 		               requested.extent.depth >= cached.info.extent.depth)) {
 			return {ExpandImage(requested, cached_id)};
 		}
+		// Raw face writes can precede the first view of the full floating-point cube.
+		const bool compatible_array = !exact_format && compatible_format && !cached.info.IsBlock() &&
+		                              requested.extent == cached.info.extent &&
+		                              requested.resources.levels == cached.info.resources.levels;
 		// PS5 mip tails can expose more levels without increasing the guest allocation.
-		if (requested.pixel_format == cached.info.pixel_format &&
+		if ((requested.pixel_format == cached.info.pixel_format || compatible_array) &&
 		    requested.type == cached.info.type && requested.resources > cached.info.resources &&
 		    (requested.data.size > cached.info.data.size ||
 		     (requested.data.size == cached.info.data.size &&
@@ -1621,7 +1668,9 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_format) {
 				result = id;
 				break;
 			}
-			if (SameBacking(image.info, desc.info, exact_format)) {
+			// Even equal-sized allocations can place different mip chains within one tail tile.
+			if (image.info.resources.levels == desc.info.resources.levels &&
+			    SameBacking(image.info, desc.info, exact_format)) {
 				result = id;
 			} else if (image.SafeToDownload() && BcAlias::Matches(desc.info, image.info)) {
 				block_alias = true;
@@ -1636,7 +1685,7 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_format) {
 			// only a new view replaces the view's mip and layer.
 			for (const auto candidate: candidates) {
 				const auto& merged_info = result ? m_slot_images[result].info : desc.info;
-				const auto  overlap     = ResolveOverlap(merged_info, desc.type, candidate, result);
+				const auto overlap = ResolveOverlap(merged_info, desc.type, candidate, result, exact_format);
 				if (overlap.image) {
 					result = overlap.image;
 				}
@@ -1670,7 +1719,12 @@ ImageId TextureCache::FindImage(ImageDesc& desc, bool exact_format) {
 
 		if (result && !m_slot_images[result].depth_id) {
 			auto& resolved = m_slot_images[result];
-			if (exact_format && resolved.info.pixel_format != desc.info.pixel_format) {
+			// Shader-converted color views need their raw texels even when the guest
+			// address also has a depth image whose sampling view would return depth.
+			const bool needs_color = resolved.info.IsDepth() &&
+			                         Prospero::RemapTextureFormat(desc.info.guest_format) !=
+			                             desc.info.guest_format;
+			if (needs_color || (exact_format && resolved.info.pixel_format != desc.info.pixel_format)) {
 				result = {};
 			} else if (resolved.info.resources < desc.info.resources) {
 				FreeImage(result);
@@ -2901,6 +2955,8 @@ void TextureCache::RunGarbageCollector() {
 				TouchImage(*owner);
 				continue;
 			}
+			// An edge write means the guest reused the memory: free the image without download.
+			MarkDirtyIfEdgesModified(*owner);
 			if (owner->SafeToDownload() &&
 			    (!pressured || owner->info.HasStencil() || !DownloadImageMemory(id))) {
 				continue;

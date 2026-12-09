@@ -13,7 +13,6 @@
 #include "libs/libs.h"
 
 #include <algorithm>
-#include <fmt/format.h>
 #include <list>
 #include <unordered_map>
 #include <vector>
@@ -407,13 +406,6 @@ int KYTY_SYSV_ABI KernelWaitEqueue(KernelEqueue eq, KernelEvent* ev, int num, in
 
 	EXIT_NOT_IMPLEMENTED(out == nullptr);
 
-	LOGF("\tEqueue wait: %s, caller = 0x%016" PRIx64 ", eq = 0x%016" PRIx64 ", ev = 0x%016" PRIx64
-	     ", num = %d, timo = %s, thread_id = %d\n",
-	     owner->GetName().c_str(), reinterpret_cast<uint64_t>(__builtin_return_address(0)),
-	     static_cast<uint64_t>(eq), reinterpret_cast<uint64_t>(ev), num,
-	     (timo == nullptr ? "inf" : fmt::format("{}", *timo).c_str()),
-	     Common::Thread::GetThreadIdUnique());
-
 	const bool traced = Common::FrameTrace::Open() && (timo == nullptr || *timo != 0);
 	if (traced) {
 		Common::FrameTrace::Note(Common::FrameTrace::Event::EqueueWaitBegin, static_cast<uint64_t>(eq),
@@ -449,12 +441,6 @@ int KYTY_SYSV_ABI KernelWaitEqueue(KernelEqueue eq, KernelEvent* ev, int num, in
 	}
 	KYTY_TIME_PROBE(WaitEqueue, (static_cast<uint64_t>(static_cast<uint16_t>(ev[0].filter)) << 32u) |
 	                                static_cast<uint32_t>(ev[0].ident));
-
-	LOGF("\tEqueue wait received %u events: ident = 0x%016" PRIx64
-	     ", filter = %d, flags = 0x%04" PRIx16 ", fflags = 0x%08" PRIx32 ", data = 0x%016" PRIx64
-	     ", udata = 0x%016" PRIx64 "\n",
-	     *out, static_cast<uint64_t>(ev[0].ident), ev[0].filter, ev[0].flags, ev[0].fflags,
-	     static_cast<uint64_t>(ev[0].data), reinterpret_cast<uint64_t>(ev[0].udata));
 
 	return OK;
 }

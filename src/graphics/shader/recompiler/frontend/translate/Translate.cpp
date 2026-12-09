@@ -313,8 +313,7 @@ void Translator::WriteRawU32(const Decoder::Operand& operand, IR::U32 value) {
 	switch (operand.kind) {
 		case Decoder::OperandKind::Sgpr: {
 			const auto reg = static_cast<IR::ScalarReg>(operand.reg);
-			ir.SetScalarReg(reg, value);
-			program.scalar_writes.push_back({current_pc, reg, value});
+			program.scalar_writes.push_back({current_pc, reg, &ir.SetScalarReg(reg, value)});
 			ir.SetScalarMaskTag(reg, IR::U1(IR::Value(false)));
 			if (IR::RegIndex(reg) > 0u) {
 				ir.SetScalarMaskTag(static_cast<IR::ScalarReg>(IR::RegIndex(reg) - 1u),
@@ -688,14 +687,13 @@ void Translator::WriteMask(const Decoder::Operand& operand, IR::U1 value,
 				ir.SetScalarMaskTag(static_cast<IR::ScalarReg>(IR::RegIndex(reg) - 1u),
 				                    IR::U1(IR::Value(false)));
 			}
-			ir.SetScalarReg(reg, mask[0]);
-			program.scalar_writes.push_back({current_pc, reg, mask[0]});
+			program.scalar_writes.push_back({current_pc, reg, &ir.SetScalarReg(reg, mask[0])});
 			// A wave32 VALU mask destination must not overwrite the neighboring SGPR.
 			if ((write_64 || program.wave_size == 64u) &&
 			    IR::RegIndex(reg) + 1u < IR::NumScalarRegs) {
 				const auto high = static_cast<IR::ScalarReg>(IR::RegIndex(reg) + 1u);
-				ir.SetScalarReg(high, mask[1]);
-				program.scalar_writes.push_back({current_pc, high, mask[1]});
+				program.scalar_writes.push_back(
+				    {current_pc, high, &ir.SetScalarReg(high, mask[1])});
 				ir.SetThreadBitScalarReg(high, IR::U1(IR::Value(false)));
 				ir.SetScalarMaskTag(high, IR::U1(IR::Value(false)));
 			}
@@ -780,21 +778,18 @@ void Translator::AddBranchCondition(const CFG::Graph& graph, const CFG::BasicBlo
 	const auto& term = source.terminator;
 	if (term.kind == CFG::TerminatorKind::IndirectBranch) {
 		if (term.indirect_selector_code != UINT32_MAX) {
-			info.indirect_target = ReadScalarCode(term.indirect_selector_code);
+			info.SetIndirectTarget(ReadScalarCode(term.indirect_selector_code));
 		} else if (term.indirect_pc_sgpr != UINT32_MAX) {
-			info.indirect_target = ir.GetScalarReg(static_cast<IR::ScalarReg>(term.indirect_pc_sgpr));
+			info.SetIndirectTarget(
+			    ir.GetScalarReg(static_cast<IR::ScalarReg>(term.indirect_pc_sgpr)));
 		} else {
 			EXIT("block %u has no indirect branch selector", source.id);
 		}
-		ir.Emit(IR::ValueOpcode::ReferenceU32, {info.indirect_target});
 		return;
 	}
 	if (term.kind == CFG::TerminatorKind::ConditionalBranch) {
-		const auto condition = term.expression != UINT32_MAX
-		                           ? expression(expression, term.expression)
-		                           : native_condition(term.condition);
-		info.condition = condition;
-		ir.Emit(IR::ValueOpcode::Reference, {condition});
+		info.SetCondition(term.expression != UINT32_MAX ? expression(expression, term.expression)
+		                                                : native_condition(term.condition));
 	}
 }
 
@@ -1298,10 +1293,18 @@ IR::Program TranslateProgram(const Decoder::Program& decoded, const CFG::Graph& 
 				if (mesh.input_primitive == static_cast<uint32_t>(Prospero::PrimitiveType::kTriFan)) {
 					first = u32(0);
 					input_vertex = entry_ir.Select(entry_ir.IEqual(local, u32(0)), u32(0), input_vertex);
-				} else if (mesh.input_primitive == static_cast<uint32_t>(Prospero::PrimitiveType::kTriStrip)) {
-					const auto parity = entry_ir.BitwiseAnd(entry_ir.IAdd(primitive_chunk, local), u32(1));
-					first = entry_ir.IAdd(first, parity);
-					second = entry_ir.ISub(second, parity);
+				}
+				const bool strip = mesh.input_primitive == static_cast<uint32_t>(Prospero::PrimitiveType::kTriStrip);
+				if (strip || mesh.input_primitive_id) {
+					const auto primitive_id = entry_ir.IAdd(primitive_chunk, local);
+					if (strip) {
+						const auto parity = entry_ir.BitwiseAnd(primitive_id, u32(1));
+						first = entry_ir.IAdd(first, parity);
+						second = entry_ir.ISub(second, parity);
+					}
+					if (mesh.input_primitive_id) {
+						entry_ir.SetVectorReg(static_cast<IR::VectorReg>(2), primitive_id);
+					}
 				}
 				entry_ir.SetVectorReg(static_cast<IR::VectorReg>(0),
 				                      entry_ir.BitwiseOr(entry_ir.ShiftLeftLogical(first, u32(2)),

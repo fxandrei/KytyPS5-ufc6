@@ -1410,7 +1410,7 @@ void CommandProcessor::DispatchIndirect(uint64_t args_addr, uint32_t mode) {
 		const bool                  compare = read.state == GuestReadState::GpuDirty &&
 		                     LibKernel::Memory::TryReadBacking(args_addr, &before, sizeof(before));
 		if (!read.served) {
-			args = *reinterpret_cast<const vk::DispatchIndirectCommand*>(args_addr);
+			LibKernel::Memory::ReadGuestMemory(args_addr, &args, sizeof(args));
 		}
 		if (compare) {
 			Common::DebugCounters::Add(std::memcmp(&args, &before, sizeof(args)) == 0

@@ -162,6 +162,9 @@ public:
 	bool             registered     = false;
 	uint64_t         track_addr     = 0;
 	uint64_t         track_addr_end = 0;
+	// XXH3 of the image's bytes on its untracked head and tail pages; 0 while tracked.
+	uint64_t         head_hash      = 0;
+	uint64_t         tail_hash      = 0;
 	ImageId          depth_id {};
 	// A materialized stencil association retains depth_id, but binds its own R8 image.
 	bool stencil_storage = false;

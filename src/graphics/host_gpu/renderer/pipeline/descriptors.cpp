@@ -338,15 +338,11 @@ void ValidateStorageTexture(const ShaderRecompiler::IR::ImageResource& resource,
 	                         Prospero::BufferFormat::kInvalid;
 	const auto numeric_class =
 	    Prospero::SampledTextureNumericClass(Prospero::RemapTextureFormat(format));
-	const bool raw_float_atomic = format == Prospero::BufferFormat::k32Float && uint_resource &&
-	                              resource.atomic && !resource.atomic64;
-	const bool format_ok =
-	    raw_sint_storage || raw_float_atomic ||
-	    (numeric_class != Prospero::TextureNumericClass::Unsupported &&
-	     numeric_class != Prospero::TextureNumericClass::Sint &&
-	     uint_resource == (numeric_class == Prospero::TextureNumericClass::Uint) &&
-	     (!resource.atomic || format == (resource.atomic64 ? Prospero::BufferFormat::k32_32UInt
-	                                                       : Prospero::BufferFormat::k32UInt)));
+	const bool format_ok = resource.atomic
+	    ? ShaderRecompiler::IR::IsSupportedAtomicImageFormat(format, resource.atomic64)
+	    : raw_sint_storage || (numeric_class != Prospero::TextureNumericClass::Unsupported &&
+	                           numeric_class != Prospero::TextureNumericClass::Sint &&
+	                           uint_resource == (numeric_class == Prospero::TextureNumericClass::Uint));
 	if (resource_ok && descriptor_ok && encoding_ok && format_ok && size != 0) {
 		return;
 	}
@@ -609,13 +605,7 @@ RenderExecutor::BuildTextureResolvePlan(const ShaderRecompiler::IR::ImageResourc
 		image_layers = std::max(image_layers, 6u);
 	}
 	auto          view_base    = static_cast<uint32_t>(base_level);
-	auto pixel_format = surface_format.vk_format;
-	if (resource.depth_compare) {
-		if (const auto* depth_format = FindGuestDepthFormatPolicy(format);
-		    depth_format && depth_format->depth_attachment_format != vk::Format::eUndefined) {
-			pixel_format = depth_format->depth_attachment_format;
-		}
-	}
+	const auto pixel_format = SampledDepthCompareFormat(format, resource.depth_compare).value_or(surface_format.vk_format);
 	const auto view_format =
 	    storage ? StorageViewFormat(resource, format, pixel_format) : pixel_format;
 	const auto              block_bytes = Prospero::BlockCompressedBytesPerBlock(format);
@@ -766,7 +756,7 @@ void RenderExecutor::ResolveTextureInto(TextureBinding&                         
 	out.mip_views.clear();
 
 	auto& texture_cache = m_context.GetTextureCache();
-	if (descriptor.IsNull()) {
+	if (descriptor.IsNull() || ShaderRecompiler::IR::DropsAtomicUpdates(resource, descriptor.Format())) {
 		out.desc   = TextureCache::ImageDesc {};
 		out.layout = vk::ImageLayout::eGeneral;
 		return;
@@ -875,7 +865,6 @@ void RenderExecutor::ResolveTextureInto(TextureBinding&                         
 	// plan field is read here, before any call that could resolve again into the same entry.
 	out.desc                     = plan->desc;
 	auto&      desc              = out.desc;
-	const auto shader_conversion = plan->shader_conversion;
 	const auto pixel_format      = plan->pixel_format;
 	const auto view_format       = plan->view_format;
 	const auto format            = desc.info.guest_format;
@@ -893,7 +882,7 @@ void RenderExecutor::ResolveTextureInto(TextureBinding&                         
 		static const bool verify = std::getenv("KYTY_VERIFY_TEXTURE_IMAGE") != nullptr;
 		if (verify) {
 			auto       check    = desc;
-			const auto expected = texture_cache.FindImage(check, shader_conversion);
+			const auto expected = texture_cache.FindImage(check);
 			if (expected != id) {
 				EXIT("texture image memo verify: reused image differs from FindImage\n");
 			}
@@ -903,7 +892,7 @@ void RenderExecutor::ResolveTextureInto(TextureBinding&                         
 	} else {
 		const auto base_level = desc.view_info.base_level;
 		const auto base_layer = desc.view_info.base_layer;
-		id                    = texture_cache.FindImage(desc, shader_conversion);
+		id                    = texture_cache.FindImage(desc);
 		if (image_memo) {
 			const bool reusable = static_cast<bool>(id) && desc.stamp.epoch != 0 &&
 			                      desc.view_info.base_level == base_level &&
@@ -1074,13 +1063,7 @@ void RenderExecutor::FindBuffers(std::span<PreparedBindings* const> stages) {
 			const auto descriptor =
 			    DecodeNativeDescriptor<ShaderBufferResource>(snapshot.buffers[resource]);
 			const auto address = descriptor.Base48();
-			auto       size    = descriptor.GetSize();
-			if (size != 0 && descriptor.Stride() == 0 && descriptor.OutOfBounds() == 2 &&
-			    !metadata.scalar) {
-				// OOB_SELECT=2 only tests NumRecords != 0; a zero-stride fetch
-				// still needs its full payload when NumRecords is smaller than it.
-				size = std::max(size, uint64_t {metadata.max_byte_extent});
-			}
+			auto       size    = BufferBindingSize(metadata, descriptor);
 			if (address == 0 || size == 0) {
 				source = {};
 				continue;
