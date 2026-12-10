@@ -1999,7 +1999,8 @@ static bool MaterializeWalked(const ResourcePlan& program, const SrtRuntime& obs
 		for (uint32_t i = 0; i < snapshot.buffers.size(); ++i) {
 			const auto root = i < program.info.buffers.size() ? i : specialization.buffers[i].indirect_root;
 			const auto& resource = program.info.buffers[root];
-			if (resource.written && BufferWriteOverlaps(resource, snapshot.buffers[i], reads))
+			if (resource.written &&
+			    BufferWriteOverlaps(resource, snapshot.buffers[i], snapshot.specialization_reads))
 				return SpecializationFail("buffer write overlaps its descriptor selection");
 		}
 	}

@@ -1,3 +1,12 @@
+CURRENT RESUME - 2026-12-10 17:50 - UPSTREAM MERGED LOCALLY; RUN 27 BDA STATS; MERGED BUILD IN PROGRESS
+Upstream origin/main d3e325159 (79 commits) merged into our work: WIP committed as 6379705ec (branch
+ufc6/wip-4k-20261209), merge 180b90bf9 on branch ufc6/merge-upstream-20261209 (checked out). One build fix in the
+working tree (ResourceMaterialization.cpp, upstream code used a local of the half our split moved). Not deployed,
+not pushed. The merge changes shader generation: first merged run must be cold, then seed from its store.
+Run 27 (diagnostic, exe 2D506947): 3.25 BDA syncs, ~151 page ranges, 5.8 MB uploads and ~1,700 VirtualProtect
+calls per fight frame (~71k guest write faults/s). Device-loss audit report: no lifetime bug; suspect a bad
+count/loop bound (hair compute b37644325c6f10c6). Detail: D:/Projects/kyty-dev/handoff/2026-12-07/4k/HANDOFF.txt
+(section 2026-12-10 17:50).
 CURRENT RESUME - 2026-12-09 22:15 - FIGHT FRAME TRACE: THE CP THREAD IS THE BOTTLENECK AT 4K
 Claude Opus 5.5 session after a reboot. New diagnostic KYTY_FRAME_TRACE (src/common/frameTrace.h/.cpp + hooks;
 exe 121760FC = A5D5C59F source + trace; uncommitted, not deployed). Run 25 (4K fight, diagnostic): the CP thread
