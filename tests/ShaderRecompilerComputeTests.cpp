@@ -14300,11 +14300,18 @@ public:
           shaders.SetCsUserSgpr(i, descriptor.fields[i]);
         }
         processor.DispatchDirect(1, 1, 1, 0x41u);
-        const bool reduced = narrowing && proven_fill;
-        Require(name, "uniform write tracking",
-                cache.HasGpuDirtyBytes(fill_address, 4) &&
-                    cache.HasGpuDirtyBytes(fill_address + register_offset, 8) == !reduced,
-                "tracked write range does not match the bound fill and proof");
+        // Upstream (merged 2026-12-10) bounds a proven zero-stride fill to the written DWORD
+        // itself, so the proof narrows the range with or without KYTY_NARROW_ZERO_STRIDE_WRITE.
+        const bool reduced = proven_fill;
+        (void)narrowing;
+        const bool first_dirty = cache.HasGpuDirtyBytes(fill_address, 4);
+        const bool pair_dirty = cache.HasGpuDirtyBytes(fill_address + register_offset, 8);
+        Require(name, "uniform write tracking", first_dirty && pair_dirty == !reduced,
+                "tracked write range does not match the bound fill and proof (proof=" +
+                    std::to_string(proven_fill ? 1 : 0) + " narrowing=" +
+                    std::to_string(narrowing ? 1 : 0) + " first_dirty=" +
+                    std::to_string(first_dirty ? 1 : 0) + " pair_dirty=" +
+                    std::to_string(pair_dirty ? 1 : 0) + ")");
         cache.ReadMemory(fill_address, binding_size);
         u32 first{};
         std::array<u32, 2> pair{};
