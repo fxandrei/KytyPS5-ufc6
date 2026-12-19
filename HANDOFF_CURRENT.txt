@@ -1,3 +1,12 @@
+CURRENT RESUME - 2026-12-19 - WINDOWS PREVIEW PUBLISHED
+Published prerelease ufc6-v20261219-preview.1 from 5efa48c2b0ddab4a19e8e03a731bc863728e225e
+on fork/ufc6-perf. Windows x64 PGO release, upstream d3e325159. Seven asset digests
+verified; downloaded Windows archive matches SHA-256
+46EE37E2EF163C123DE200F04AA2398F71F6BC4652AE877BA36CB0E016B66E01.
+Release build passed compute CTest, targeted command-lane and isolated stencil
+validation (zero VUIDs). Run 57 remains the prior diagnostic 4K control. See
+docs/ufc6-rendering-investigation.md for the release link, coverage and open issues.
+
 CURRENT RESUME - 2026-12-19 - HTILE SURFACE IDENTITY; 4K APEX COMBAT REACHED
 Branch ufc6/merge-upstream-20261209, HEAD a3f415ce8. Uncommitted fix checks the guest
 depth base before applying the pending HTILE guard to R8 stencil storage. The new

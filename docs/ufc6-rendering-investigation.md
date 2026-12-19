@@ -1,5 +1,22 @@
 # UFC 6 rendering investigation
 
+## December 19, Windows preview published
+
+[`ufc6-v20261219-preview.1`](https://github.com/fxandrei/KytyPS5-ufc6/releases/tag/ufc6-v20261219-preview.1)
+is a public GitHub prerelease from commit `5efa48c2b0ddab4a19e8e03a731bc863728e225e`
+on the personal fork's `ufc6-perf` branch. The Windows ZIP SHA-256 is
+`46EE37E2EF163C123DE200F04AA2398F71F6BC4652AE877BA36CB0E016B66E01`.
+All seven GitHub asset digests matched the prepared files, including a
+fresh download of the Windows archive. The packaged emulator reports the
+exact tag and runs `--help` from the extracted archive with a clean PATH.
+
+The release build passed compute CTest and the targeted command-lane case
+with bit 42 cleared in those tests. The standard and compressed stencil
+cases passed separately under the Khronos Vulkan validation layer, with
+zero VUIDs. The full project suite, repeat 4K controls and replay stability
+remain unqualified. The active-fight observation below used the equivalent
+emulator code with diagnostic settings and earlier executable metadata.
+
 ## December 19, follow-up on the 4K candidate
 
 Run 56 used `A7E9A8CD475C3378A69F8E1F23CF9A41652EC5A83AD0510C055E10878266A1AA`
