@@ -7,10 +7,12 @@
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
 #include "graphics/host_gpu/renderer/commandScheduler.h"
 #include "graphics/host_gpu/vulkanCommon.h"
+#include "graphics/shader/recompiler/backend/spirv/SpirvEmitter.h"
 
 #include <algorithm>
 #include <bit>
 #include <cinttypes>
+#include <cstdio>
 #include <cstring>
 #include <limits>
 
@@ -20,6 +22,8 @@ namespace {
 
 constexpr size_t MaxPageFaults    = 1024;
 constexpr size_t PageFaultAreaSize = MaxPageFaults * sizeof(uint64_t);
+constexpr size_t FaultBitmapSize   = BufferCache::CACHING_NUMPAGES / 8;
+constexpr size_t LoopGuardSize     = ShaderRecompiler::Spirv::LoopGuardWords * sizeof(uint32_t);
 
 } // namespace
 
@@ -27,9 +31,11 @@ FaultManager::FaultManager(GraphicContext& graphics, CommandScheduler& scheduler
                            BufferCache& buffer_cache)
     : m_graphics(graphics), m_scheduler(scheduler), m_buffer_cache(buffer_cache),
       m_fault_buffer(graphics, scheduler, MemoryUsage::DeviceLocal, 0, AllFlags,
-                     BufferCache::CACHING_NUMPAGES / 8),
+                     FaultBitmapSize + LoopGuardSize),
       m_download_buffer(graphics, scheduler, MemoryUsage::Download, 0, AllFlags,
-                        MaxPendingFaults * PageFaultAreaSize) {
+                        MaxPendingFaults * PageFaultAreaSize),
+      m_guard_download(graphics, scheduler, MemoryUsage::Download, 0, AllFlags,
+                       MaxPendingFaults * LoopGuardSize) {
 	SetVulkanObjectNameF(m_graphics.device, m_fault_buffer.Handle(), "Fault Buffer");
 
 	const vk::DescriptorSetLayoutBinding bindings[] {
@@ -156,6 +162,81 @@ void FaultManager::ProcessFaultBuffer() {
 
 	m_fault_areas[m_current_area++] = m_scheduler.CurrentTick();
 	m_current_area %= MaxPendingFaults;
+}
+
+void FaultManager::ProcessLoopGuard() {
+	if (ShaderRecompiler::Spirv::LoopGuardLimit() == 0 || m_guard_slots[m_guard_slot] != 0) {
+		return; // Off, or the slot's copy has not been read yet: try again next time.
+	}
+	const auto slot   = m_guard_slot;
+	const auto offset = slot * LoopGuardSize;
+	m_scheduler.EndRendering();
+	auto command = m_scheduler.Current().Handle();
+
+	vk::BufferMemoryBarrier2 pre {};
+	pre.srcStageMask  = vk::PipelineStageFlagBits2::eAllCommands;
+	pre.srcAccessMask = vk::AccessFlagBits2::eShaderWrite;
+	pre.dstStageMask  = vk::PipelineStageFlagBits2::eTransfer;
+	pre.dstAccessMask = vk::AccessFlagBits2::eTransferRead | vk::AccessFlagBits2::eTransferWrite;
+	pre.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+	pre.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+	pre.buffer        = m_fault_buffer.Handle();
+	pre.offset        = FaultBitmapSize;
+	pre.size          = LoopGuardSize;
+	vk::DependencyInfo dependency {};
+	dependency.bufferMemoryBarrierCount = 1;
+	dependency.pBufferMemoryBarriers    = &pre;
+	command.pipelineBarrier2(dependency);
+
+	const vk::BufferCopy copy {FaultBitmapSize, offset, LoopGuardSize};
+	command.copyBuffer(m_fault_buffer.Handle(), m_guard_download.Handle(), 1, &copy);
+	// The copy reads before the clear writes (same-stage write-after-read needs an execution
+	// dependency only).
+	vk::MemoryBarrier2 order {};
+	order.srcStageMask  = vk::PipelineStageFlagBits2::eTransfer;
+	order.dstStageMask  = vk::PipelineStageFlagBits2::eTransfer;
+	dependency.bufferMemoryBarrierCount = 0;
+	dependency.memoryBarrierCount       = 1;
+	dependency.pMemoryBarriers          = &order;
+	command.pipelineBarrier2(dependency);
+	// Words [0..2] start over; [3] keeps the limit.
+	command.fillBuffer(m_fault_buffer.Handle(), FaultBitmapSize, LoopGuardSize - sizeof(uint32_t), 0);
+
+	auto post          = pre;
+	post.srcStageMask  = vk::PipelineStageFlagBits2::eTransfer;
+	post.srcAccessMask = vk::AccessFlagBits2::eTransferWrite;
+	post.dstStageMask  = vk::PipelineStageFlagBits2::eAllCommands;
+	post.dstAccessMask = vk::AccessFlagBits2::eShaderRead | vk::AccessFlagBits2::eShaderWrite;
+	auto host          = pre;
+	host.srcStageMask  = vk::PipelineStageFlagBits2::eTransfer;
+	host.srcAccessMask = vk::AccessFlagBits2::eTransferWrite;
+	host.dstStageMask  = vk::PipelineStageFlagBits2::eHost;
+	host.dstAccessMask = vk::AccessFlagBits2::eHostRead;
+	host.buffer        = m_guard_download.Handle();
+	host.offset        = offset;
+	const vk::BufferMemoryBarrier2 posts[] = {post, host};
+	dependency.memoryBarrierCount       = 0;
+	dependency.pMemoryBarriers          = nullptr;
+	dependency.bufferMemoryBarrierCount = 2;
+	dependency.pBufferMemoryBarriers    = posts;
+	command.pipelineBarrier2(dependency);
+
+	const auto tick = m_scheduler.CurrentTick();
+	m_scheduler.DeferOperation([this, slot, offset, tick] {
+		m_guard_download.Invalidate(offset, LoopGuardSize);
+		uint32_t words[ShaderRecompiler::Spirv::LoopGuardWords] {};
+		std::memcpy(words, m_guard_download.Mapped().data() + offset, sizeof(words));
+		if (words[2] != 0) {
+			const auto hash = (static_cast<uint64_t>(words[1]) << 32u) | words[0];
+			std::printf("loop-guard: tick=%" PRIu64 " shader=%016" PRIx64
+			            " invocations=%u (limit %u; one hash per tick, the last writer's)\n",
+			            tick, hash, words[2], ShaderRecompiler::Spirv::LoopGuardLimit());
+			std::fflush(stdout);
+		}
+		m_guard_slots[slot] = 0;
+	});
+	m_guard_slots[m_guard_slot++] = tick;
+	m_guard_slot %= MaxPendingFaults;
 }
 
 } // namespace Libs::Graphics

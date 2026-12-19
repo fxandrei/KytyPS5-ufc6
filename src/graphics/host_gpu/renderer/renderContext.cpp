@@ -86,8 +86,8 @@ UnmapTrace& GetUnmapTrace() {
 // pages. GPU results reach guest memory only through synchronous downloads, which wait for their
 // own write ticks, and through priority operations (image downloads, the buffer collector's
 // downloads), which name their guest range (DeferPriorityOperation). The unmap waits for the
-// newest of those overlapping the range (submitting the open command buffer if it is that tick)
-// and for the priority operations up to it. Images the unmap frees are destroyed by tick
+// newest of those overlapping the range and of callbacks without a declared range (submitting
+// the open command buffer if it is that tick). Images the unmap frees are destroyed by tick
 // (DeferOperation), buffers stay allocated; in-flight GPU work only uses those allocations.
 //   KYTY_UNMAP_TARGETED=1 on, =ab on while AbSwitch bit 39 is set (same-process A/B; bit 39 is
 //   RECORD_BINDINGS_PAYLOAD, which no code reads, and KYTY_VBLANK_ALT, which must stay unset).
@@ -164,12 +164,11 @@ UnmapVerify& GetUnmapVerify() {
 	return verify;
 }
 
-// The newest tick of a priority operation that will write [vaddr, vaddr + size) of guest memory
-// or change its protection, 0 when none is pending.
-uint64_t GuestPublicationTick(CommandScheduler& scheduler, TextureCache& textures, uint64_t vaddr,
-                              uint64_t size) {
+// The newest tick of a publication into the range or an untagged priority callback.
+uint64_t UnmapPriorityTick(CommandScheduler& scheduler, TextureCache& textures, uint64_t vaddr,
+                          uint64_t size) {
 	// Storage write-backs are image publications too; the fault path lists them separately.
-	return std::max(scheduler.NewestGuestPublicationTick(vaddr, size),
+	return std::max(scheduler.NewestUnmapPriorityTick(vaddr, size),
 	                textures.WriteBackTick(vaddr, size));
 }
 
@@ -209,10 +208,10 @@ void VerifyTargetedUnmap(CommandScheduler& scheduler, BufferCache& buffers, Text
 	const auto& config      = GetUnmapTargetedConfig();
 	const auto  publication = std::max(tagged_pub, write_back);
 	const auto  buffer_use  = buffers.NewestUseTick(vaddr, size);
-	const auto  target =
-        config.use_rule
-	         ? std::max(publication, UseTick(scheduler, buffers, vaddr, size, in_textures))
-	         : publication;
+	const auto priority = UnmapPriorityTick(scheduler, textures, vaddr, size);
+	const auto target = config.use_rule
+	                        ? std::max(priority, UseTick(scheduler, buffers, vaddr, size, in_textures))
+	                        : priority;
 	if (publication != 0) {
 		verify.publication++;
 		verify.publication_busy += scheduler.IsFree(publication) ? 0 : 1;
@@ -276,7 +275,7 @@ void WaitForUnmap(CommandScheduler& scheduler, BufferCache& buffers, TextureCach
 		}
 		return;
 	}
-	auto target = GuestPublicationTick(scheduler, textures, vaddr, size);
+	auto target = UnmapPriorityTick(scheduler, textures, vaddr, size);
 	if (config.use_rule) {
 		target = std::max(target, UseTick(scheduler, buffers, vaddr, size, in_textures));
 	}
@@ -302,11 +301,10 @@ void WaitForUnmap(CommandScheduler& scheduler, BufferCache& buffers, TextureCach
 		}
 		scheduler.WaitPriorityOperations(target);
 	}
-	// Every publication into the range was queued at the target tick or before, and priority
-	// operations run in tick order. One queued later (a later tick) would race with any wait.
-	if (const auto left = GuestPublicationTick(scheduler, textures, vaddr, size);
+	// All relevant callbacks were queued at the target tick or before and run in tick order.
+	if (const auto left = UnmapPriorityTick(scheduler, textures, vaddr, size);
 	    left != 0 && left <= target) {
-		EXIT("unmap: a guest publication into addr=0x%016" PRIx64 " size=0x%" PRIx64
+		EXIT("unmap: a priority callback affecting addr=0x%016" PRIx64 " size=0x%" PRIx64
 		     " (tick %" PRIu64 ") is still pending after the targeted wait for tick %" PRIu64 "\n",
 		     vaddr, size, left, target);
 	}
@@ -591,6 +589,7 @@ void RenderContext::RunGarbageCollector() {
 		m_fault_process_pending = false;
 		m_buffer_cache.ProcessFaultBuffer();
 	}
+	m_buffer_cache.ProcessLoopGuard();
 	m_image_heap.RunGarbageCollector();
 	m_texture_cache.ProcessDownloadImages();
 	m_texture_cache.RunGarbageCollector();

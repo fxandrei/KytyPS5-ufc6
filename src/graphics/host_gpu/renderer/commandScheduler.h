@@ -77,7 +77,7 @@ public:
 	void                      DeferOperation(Common::UniqueFunction<void>&& operation);
 	// A priority operation that writes guest memory (or changes its page protection) names that
 	// guest range, so an unmap waits only for the publications into its own range
-	// (KYTY_UNMAP_TARGETED). Operations without a range must not touch guest memory.
+	// (KYTY_UNMAP_TARGETED). An unmap also waits for operations without a declared range.
 	void                      DeferPriorityOperation(Common::UniqueFunction<void>&& operation,
 	                                                 uint64_t guest_vaddr = 0,
 	                                                 uint64_t guest_size  = 0);
@@ -85,6 +85,8 @@ public:
 	// The newest tick of a queued or running priority operation whose guest range overlaps
 	// [vaddr, vaddr + size), or 0 when none does.
 	[[nodiscard]] uint64_t NewestGuestPublicationTick(uint64_t vaddr, uint64_t size);
+	// Also includes priority operations without a declared guest range.
+	[[nodiscard]] uint64_t NewestUnmapPriorityTick(uint64_t vaddr, uint64_t size);
 	// Queued or running priority operations that carry a guest range (KYTY_VERIFY_UNMAP_TARGETED).
 	[[nodiscard]] uint64_t PendingGuestPublications();
 	[[nodiscard]] static bool InDeferredOperation() noexcept;
@@ -447,6 +449,8 @@ private:
 	void DrainQueuedSubmits();
 	void QueueOperation(Common::UniqueFunction<void>&& operation, bool priority,
 	                    uint64_t guest_begin = 0, uint64_t guest_end = 0);
+	[[nodiscard]] uint64_t NewestPriorityTick(uint64_t vaddr, uint64_t size,
+	                                          bool include_untagged);
 	void RunOperation(Common::UniqueFunction<void>&& operation);
 
 	MasterSemaphore              m_master;

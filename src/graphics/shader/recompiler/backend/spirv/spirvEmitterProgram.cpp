@@ -1,6 +1,7 @@
 #include "graphics/shader/recompiler/backend/spirv/spirvEmitterInstructions.h"
 
 #include "common/assert.h"
+#include "graphics/host_gpu/renderer/cache/bufferCache.h"
 
 #include <algorithm>
 #include <bit>
@@ -36,6 +37,85 @@ void EmitKillIfPixelValidMaskInactive(EmitterState& state) {
 	state.builder.AddFunction(spv::OpINotEqual, TypeBool(state), active, mask_value,
 	                          ConstantU32(state, 0));
 	EmitKillIfBoolFalse(state, active);
+}
+
+// KYTY_LOOP_GUARD: one more pass through a loop header (no control flow, so the block stays the
+// loop header that the back edge targets).
+void EmitLoopGuardStep(EmitterState& state) {
+	if (state.loop_guard_counter == 0) {
+		return;
+	}
+	const auto count = state.builder.AllocateId();
+	state.builder.AddFunction(spv::OpLoad, TypeU32(state), count, state.loop_guard_counter);
+	state.builder.AddFunction(spv::OpStore, state.loop_guard_counter,
+	                          Binary(state, spv::OpIAdd, TypeU32(state), count, ConstantU32(state, 1)));
+}
+
+// KYTY_LOOP_GUARD: whether the invocation went past the limit.
+uint32_t EmitLoopGuardTripped(EmitterState& state) {
+	const auto count = state.builder.AllocateId();
+	state.builder.AddFunction(spv::OpLoad, TypeU32(state), count, state.loop_guard_counter);
+	return Binary(state, spv::OpUGreaterThan, TypeBool(state), count, state.loop_guard_limit);
+}
+
+// KYTY_LOOP_GUARD: a branch to a loop's merge block leaves that loop (or skips it); past the limit
+// it is taken. No edge is added, so the merge block's phis keep their predecessors.
+uint32_t GuardLoopExitCondition(EmitterState& state, const IR::Block::Terminator& term,
+                                uint32_t condition) {
+	if (state.loop_guard_counter == 0 || term.true_block == term.false_block) {
+		return condition;
+	}
+	const auto is_merge = [&](const IR::Block* block) {
+		return std::ranges::find(state.loop_merge_blocks, block) != state.loop_merge_blocks.end();
+	};
+	if (is_merge(term.true_block)) {
+		return Binary(state, spv::OpLogicalOr, TypeBool(state), condition, EmitLoopGuardTripped(state));
+	}
+	if (is_merge(term.false_block)) {
+		return Binary(state, spv::OpLogicalAnd, TypeBool(state), condition,
+		              Unary(state, spv::OpLogicalNot, TypeBool(state), EmitLoopGuardTripped(state)));
+	}
+	return condition;
+}
+
+uint32_t LoopGuardWordPointer(EmitterState& state, uint32_t index) {
+	const auto base    = static_cast<uint32_t>(BufferCache::CACHING_NUMPAGES / 32);
+	const auto pointer = state.builder.AllocateId();
+	state.builder.AddFunction(spv::OpAccessChain, TypeStorageBufferElementPointer(state), pointer,
+	                          state.fault_buffer_variable, ConstantU32(state, 0),
+	                          ConstantU32(state, base + index));
+	return pointer;
+}
+
+// KYTY_LOOP_GUARD: N from guard word [3], once per invocation in the entry block.
+void EmitLoopGuardLimitLoad(EmitterState& state) {
+	if (state.loop_guard_counter == 0) {
+		return;
+	}
+	EXIT_IF(state.fault_buffer_variable == 0);
+	state.loop_guard_limit = state.builder.AllocateId();
+	state.builder.AddFunction(spv::OpLoad, TypeU32(state), state.loop_guard_limit,
+	                          LoopGuardWordPointer(state, 3));
+}
+
+// KYTY_LOOP_GUARD: at a return, an invocation past the limit writes the program hash and counts
+// itself in the fault buffer's guard words.
+void EmitLoopGuardReport(EmitterState& state) {
+	if (state.loop_guard_counter == 0) {
+		return;
+	}
+	EmitIfCondition(state, EmitLoopGuardTripped(state), [&] {
+		const auto word = [&](uint32_t index) { return LoopGuardWordPointer(state, index); };
+		const auto scope     = ConstantU32(state, spv::ScopeDevice);
+		const auto semantics = ConstantU32(state, spv::MemorySemanticsMaskNone);
+		const auto hash      = state.program.shader_hash;
+		state.builder.AddFunction(spv::OpAtomicStore, word(0), scope, semantics,
+		                          ConstantU32(state, static_cast<uint32_t>(hash)));
+		state.builder.AddFunction(spv::OpAtomicStore, word(1), scope, semantics,
+		                          ConstantU32(state, static_cast<uint32_t>(hash >> 32u)));
+		state.builder.AddFunction(spv::OpAtomicIAdd, TypeU32(state), state.builder.AllocateId(),
+		                          word(2), scope, semantics, ConstantU32(state, 1));
+	});
 }
 
 uint32_t SpillPointerType(ValueEmitContext& ctx, IR::Type type) {
@@ -83,6 +163,7 @@ void StoreDispatcherPhiEdge(ValueEmitContext& ctx, const DispatcherFunctionState
 }
 
 void EmitReturn(ValueEmitContext& ctx) {
+	EmitLoopGuardReport(ctx.state);
 	EmitKillIfPixelValidMaskInactive(ctx.state);
 	if (ctx.state.object_primitive_id_variable != 0) {
 		auto& state = ctx.state;
@@ -97,6 +178,9 @@ void EmitReturn(ValueEmitContext& ctx) {
 
 void EmitStructuredTerminator(ValueEmitContext& ctx, const IR::Block* block) {
 	const auto& term       = block->terminator;
+	if (term.loop_header) {
+		EmitLoopGuardStep(ctx.state);
+	}
 	const auto  emit_merge = [&]() {
 		if (term.loop_header) {
 			const auto* merge = term.merge_block;
@@ -130,7 +214,8 @@ void EmitStructuredTerminator(ValueEmitContext& ctx, const IR::Block* block) {
 				EmitReturn(ctx);
 				return;
 			}
-			const auto condition = ctx.Def(block->Condition());
+			const auto condition =
+			    GuardLoopExitCondition(ctx.state, term, ctx.Def(block->Condition()));
 			emit_merge();
 			ctx.state.builder.AddFunction(spv::OpBranchConditional, condition,
 			                              true_block->Definition(), false_block->Definition());
@@ -365,9 +450,14 @@ void EmitDispatcherFunction(ValueEmitContext& ctx, const DispatcherFunctionState
 	const auto done = state.builder.AllocateId();
 	state.builder.AddFunction(spv::OpIEqual, TypeBool(state), done, pc,
 	                          ConstantU32(ctx.state, UINT32_MAX));
+	auto leave = done;
+	if (state.loop_guard_counter != 0) {
+		EmitLoopGuardStep(state);
+		leave = Binary(state, spv::OpLogicalOr, TypeBool(state), done, EmitLoopGuardTripped(state));
+	}
 	state.builder.AddFunction(spv::OpLoopMerge, dispatcher.merge_label, dispatcher.continue_label,
 	                          spv::LoopControlMaskNone);
-	state.builder.AddFunction(spv::OpBranchConditional, done, dispatcher.merge_label,
+	state.builder.AddFunction(spv::OpBranchConditional, leave, dispatcher.merge_label,
 	                          dispatcher.select_label);
 
 	EmitLabel(state, dispatcher.select_label);
@@ -701,6 +791,21 @@ void EmitProgram(EmitterState& state) {
 		                          TypePointer(state, spv::StorageClassFunction, TypeU32(state)),
 		                          state.pixel_valid_mask_variable, spv::StorageClassFunction);
 	}
+	state.loop_guard_counter = 0;
+	state.loop_merge_blocks.clear();
+	if (LoopGuardActive(program)) {
+		state.loop_guard_counter = state.builder.AllocateId();
+		state.builder.AddName(state.loop_guard_counter, "loop_guard_count");
+		state.builder.AddFunction(spv::OpVariable,
+		                          TypePointer(state, spv::StorageClassFunction, TypeU32(state)),
+		                          state.loop_guard_counter, spv::StorageClassFunction,
+		                          ConstantU32(state, 0));
+		for (const auto* block: program.blocks) {
+			if (block->terminator.loop_header && block->terminator.merge_block != nullptr) {
+				state.loop_merge_blocks.push_back(block->terminator.merge_block);
+			}
+		}
+	}
 	for (uint32_t half = 0; half < state.lane_count; half++) {
 		auto& lane = half == 0 ? ctx : high;
 		if (state.program.dispatcher_fallback) {
@@ -742,6 +847,7 @@ void EmitProgram(EmitterState& state) {
 		                                     ConstantU32(state, LdsDwordCount(state)));
 	}
 	EmitMemoryBindings(state);
+	EmitLoopGuardLimitLoad(state);
 	if (program.blocks.empty()) {
 		EmitReturn(ctx);
 	} else if (state.program.dispatcher_fallback) {
@@ -754,6 +860,16 @@ void EmitProgram(EmitterState& state) {
 	if (state.program.stage == ShaderType::Mesh) {
 		EmitMeshEntryPoint(state);
 	}
+}
+
+bool LoopGuardActive(const IR::Program& program) {
+	if (LoopGuardLimit() == 0) {
+		return false;
+	}
+	return program.dispatcher_fallback ||
+	       std::ranges::any_of(program.blocks, [](const IR::Block* block) {
+		       return block->terminator.loop_header;
+	       });
 }
 
 } // namespace Libs::Graphics::ShaderRecompiler::Spirv::Emitter

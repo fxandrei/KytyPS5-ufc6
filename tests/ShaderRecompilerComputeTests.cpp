@@ -1191,6 +1191,18 @@ std::string Hex(u32 value) {
 void Require(const char *shader_name, const char *stage, bool value,
              const std::string &message);
 
+bool IsTargetedUnmapEnabled() {
+  const char *verify = std::getenv("KYTY_VERIFY_UNMAP_TARGETED");
+  const char *mode = std::getenv("KYTY_UNMAP_TARGETED");
+  if ((verify != nullptr && *verify == '1') || mode == nullptr) {
+    return false;
+  }
+  return std::strcmp(mode, "ab") == 0
+             ? Common::AbSwitch::Enabled(
+                   Common::AbSwitch::RECORD_BINDINGS_PAYLOAD)
+             : std::atoi(mode) != 0;
+}
+
 // A host that renders 4_4_4_4 targets natively.
 const GraphicContext &NativeRenderTargetHost() {
   static GraphicContext graphics;
@@ -5615,6 +5627,20 @@ public:
           cache, scheduler.Current(), depth_id,
           {vk::ImageAspectFlagBits::eDepth | vk::ImageAspectFlagBits::eStencil,
            0, 1, 0, 1}, initial);
+      if (htile) {
+        // Reuse the HTILE allocation for another guest surface with a pending clear.
+        // The original stencil plane still belongs to the first depth surface.
+        auto other_depth = depth;
+        other_depth.info.data.address = base + 0x50000;
+        other_depth.info.stencil.address = base + 0x70000;
+        const auto other_id = cache.FindImage(other_depth);
+        Require(name, "distinct HTILE depth surface", other_id != depth_id,
+                "the HTILE reuse fixture resolved both depth surfaces to one image");
+        (void)cache.FindDepthTarget(other_id, other_depth);
+        Require(name, "foreign HTILE clear pending",
+                cache.IsMetaCleared(depth.info.metadata.range.address, 0),
+                "the second depth surface did not leave its clear pending");
+      }
       ShaderRecompiler::IR::DescriptorValue descriptor{};
       descriptor.dword_count = 8;
       const uint64_t encoded_address = stencil_address >> 8u;
@@ -5655,6 +5681,11 @@ public:
       scheduler.Finish();
       Require(name, "GPU stencil preserved", (ReadBuffer(name, readback, 1)[0] & 0xffu) == 0x91,
               "storage acquisition used stale CPU bytes instead of current GPU stencil");
+      if (htile) {
+        Require(name, "foreign HTILE clear preserved",
+                cache.IsMetaCleared(depth.info.metadata.range.address, 0),
+                "stencil acquisition consumed another surface's pending clear");
+      }
       if (!htile) {
       auto scratch_guard = CreateHostBuffer(name, 64, vk::BufferUsageFlagBits::eTransferDst, {});
       const vk::MemoryBarrier scratch_ready{.srcAccessMask = vk::AccessFlagBits::eTransferWrite,
@@ -5800,10 +5831,10 @@ public:
       for (u32 i = 0; i < 6; ++i)
         Require(name, "GPU R8 re-adoption", reinterpret_cast<const uint8_t *>(adopted.data())[i] == 0x4d,
                 "re-adopting R8 storage uploaded stale CPU stencil bytes");
+      }
       DestroyBuffer(&readback);
       context.UnmapMemory(base, allocation_size);
       scheduler.Finish();
-      }
       context.ShutdownGpu();
     }
     Require(name, "unmap", LibKernel::Memory::KernelMunmap(base, allocation_size) == 0,
@@ -6000,10 +6031,13 @@ public:
           "overlap");
       const auto clean_unmap_tick = scheduler.CurrentTick();
       resources.UnmapMemory(index_begin, index_page);
-      Require(name, "clean cached buffer unmap drain",
-              scheduler.CurrentTick() == clean_unmap_tick + 1 &&
+      const auto expected_unmap_tick =
+          clean_unmap_tick + (IsTargetedUnmapEnabled() ? 0 : 1);
+      Require(name, "clean cached buffer unmap",
+              scheduler.CurrentTick() == expected_unmap_tick &&
                   !resources.IsMapped(index_begin, index_page),
-              "unmapping a clean cached buffer did not drain native work");
+              "unmapping a clean cached buffer used the wrong wait path or "
+              "retained the mapping");
       resources.MapMemory(index_begin, index_page);
       const auto index_bridge =
           cache.FindBuffer(index_begin + index_page - 1, index_page + 2);
@@ -10855,12 +10889,16 @@ public:
       scheduler.DrainPriorityOperations();
       const auto image_unmap_tick = scheduler.CurrentTick();
       resources.UnmapMemory(image_address + 0x1000, 0x1000);
+      const char *rule = std::getenv("KYTY_UNMAP_TARGETED_RULE");
+      const bool waits_for_image =
+          !IsTargetedUnmapEnabled() ||
+          (rule != nullptr && std::strcmp(rule, "use") == 0);
       Require(name, "partial image unmap tracking",
               partial_unmap_image_id &&
-                  scheduler.CurrentTick() == image_unmap_tick + 1 &&
+                  scheduler.CurrentTick() == image_unmap_tick + (waits_for_image ? 1 : 0) &&
                   !texture_cache.IsRegionRegistered(image_address, 0x2000) &&
                   !texture_cache.FindImageFromRange(image_address, 0x2000, false),
-              "partial image unmap skipped its drain or retained the image");
+              "partial image unmap used the wrong wait path or retained the image");
 
       constexpr uint64_t unformatted_alias_offset = 0x2500000;
       auto unformatted_alias =
@@ -21651,10 +21689,11 @@ public:
     }
 
     const bool uses_bda = Count(Kind::BdaPagetable) != 0;
+    // KYTY_LOOP_GUARD binds the fault buffer alone in programs with loops.
     Require(test.name, "dispatch",
-            uses_bda == (Count(Kind::FaultBuffer) != 0),
-            "BDA page table and fault buffer must be bound together");
-    if (uses_bda) {
+            !uses_bda || Count(Kind::FaultBuffer) != 0,
+            "the BDA page table needs the fault buffer");
+    if (Count(Kind::FaultBuffer) != 0) {
       EnsureBdaBuffers(test.name);
       bda_pagetable_info = {m_bda_pagetable_buffer.buffer, 0,
                             m_bda_pagetable_buffer.size};
@@ -21664,6 +21703,7 @@ public:
           std::pair{Kind::FaultBuffer, &fault_buffer_info},
       };
       for (const auto &[kind, info] : special_buffers) {
+        if (Count(kind) == 0) continue;
         vk::WriteDescriptorSet write{};
         write.sType = vk::StructureType::eWriteDescriptorSet;
         write.dstSet = descriptor_set;
@@ -21824,6 +21864,26 @@ public:
     }
 
     vk::CommandBuffer cmd = BeginCommands(test.name, "dispatch");
+    if (Count(Kind::FaultBuffer) != 0) {
+      // KYTY_LOOP_GUARD programs load the limit from the last guard word.
+      cmd.fillBuffer(m_fault_buffer.buffer, 0, m_fault_buffer.size, 0);
+      cmd.fillBuffer(m_fault_buffer.buffer, m_fault_buffer.size - sizeof(u32), sizeof(u32),
+                     ShaderRecompiler::Spirv::LoopGuardLimit());
+      vk::BufferMemoryBarrier fault_barrier{};
+      fault_barrier.srcAccessMask = vk::AccessFlagBits::eTransferWrite;
+      fault_barrier.dstAccessMask = vk::AccessFlagBits::eShaderRead |
+                                    vk::AccessFlagBits::eShaderWrite |
+                                    vk::AccessFlagBits::eTransferRead |
+                                    vk::AccessFlagBits::eTransferWrite;
+      fault_barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+      fault_barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+      fault_barrier.buffer = m_fault_buffer.buffer;
+      fault_barrier.size = m_fault_buffer.size;
+      cmd.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
+                          vk::PipelineStageFlagBits::eTransfer |
+                              vk::PipelineStageFlagBits::eComputeShader,
+                          {}, 0, nullptr, 1, &fault_barrier, 0, nullptr);
+    }
     if (uses_bda) {
       Require(test.name, "dispatch", buffer.device_address != 0,
               "BDA test backing has no device address");
@@ -21831,7 +21891,6 @@ public:
               "BDA test has no explicit guest mapping");
       cmd.fillBuffer(m_bda_pagetable_buffer.buffer, 0,
                      m_bda_pagetable_buffer.size, 0);
-      cmd.fillBuffer(m_fault_buffer.buffer, 0, m_fault_buffer.size, 0);
       std::array<vk::BufferMemoryBarrier, 2> barriers{};
       barriers[0].sType = vk::StructureType::eBufferMemoryBarrier;
       barriers[0].srcAccessMask = vk::AccessFlagBits::eTransferWrite;
@@ -25865,8 +25924,7 @@ private:
       DestroyBuffer(&m_bda_pagetable_buffer);
       if (m_runtime_context.allocator != nullptr) {
         m_renderer.reset();
-        vmaDestroyAllocator(m_runtime_context.allocator);
-        m_runtime_context.allocator = nullptr;
+        m_runtime_context.DestroyAllocator();
       }
       if (m_command_pool != nullptr) {
         m_device.destroyCommandPool(m_command_pool, nullptr);
@@ -26088,7 +26146,10 @@ private:
     m_bda_pagetable_buffer =
         CreateDeviceBuffer(shader_name, BufferCache::BDA_PAGETABLE_SIZE, usage);
     m_fault_buffer = CreateDeviceBuffer(
-        shader_name, BufferCache::CACHING_NUMPAGES / 8, usage | vk::BufferUsageFlagBits::eTransferSrc);
+        shader_name,
+        BufferCache::CACHING_NUMPAGES / 8 +
+            ShaderRecompiler::Spirv::LoopGuardWords * sizeof(u32),
+        usage | vk::BufferUsageFlagBits::eTransferSrc);
   }
 
   Buffer CreateHostBuffer(const char *shader_name, vk::DeviceSize size,
@@ -37232,6 +37293,30 @@ TestCase SimpleLoop() {
           {4},
           {O::S_MOV_B32, O::S_CMP_LT_U32, O::S_CBRANCH_SCC0, O::S_ADD_U32,
            O::S_BRANCH, O::V_MOV_B32, O::BUFFER_STORE_DWORD, O::S_ENDPGM}};
+}
+
+// KYTY_LOOP_GUARD=100000 only (registered then): a loop bound of 0xFFFFFFF0 would run for
+// seconds; the guard takes the exit after 100000 header passes, with s0 = the limit.
+TestCase GuardedUnboundedLoop() {
+  using O = ShaderOpcode;
+
+  std::vector<u32> code = {EncodeSMovB32(0, InlineU32(0))};
+  AppendSMovLiteral(&code, 1, 0xfffffff0u);
+  code.push_back(EncodeSopc(0x0a, 0, 1));
+  code.push_back(EncodeSopp(0x04, 2));
+  code.push_back(EncodeSop2(0x00, 0, 0, InlineU32(1)));
+  code.push_back(EncodeSopp(0x02, 0xfffcu));
+  code.push_back(EncodeVop1(0x01, 0, 0));
+  AppendBufferStoreDword(&code, 0, 30);
+  AppendEnd(&code);
+  TestCase test {"GuardedUnboundedLoop",
+                 code,
+                 {},
+                 {100000},
+                 {O::S_MOV_B32, O::S_CMP_LT_U32, O::S_CBRANCH_SCC0, O::S_ADD_U32,
+                  O::S_BRANCH, O::V_MOV_B32, O::BUFFER_STORE_DWORD, O::S_ENDPGM}};
+  test.required_spirv = {"OpLoopMerge", "loop_guard_count"};
+  return test;
 }
 
 TestCase SharedReturnKeepsSelectedValues() {
@@ -51358,6 +51443,9 @@ std::vector<TestCase> MakeCases() {
   AddCase(VectorCompareInvertedMaskSelect);
   AddCase(BranchSelect);
   AddCase(SimpleLoop);
+  if (ShaderRecompiler::Spirv::LoopGuardLimit() == 100000) {
+    AddCase(GuardedUnboundedLoop);
+  }
   AddCase(SharedReturnKeepsSelectedValues);
   AddCase(SiblingSharedExitKeepsCapturedConditions);
   AddCase(BranchVccnzUsesWaveMask);

@@ -31,6 +31,17 @@ struct Profile {
 
 inline constexpr Profile DefaultProfile {};
 
+// KYTY_LOOP_GUARD=<N> (2026-12-11, diagnostic and mitigation, default off). Every invocation
+// counts its passes through loop headers. Past N, each branch that can leave a loop takes the exit,
+// and the invocation reports the program hash at its return into the fault buffer's words after
+// the page bitmap (LoopGuardWords). For the 4K device losses, where one command buffer never
+// finishes (a GPU loop bound read from bad data is the leading suspect). 0 = off. Programs read N
+// from guard word [3] at entry, so the shader store header only records that the guard is on.
+uint32_t LoopGuardLimit();
+// Fault-buffer words after the page bitmap: [0] hash low, [1] hash high, [2] invocations past N,
+// [3] N (written by the host).
+inline constexpr uint32_t LoopGuardWords = 4;
+
 // Resets and writes backend IDs and descriptor indices; do not emit the same program concurrently.
 std::vector<uint32_t> EmitProgram(IR::Program& program, ShaderStageInputInfo input_info,
                                   IR::PushData::Window push_data       = {},

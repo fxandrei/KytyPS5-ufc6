@@ -1827,15 +1827,18 @@ ImageId TextureCache::FindImageFromRange(uint64_t address, uint64_t size, bool e
 	return selected;
 }
 
-// A compressed (HTILE) stencil keeps its logical values in the native image; only a pending
-// HTILE clear, applied when the depth target is next bound, would make them stale. Requires
-// m_lock.
+// A pending HTILE clear affects stencil only on the guest depth surface that owns the clear.
+// FindDepthTarget resets clear state when the HTILE allocation changes surfaces. Requires m_lock.
 void TextureCache::CheckStencilStorageMeta(const Image& owner) {
 	if (!owner.info.metadata.stencil_compressed) return;
 	const auto* metadata = FindMeta(owner.info.metadata.range.address);
-	if (metadata != nullptr && metadata->clear_mask.test(0)) {
-		EXIT("stencil storage over a pending HTILE stencil clear is unsupported: htile=0x%016" PRIx64 "\n",
-		     owner.info.metadata.range.address);
+	if (metadata != nullptr && metadata->depth_address == owner.info.data.address &&
+	    metadata->clear_mask.test(0)) {
+		EXIT("stencil storage over a pending HTILE stencil clear is unsupported: htile=0x%016"
+		     PRIx64 " stencil=0x%016" PRIx64 " depth=0x%016" PRIx64
+		     " metadata_depth=0x%016" PRIx64 " metadata_owner=%" PRIu32 "\n",
+		     owner.info.metadata.range.address, owner.info.stencil.address, owner.info.data.address,
+		     metadata->depth_address, metadata->owner.index);
 	}
 }
 

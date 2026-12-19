@@ -823,9 +823,14 @@ void CommandScheduler::ReportHangNotes(uint64_t finished) {
 				            note.indexed ? 1u : 0u, state, args[1]);
 			}
 		} else {
-			std::printf("hang-diag: #%" PRIu64 " dispatch cs-h%016" PRIx64 " g%ux%ux%u%s\n",
+			std::array<uint32_t, 3> guest {};
+			const bool guest_ok = note.args_guest != 0 &&
+			                      LibKernel::Memory::TryReadBacking(note.args_guest, guest.data(), 12);
+			std::printf("hang-diag: #%" PRIu64 " dispatch cs-h%016" PRIx64 " g%ux%ux%u%s"
+			            " args[%s] %u %u %u guest %#" PRIx64 "[%s] %u %u %u\n",
 			            shown, note.hash_a, note.x, note.y, note.z,
-			            note.indirect ? " indirect" : "");
+			            note.indirect ? " indirect" : "", state, args[0], args[1], args[2],
+			            note.args_guest, guest_ok ? "ok" : "-", guest[0], guest[1], guest[2]);
 		}
 	}
 	const auto copy_start = m_hang_copy_next > HANG_COPY_NOTES ? m_hang_copy_next - HANG_COPY_NOTES : 0;
@@ -1226,19 +1231,28 @@ bool CommandScheduler::HasPendingPriorityOperations() {
 }
 
 uint64_t CommandScheduler::NewestGuestPublicationTick(uint64_t vaddr, uint64_t size) {
+	return NewestPriorityTick(vaddr, size, false);
+}
+
+uint64_t CommandScheduler::NewestUnmapPriorityTick(uint64_t vaddr, uint64_t size) {
+	return NewestPriorityTick(vaddr, size, true);
+}
+
+uint64_t CommandScheduler::NewestPriorityTick(uint64_t vaddr, uint64_t size,
+                                              bool include_untagged) {
 	const uint64_t   end = size > UINT64_MAX - vaddr ? UINT64_MAX : vaddr + size;
 	uint64_t         tick = 0;
 	std::lock_guard  lock(m_operation_mutex);
-	const auto overlaps = [&](uint64_t begin, uint64_t finish) {
-		return begin < finish && begin < end && vaddr < finish;
+	const auto relevant = [&](uint64_t begin, uint64_t finish) {
+		return begin == finish ? include_untagged : begin < end && vaddr < finish;
 	};
-	if (m_priority_active_tick != 0 && overlaps(m_priority_active_begin, m_priority_active_end)) {
+	if (m_priority_active_tick != 0 && relevant(m_priority_active_begin, m_priority_active_end)) {
 		tick = m_priority_active_tick;
 	}
-	// Queue order is tick order, so the last overlapping entry is the newest; the queue holds a
+	// Queue order is tick order, so the last relevant entry is the newest; the queue holds a
 	// few entries (completions of the last frames).
 	for (const auto& operation: m_priority_operations) {
-		if (overlaps(operation.guest_begin, operation.guest_end)) {
+		if (relevant(operation.guest_begin, operation.guest_end)) {
 			tick = std::max(tick, operation.tick);
 		}
 	}

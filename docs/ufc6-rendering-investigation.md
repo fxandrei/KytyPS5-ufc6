@@ -1,5 +1,90 @@
 # UFC 6 rendering investigation
 
+## December 19, follow-up on the 4K candidate
+
+Run 56 used `A7E9A8CD475C3378A69F8E1F23CF9A41652EC5A83AD0510C055E10878266A1AA`
+on source `a3f415ce8` plus the run's archived diff, with the run 53 shader
+payload restamped for the candidate and a warm native cache. The guard was
+set to 65,536, and targeted unmap used `rule=use` with tracing. The process
+exited with code 0 after 22 seconds while the macro was waiting for the
+menu. It sent zero keys and captured zero screenshots. The console records
+no watchdog report, stencil guard, or device loss, and the reason for the
+exit is unknown. This run provides no combat window.
+
+The 215 traced targeted waits had a median of 394 µs, a 95th percentile of
+12,034 µs, and a maximum of 33,321 µs. Twenty-one waited ranges held
+GPU-dirty bytes. The trace field ends before the separate readback wait and
+does not measure total unmap latency. There is no matched full-wait sample
+from this phase for comparison.
+
+The compressed-stencil fixture reproduced a false fatal when two distinct
+depth surfaces used the same HTILE address. Resolving the first surface's
+R8 stencil saw the pending clear established by the second and exited 321.
+The storage guard now uses the guest depth base, the same surface key
+`FindDepthTarget` uses when resetting clear state. The fixture checks that
+the first surface retains GPU stencil data and the second retains its pending
+clear. This covers the ownership mismatch. Run 55's older binary did not
+print the owning depth base, so the exact cause of that instance is open.
+Both stencil fixtures pass with zero VUIDs under `VK_LAYER_KHRONOS_validation`.
+The test harness now uses `GraphicContext::DestroyAllocator` to release
+pooled images before device destruction. The compressed fixture also
+releases its readback buffer and unmaps its test range.
+The focused compute CTest passed in 37.23 s with bit 42 cleared. The broad
+CTest attempt in the partial build had 28 missing executables and four
+failures, including the compute subprocess timeout that passed on retry.
+
+Run 57 used the fixed local emulator
+`FB047149638836CED1034E7CE9F1E5F175D6CF0795EF69E969DF80FE957AEFC7`,
+the warm run 53 shader and native cache payloads, and full unmap waits.
+The game's `sssConvHorizontal` report appeared again. The run continued to
+active Apex combat. Both boundary captures show active combat and the
+perf stream records 3840 × 2160. The process exited with code 0 after 322 s
+against a 320 s harness limit, with no pending-HTILE fatal, emulator GPU
+stall, or device loss in the console.
+
+The 32 s combat window contains 1,198 flips over 29.74 s of included samples
+(40.28 FPS with diagnostics). Integrating the perf sample rates over their
+durations gives about 51 full unmap waits and 35.3 ms in those waits, about
+0.030 ms per flip. The counter covers the full drain and priority wait, with
+buffer invalidation, readback and GPU-lane queue time outside its scope.
+This gives little room for targeted waits to improve steady combat in this
+control. The same samples recorded about 1,584 GPU-tracked faults per flip
+and 1.31 ms per flip of timed texture refresh work. The dominant re-detile
+group remains the existing 3200 × 1800 RGBA16F surface. Earlier CP profiles
+identified BDA page re-protection for further isolation before any policy
+change. Run 57 contains neither a performance A/B nor a replay control.
+
+## December 18, targeted unmap ordering and the 4K control
+
+Run 55 used the archived `5F2FE8E5` executable, the warm store from run 53,
+and the 4K diagnostic profile. It reached the game's `sssConvHorizontal`
+watchdog report and later exited with code 321 at the stencil storage guard
+for pending HTILE clear `0x11dc030000`. The source guard predates the
+upstream merge. The run ended before the combat HUD.
+
+The stack dump immediately before the watchdog report caught the command
+processor in `vkAllocateMemory` through VMA while creating a cached buffer
+for an indirect dispatch. Other pauses caught game jobs waiting for a
+synchronous unmap while the command processor downloaded or uploaded buffer
+data. The captures identify where threads were at those instants. The cause
+of the watchdog remains open.
+
+The existing `GpuCommandLane` fixture reproduced an ordering error with
+`KYTY_UNMAP_TARGETED=1`. An unmap could return before a priority callback
+without a declared guest range. The targeted wait now includes queued and
+running untagged callbacks as well as tagged callbacks overlapping the range.
+The fixture passes with the full wait, the targeted wait and `rule=use`.
+With Vulkan validation forced, the targeted fixture reports ten instances
+of the existing device-teardown VUID `vkDestroyDevice-device-05137`.
+The publication-only full suite reaches an image fixture that explicitly
+requires a full drain. The targeted wait stays off by default.
+
+The HTILE guard now reports the stencil and depth bases as well as the
+metadata's depth base and owner ID. Those values can distinguish metadata
+reused by another guest surface from a pending clear on the same surface.
+The candidate changes guest-memory callback ordering and the error report.
+It uses the same shader payload as run 55.
+
 ## December 5, A/B: the FPS drop comes from the machine, not the code
 
 An alternating test in one session ran the November 25 executable and the

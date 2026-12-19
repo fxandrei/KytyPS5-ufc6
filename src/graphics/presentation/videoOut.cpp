@@ -10,6 +10,7 @@
 #include "common/logging/log.h"
 #include "common/profiler.h"
 #include "common/stringUtils.h"
+#include "common/threadSampler.h"
 #include "common/threads.h"
 #include "common/timeProbe.h"
 #include "graphics/guest_gpu/gpu_defs.h"
@@ -927,6 +928,7 @@ bool FlipQueue::Reserve(VideoOutConfig& cfg, int index, int64_t flip_arg, FlipRe
 	Common::FrameTrace::Note(Common::FrameTrace::Event::FlipRequest, r.id,
 	                         source == FlipRequestSource::GpuEop ? 1 : 0);
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::FlipsRequested);
+	Common::ThreadSampler::NoteFlip(); // KYTY_STALL_DUMPS watchdog.
 
 	cfg.flip_status.flipPendingNum++;
 	cfg.flip_status.submitProcessTimeCounter = r.submit_ptc;

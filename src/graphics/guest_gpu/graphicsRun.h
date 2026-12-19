@@ -68,12 +68,18 @@ private:
 		bool                      started         = false;
 		bool                      blocked         = false;
 		uint64_t                  flip_request_id = 0;
+		// KYTY_HANG_DIAG=1: when the current wait began (steady clock, ns) and whether it was reported.
+		int64_t                   blocked_since_ns = 0;
+		bool                      block_reported   = false;
 	};
 
 	void              Enqueue(Submission submission);
 	void              ProcessCommands();
 	bool              Process(Submission& submission);
 	bool              ProcessTimed(Submission& submission);
+	// KYTY_HANG_DIAG=1 (diagnostic, default off): reports a guest queue blocked on one packet for
+	// 500 ms, once per wait, with the waited memory and the other queues. Call under m_queue_mutex.
+	void              NoteBlockedSubmission(Submission& submission, bool complete);
 	static void       ThreadRun(void* data);
 	CommandProcessor& GetProcessor(uint32_t queue_id);
 

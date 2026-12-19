@@ -40,6 +40,19 @@ class Pm4Execution {
 public:
 	[[nodiscard]] bool MadeProgress() const noexcept { return m_made_progress; }
 
+	// The packet that suspended the last slice (diagnostic, read by the KYTY_HANG_DIAG=1 report
+	// of a queue blocked for long). For a wait on memory: the address, the test and the value seen.
+	struct BlockNote {
+		uint32_t opcode = 0;
+		uint32_t func   = 0;
+		uint32_t size   = 0; // Bytes of the waited value; 0 when the packet is not a memory wait.
+		uint64_t addr   = 0;
+		uint64_t ref    = 0;
+		uint64_t mask   = 0;
+		uint64_t value  = 0;
+	};
+	[[nodiscard]] const BlockNote& LastBlock() const noexcept { return m_block; }
+
 private:
 	friend class CommandProcessor;
 
@@ -53,6 +66,7 @@ private:
 	bool                      m_chain         = false;
 	bool                      m_suspended     = false;
 	bool                      m_made_progress = false;
+	BlockNote                 m_block;
 };
 
 enum class GuestReadSite { IndirectShRegs, DispatchArgs };
@@ -149,6 +163,9 @@ public:
 private:
 	void ProcessPm4(Pm4Execution& execution);
 	void SuspendPm4();
+	// SuspendPm4 for a memory wait whose test failed; records the wait for the blocked-queue report.
+	void SuspendOnWait(uint64_t addr, uint32_t size, uint32_t func, uint64_t ref, uint64_t mask,
+	                   uint64_t value);
 	void                CountDraw();
 	uint32_t            NumInstances();
 	const void*         IndexAddress(uint32_t first_index) const;

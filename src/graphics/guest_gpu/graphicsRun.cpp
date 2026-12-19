@@ -328,7 +328,7 @@ void CommandProcessor::WaitRegMem(uint32_t func, const T* addr, T ref, T mask, u
 		    LibKernel::Memory::TryReadBacking(vaddr, &value, sizeof(T))) {
 			Common::DebugCounters::Add(Common::DebugCounters::Counter::WaitRegMemBacking);
 			if (!TestWaitRegMemValue(value, ref, mask, func)) {
-				SuspendPm4();
+				SuspendOnWait(vaddr, sizeof(T), func, ref, mask, value);
 			}
 			return;
 		}
@@ -390,13 +390,13 @@ void CommandProcessor::WaitRegMem(uint32_t func, const T* addr, T ref, T mask, u
 			s.window_start = end;
 		}
 		if (!TestWaitRegMemValue(value, ref, mask, func)) {
-			SuspendPm4();
+			SuspendOnWait(vaddr, sizeof(T), func, ref, mask, value);
 		}
 		return;
 	}
 
-	if (!TestWaitRegMemValue(*addr, ref, mask, func)) {
-		SuspendPm4();
+	if (const T value = *addr; !TestWaitRegMemValue(value, ref, mask, func)) {
+		SuspendOnWait(reinterpret_cast<uint64_t>(addr), sizeof(T), func, ref, mask, value);
 	}
 }
 
@@ -411,7 +411,8 @@ void CommandProcessor::MemSemaphore(uint64_t* counter, bool signal, bool write) 
 	if (signal) {
 		*counter = write ? 1u : *counter + 1u;
 	} else if (*counter == 0) {
-		SuspendPm4();
+		// Func 4 (not a WAIT_REG_MEM test) marks a semaphore wait in the blocked-queue report.
+		SuspendOnWait(reinterpret_cast<uint64_t>(counter), sizeof(*counter), 4, 0, ~uint64_t {0}, 0);
 	} else {
 		(*counter)--;
 	}
@@ -704,6 +705,9 @@ void GuestGpu::ThreadRun(void* data) {
 		}();
 
 		Common::LockGuard lock(gpu->m_queue_mutex);
+		if (CommandScheduler::HangDiagEnabled()) [[unlikely]] {
+			gpu->NoteBlockedSubmission(submission, complete);
+		}
 		if (!complete) {
 			submission.blocked = true;
 			gpu->m_queues[submission.queue_id].push_front(std::move(submission));
@@ -767,6 +771,63 @@ struct QueueTiming {
 };
 QueueTiming g_queue_timing;
 } // namespace
+
+// The game's own "GPU Stopped Working" watchdog can fire while the emulator never waits on the host
+// GPU (no "GPU stall" line): the CP is then suspended on a packet, most often a memory wait.
+void GuestGpu::NoteBlockedSubmission(Submission& submission, bool complete) {
+	constexpr int64_t REPORT_NS = 500'000'000;
+	const int64_t     now       = NowNsDiag();
+	const auto&       execution = submission.execution;
+	if (complete || execution.MadeProgress()) {
+		if (submission.block_reported) {
+			std::printf("cp-wait: queue %u submit %" PRIu64 " resumed after %.0f ms\n",
+			            submission.queue_id, GetProcessor(submission.queue_id).GetSubmitId(),
+			            static_cast<double>(now - submission.blocked_since_ns) / 1e6);
+			std::fflush(stdout);
+		}
+		submission.blocked_since_ns = complete ? 0 : now;
+		submission.block_reported   = false;
+		return;
+	}
+	if (submission.blocked_since_ns == 0) {
+		submission.blocked_since_ns = now;
+		return;
+	}
+	if (submission.block_reported || now - submission.blocked_since_ns < REPORT_NS) {
+		return;
+	}
+	submission.block_reported = true;
+
+	const auto& note      = execution.LastBlock();
+	auto&       scheduler = m_renderer.GetCommandScheduler();
+	std::printf("cp-wait: queue %u submit %" PRIu64 " blocked %.0f ms on op 0x%02x; host GPU finished "
+	            "tick %" PRIu64 ", recording tick %" PRIu64 "\n",
+	            submission.queue_id, GetProcessor(submission.queue_id).GetSubmitId(),
+	            static_cast<double>(now - submission.blocked_since_ns) / 1e6, note.opcode,
+	            scheduler.GetMasterSemaphore().KnownGpuTick(), scheduler.CurrentTick());
+	if (note.size != 0) {
+		auto&      buffers = m_renderer.GetBufferCache();
+		const bool gpu     = buffers.IsRegionGpuModified(note.addr, note.size);
+		const bool dirty   = gpu && buffers.HasGpuDirtyBytes(note.addr, note.size);
+		std::printf("cp-wait:   memory 0x%" PRIx64 " size %u func %u ref 0x%" PRIx64 " mask 0x%" PRIx64
+		            " value 0x%" PRIx64 " gpu_written %d gpu_dirty %d\n",
+		            note.addr, note.size, note.func, note.ref, note.mask, note.value, gpu ? 1 : 0,
+		            dirty ? 1 : 0);
+	}
+	for (uint32_t id = 0; id < QueueCount; id++) {
+		const auto& queue = m_queues[id];
+		if (id == submission.queue_id || queue.empty()) {
+			continue;
+		}
+		const auto& front = queue.front();
+		const auto& other = front.execution.LastBlock();
+		std::printf("cp-wait:   other queue %u: %zu submissions, front %s, last block op 0x%02x "
+		            "memory 0x%" PRIx64 " func %u ref 0x%" PRIx64 " value 0x%" PRIx64 "\n",
+		            id, queue.size(), front.started ? (front.blocked ? "blocked" : "started") : "new",
+		            other.opcode, other.addr, other.func, other.ref, other.value);
+	}
+	std::fflush(stdout);
+}
 
 bool GuestGpu::Process(Submission& submission) {
 	const int64_t timing_start = g_queue_timing.enabled ? QueueTiming::Now() : 0;
@@ -852,6 +913,19 @@ void CommandProcessor::ProcessIndirectBuffer(std::span<const uint32_t> commands,
 void CommandProcessor::SuspendPm4() {
 	EXIT_IF(g_current_execution == nullptr);
 	g_current_execution->m_suspended = true;
+	g_current_execution->m_block     = {};
+}
+
+void CommandProcessor::SuspendOnWait(uint64_t addr, uint32_t size, uint32_t func, uint64_t ref,
+                                     uint64_t mask, uint64_t value) {
+	SuspendPm4();
+	auto& note = g_current_execution->m_block;
+	note.addr  = addr;
+	note.size  = size;
+	note.func  = func;
+	note.ref   = ref;
+	note.mask  = mask;
+	note.value = value;
 }
 
 // M0 of agents/2026-11-20/parallel-cp-design.md (measurement only, KYTY_CP_WINDOW_STATS=1): how many
@@ -1064,6 +1138,7 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 		    handler(*this, packet_header & ~1u, packet + 1, remaining_dw, total_dw) + 1;
 		EXIT_IF(packet_dw > remaining_dw);
 		if (execution.m_suspended) {
+			execution.m_block.opcode = opcode;
 			if (window_stats != nullptr) {
 				window_stats->CloseWindow();
 				window_stats->CloseM5();

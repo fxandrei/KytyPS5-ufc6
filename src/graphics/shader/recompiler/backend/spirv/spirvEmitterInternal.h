@@ -153,6 +153,11 @@ struct EmitterState {
 	uint32_t                   entry_label                           = 0;
 	uint32_t                   current_label                         = 0;
 	const IR::Block*           current_block                         = nullptr;
+	// KYTY_LOOP_GUARD: the invocation's loop-header pass counter (Function variable; 0 = off) and
+	// the merge blocks of structured loops, whose incoming branches leave a loop.
+	uint32_t                          loop_guard_counter = 0;
+	uint32_t                          loop_guard_limit   = 0; // N, loaded at entry.
+	std::vector<const IR::Block*>     loop_merge_blocks;
 	uint32_t                   pixel_valid_mask_variable             = 0;
 	uint32_t                   subgroup_local_invocation_id_variable = 0;
 	uint32_t                   helper_invocation_variable            = 0;
@@ -523,6 +528,8 @@ uint32_t EmitF16BitsToF32(EmitterState& state, uint32_t bits);
 uint32_t EmitF32BitsToF16RtzBits(EmitterState& state, uint32_t bits);
 
 void EmitProgram(EmitterState& state);
+// KYTY_LOOP_GUARD is on and the program has a loop (it then binds the fault buffer).
+bool LoopGuardActive(const IR::Program& program);
 
 void DefineGetBdaPointer(EmitterState& state);
 void DefineIndirectBufferLoads(ValueEmitContext& ctx);

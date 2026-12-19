@@ -1379,8 +1379,10 @@ void RenderExecutor::DispatchIndirect(uint64_t submit_id, CommandBuffer& buffer,
 	};
 	scheduler.GpuCheckpoint(label);
 	if (CommandScheduler::HangDiagEnabled()) [[unlikely]] {
+		// The args buffer stays alive while its tick is unfinished; the report reads it if mapped
+		// and prints the guest's current words (2026-12-11: stuck ticks start with indirect dispatches).
 		scheduler.NoteHangWork('C', program.shader_hash, cs_regs.cs_regs.data_addr, 0, 0, 0,
-		                       nullptr, 0, false, true);
+		                       args_buffer, args_offset, false, true, args_addr);
 		if (CommandScheduler::BindingNotesSelected(program.shader_hash)) {
 			NoteSelectedBindings(m_context, scheduler, bindings, submit_id, program.shader_hash,
 			                     input_info.stage.module->id, 0, 0, 0, true);

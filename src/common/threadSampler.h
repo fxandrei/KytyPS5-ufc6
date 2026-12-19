@@ -12,6 +12,14 @@ namespace Common::ThreadSampler {
 // llvm-symbolizer.
 void StartForCurrentThread();
 
+// KYTY_STALL_DUMPS=<directory> (diagnostic, default off, Windows only): once flips were seen, a
+// watchdog writes the call stack of every thread of the process when no flip has been requested
+// for 700 ms, and again at 1600 ms of the same stall (at most 24 files per run), to
+// <directory>/stall-<n>.txt in the sampler format plus thread ids and names. The guest's own GPU
+// watchdog ("GPU Stopped Working Breadcrumb analysis") fires after about 1 s without progress.
+// Called for every flip request.
+void NoteFlip();
+
 } // namespace Common::ThreadSampler
 
 #endif /* KYTY_COMMON_THREAD_SAMPLER_H_ */

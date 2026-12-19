@@ -1,3 +1,25 @@
+CURRENT RESUME - 2026-12-19 - HTILE SURFACE IDENTITY; 4K APEX COMBAT REACHED
+Branch ufc6/merge-upstream-20261209, HEAD a3f415ce8. Uncommitted fix checks the guest
+depth base before applying the pending HTILE guard to R8 stencil storage. The new
+fixture reproduced exit 321 with two surfaces sharing HTILE and passes functionally
+after the fix. Run 57 (FB047149, warm run 53 payload, full waits, diagnostic 4K) reached
+verified Apex combat and exited 0 after 322 s. The SSS watchdog still printed.
+The verified combat sample spent about 35.3 ms total in full unmap waits over 1,198
+flips, excluding readback and queue time. Targeted waits remain opt-in. See the
+repo summary and 4K detailed handoff for provenance and test status.
+
+CURRENT RESUME - 2026-12-18 - TARGETED UNMAP ORDERING; 4K HTILE GUARD
+Branch ufc6/merge-upstream-20261209, HEAD a3f415ce8. Existing diagnostic changes are still in
+the working tree. Run 55 (archived exe 5F2FE8E5, 4K, warm guard store r53) reached the game's
+sssConvHorizontal watchdog report, then exited 321 at the pre-existing pending HTILE stencil
+clear guard. No fight window. The adjacent 703 ms stack dump places the CP inside a dedicated
+Vulkan buffer allocation for DispatchIndirect. Other dumps show synchronous unmaps behind
+buffer readback or upload. These captures leave the watchdog's cause open.
+The existing GpuCommandLane fixture demonstrated early return from a targeted unmap with an
+untagged priority callback pending. The candidate waits for untagged callbacks as well as
+overlapping publications and keeps the mode opt-in. The HTILE fatal prints guest-surface
+identity for follow-up. See docs/ufc6-rendering-investigation.md and the 4K detailed handoff.
+
 CURRENT RESUME - 2026-12-10 17:50 - UPSTREAM MERGED LOCALLY; RUN 27 BDA STATS; MERGED BUILD IN PROGRESS
 Upstream origin/main d3e325159 (79 commits) merged into our work: WIP committed as 6379705ec (branch
 ufc6/wip-4k-20261209), merge 180b90bf9 on branch ufc6/merge-upstream-20261209 (checked out). One build fix in the

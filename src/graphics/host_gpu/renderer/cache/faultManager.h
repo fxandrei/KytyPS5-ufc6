@@ -21,6 +21,9 @@ public:
 
 	[[nodiscard]] Buffer* GetFaultBuffer() noexcept { return &m_fault_buffer; }
 	void                  ProcessFaultBuffer();
+	// KYTY_LOOP_GUARD: copies and clears the guard words after the page bitmap; a later tick
+	// prints the program hash of invocations that went past the limit.
+	void                  ProcessLoopGuard();
 
 private:
 	GraphicContext&                            m_graphics;
@@ -30,6 +33,9 @@ private:
 	Buffer                                     m_download_buffer;
 	std::array<uint64_t, MaxPendingFaults>      m_fault_areas {};
 	uint32_t                                   m_current_area = 0;
+	Buffer                                     m_guard_download;
+	std::array<uint64_t, MaxPendingFaults>      m_guard_slots {};
+	uint32_t                                   m_guard_slot = 0;
 	vk::DescriptorSetLayout                    m_fault_process_desc_layout = nullptr;
 	vk::Pipeline                               m_fault_process_pipeline = nullptr;
 	vk::PipelineLayout                         m_fault_process_pipeline_layout = nullptr;

@@ -71,6 +71,11 @@ std::vector<uint8_t> StoreHeader(const GraphicContext& graphics) {
 	Writer header;
 	IoAll(header, stamp, SpirvProfile(graphics),
 	      graphics.GetPhysicalDeviceProperties().limits.maxComputeSharedMemorySize);
+	// KYTY_LOOP_GUARD changes the SPIR-V (not its limit, which programs read at run time); stores
+	// without it keep their header.
+	if (ShaderRecompiler::Spirv::LoopGuardLimit() != 0) {
+		IoAll(header, uint32_t {0x4c475244u}); // "LGRD", guard version 2
+	}
 	return std::move(header.bytes);
 }
 

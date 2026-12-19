@@ -1,4 +1,5 @@
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
+#include "graphics/shader/recompiler/backend/spirv/SpirvEmitter.h"
 
 #include "common/abSwitch.h"
 #include "common/alignment.h"
@@ -708,6 +709,11 @@ BufferCache::BufferCache(GraphicContext& graphics, CommandScheduler& scheduler,
 	m_scheduler.BeginCommand();
 	for (auto* buffer: {&m_bda_pagetable_buffer, m_fault_manager.GetFaultBuffer()}) {
 		buffer->Fill(0, buffer->Size(), 0);
+	}
+	// KYTY_LOOP_GUARD: the limit that guarded programs load (last guard word).
+	if (const auto guard = ShaderRecompiler::Spirv::LoopGuardLimit(); guard != 0) {
+		auto* faults = m_fault_manager.GetFaultBuffer();
+		faults->Fill(faults->Size() - sizeof(uint32_t), sizeof(uint32_t), guard);
 	}
 	// A host-visible type on a large device-local heap means a resizable BAR; a small (256 MiB) BAR
 	// heap could not hold the guest buffers.

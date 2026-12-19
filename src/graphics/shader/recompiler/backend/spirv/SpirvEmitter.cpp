@@ -4,6 +4,7 @@
 #include "graphics/shader/recompiler/backend/spirv/spirvEmitterInternal.h"
 #include "graphics/shader/recompiler/ir/ShaderIR.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 
@@ -18,6 +19,16 @@ namespace {
 }
 
 } // namespace
+
+uint32_t LoopGuardLimit() {
+	static const uint32_t limit = [] {
+		const char* value = std::getenv("KYTY_LOOP_GUARD");
+		const auto  parsed = value == nullptr ? 0ul : std::strtoul(value, nullptr, 0);
+		// Stays below UINT32_MAX so the pass counter cannot wrap around to "under the limit".
+		return static_cast<uint32_t>(std::min<unsigned long>(parsed, 0x7fffffffu));
+	}();
+	return limit;
+}
 
 std::vector<uint32_t> EmitProgram(IR::Program& program, ShaderStageInputInfo input_info,
                                   IR::PushData::Window push_data, const Profile& profile,
