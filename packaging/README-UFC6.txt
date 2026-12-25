@@ -1,49 +1,107 @@
-KytyPS5 UFC 6 - experimental Windows x64 build, 2026-11-24
+KytyPS5 UFC 6 preview for Windows x64
 
-This preview combines current upstream fixes with the local UFC 6 development
-work. It is not a stable release and does not promise 60 FPS combat. GPU watchdog
-warnings, graphical corruption, severe menu slowdowns and replay problems remain
-under investigation. Do not use the accelerated round clock to measure physics.
+Requirements
+  - Your own extracted copy of UFC 6, PPSA23566, eboot version 01.005.000. The
+    bundled title patches are made for exactly this version: with any other
+    version the emulator stops at start ("cheat file does not match the
+    loaded game"); add -OriginalTiming to start without a title patch.
+  - A 4K (3840x2160) desktop for -Fullscreen. The profiles below were tuned
+    and tested at 4K output only.
+  - No game files, saves, keys or shader caches are included.
 
-Extract the complete archive, preferably on D:, and start the included launcher.
-No game files, saves, keys, personal settings or shader caches are included.
-Use your own extracted game. New compiler/profile changes require cache rebuilds;
-first-run shader/pipeline compilation is not a performance benchmark.
+Start
+  Extract the complete archive into its own folder. Use kyty_launcher.exe for
+  general settings, or start the UFC 6 profile from the extracted folder.
+  GamePath is your extracted game directory, the one that holds eboot.bin.
 
-Optional UFC 6 helper (PowerShell, example path; replace it with your own):
+    Run-UFC6-Optimized.cmd -GamePath "D:\games\UFC 6" -Fullscreen
 
-  powershell -ExecutionPolicy Bypass -File .\Run-UFC 6.ps1 -GamePath "D:\games\UFC 6"
+  From PowerShell:
 
-Latest integrated live controls: default BAR allocation reached one visually
-clean 1080p fight and accepted four attack buttons. The bounded compilation-free
-sample was about 47 FPS; this is not an A/B improvement or a 60 FPS result.
-A pre-fight guest watchdog still occurred. The 4K control showed major graphical
-corruption and severe slowdown before combat. Use this preview for testing.
-For the configuration that reached combat, add -Output1080p to the example above.
+    powershell -NoProfile -ExecutionPolicy Bypass -File .\Run-UFC6.ps1 -GamePath "D:\games\UFC 6" -Fullscreen
 
-The helper reports 4K output in a 1280x720 window; the game's dynamic internal
-resolution remains active. Add -Output1080p for the lower-output mode. Window size
-does not establish internal resolution.
+  With -Fullscreen the game is shown at 3840x2160; without it in a 1280x720
+  window. The script removes every KYTY_* setting inherited from the shell,
+  keeps the Vulkan validation layer off and turns the RTSS and OBS Vulkan
+  layers off for the emulator process.
 
-The helper applies the previously tested elapsed/25ms timing adjustment, for
-PPSA23566 version 01.005.000 only. It changes in-memory gameplay timing and is not
-proof of correct wall-clock physics or replay behavior. Add -OriginalTiming to
-disable it. The normal launcher does not automatically apply this patch.
+Profiles
+  (default)          "Optimized": title patch ufc6-60fps-1440p-v1005.json and
+                     every optimisation listed below.
+  -Turbo             Optimized, and it also skips GPU-side texture refreshes of
+                     images that are fully redrawn. Experimental: not proven
+                     exact, it may show wrong pixels.
+  -OriginalPicture   The game's own picture: only the game-speed patch
+                     (ufc6-realtime-25ms.json), the game's own dynamic
+                     resolution, hair and ray-traced lighting, shadows at
+                     their full rate, exact shader arithmetic. The
+                     optimisations meant not to change the picture stay on.
 
-Experimental allocation control:
+Other switches
+  -Output1080p       asks the game for 1080p output instead of 4K.
+  -OriginalTiming    starts without any title patch: the game's own speed
+                     handling, and none of the title changes below.
+  -CheckOnly         prints the profile, the emulator's arguments, the title
+                     patch and the environment; starts nothing.
+  -ExperimentalUnmappedBuffers
+                     a diagnostic allocation switch that produced Vulkan
+                     semaphore failures in earlier controls. Not recommended.
 
-  powershell -ExecutionPolicy Bypass -File .\Run-UFC 6.ps1 -GamePath "D:\games\UFC 6" -ExperimentalUnmappedBuffers
+What the Optimized profile changes in the game (title patch, one mod each)
+  Real-time game speed           the fight runs at real speed when the frame
+                                 rate drops instead of in slow motion.
+  2560x1440 internal resolution  the game's resolution scale is capped at 0.6667
+                                 of the 4K output; the picture is scaled to 4K.
+  Ray-traced lighting off        the game's other lighting is used.
+  Strand hair for fighters only  referee, corner and officials get the simpler
+                                 hair; replays show strand hair for everybody.
+  Short boot movie, no hold on   start-up is shorter; nothing else changes.
+  the legal screen
 
-This selects GPU buffers without a CPU mapping. The current integrated 4K and
-1080p controls using this experiment ended with fatal Vulkan semaphore waits
-before combat. Earlier revisions behaved differently; it is not recommended as
-a performance option for this snapshot. The normal allocation default is unchanged.
+What it changes in the emulator
+  Changes the picture:
+    KYTY_SHADOW_RATE=2, KYTY_SHADOW_RATE_LINES=1
+                                 each shadow map is redrawn every second frame
+                                 (shadows of fast movement follow one frame late).
+    KYTY_RELAXED_FLOAT=2         shaders are compiled with relaxed floating-point
+                                 rules; the results are not bit-exact with
+                                 the exact mode. It has its own shader cache.
+  Meant not to change the picture:
+    KYTY_CP_CORE=quiet           keeps the GPU command thread on the least busy
+                                 performance core (Windows; needs 8 or more
+                                 cores, otherwise it has no effect).
+    KYTY_FLIP_ON_READY=1         shows a finished frame without waiting for the
+                                 next timer tick.
+    KYTY_GUEST_READ_EXACT=1, KYTY_SRT_WAIT_FIX=1, KYTY_BDA_PROTECT_BATCH=1,
+    KYTY_CP_WRITE_NOFAULT=1      fewer waits and page faults when the game and
+                                 the GPU emulation touch the same memory.
+    KYTY_CHAIN_CLASS=1, KYTY_WALKER_BATCH=1
+                                 less CPU work per draw call.
+    KYTY_CPU_GATHER=1, KYTY_CPU_FILL_DWORD=1, KYTY_DISPATCH_DIMS_GPU=1
+    (KYTY_DISPATCH_DIMS_GPU_EVERY=1000)
+                                 small compute jobs run on the CPU, or stay on
+                                 the GPU without a read-back wait.
+    KYTY_REFRESH_SKIP=1          skips a texture upload that the next compute
+                                 pass overwrites completely.
+    KYTY_UNMAP_RANGED=1, KYTY_STAGE_LARGE_INVALIDATION_READBACKS=1,
+    KYTY_UNMAP_DEFER=1           shorter stalls when the game releases GPU
+                                 memory.
+    KYTY_META_CLEAR_GUARD=3      stricter recognition of depth-metadata clears
+                                 (a correctness guard used in all test matches).
+    KYTY_TEX_GC_ALIAS=1,1,8,512  tuning of the clean-up of unused texture copies.
+    KYTY_FRAME_TRACE_DETAIL=0, KYTY_HANG_DIAG=0
+                                 diagnostics off.
+  The optimisations are off in the emulator unless these variables are set;
+  kyty_launcher.exe does not set them. Run-UFC6.ps1 is the only place where
+  the profile is written.
 
-Research scripts in the source repository include rejected/unvalidated timing
-and crowd experiments. They are not enabled by this package. Optional Streamline
-frame generation is not part of this binary package's supported feature set;
-no NVIDIA SDK/runtime or generated-frame FPS claim is included.
+First run
+  The first run of a profile compiles its shaders and stutters until the
+  cache is filled; later runs load it. Optimized / Turbo and -OriginalPicture
+  use different shader caches. Do not judge performance on a first run.
 
-See the GitHub release notes, BUILD-INFO.json and SHA256SUMS.txt for the exact
-source/build provenance and validation. Detailed investigation entry point:
-docs/ufc6-rendering-investigation.md in the source repository.
+Known issues
+  (see the release notes)
+
+See the release notes, BUILD-INFO.json and VALIDATION.json for testing and
+build provenance.

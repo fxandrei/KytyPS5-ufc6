@@ -1275,10 +1275,12 @@ endif()
 install(TARGETS kyty_emulator DESTINATION .)
 if(WIN32)
 install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/packaging/Run-UFC6.ps1"
+              "${CMAKE_CURRENT_SOURCE_DIR}/packaging/Run-UFC6-Optimized.cmd"
               "${CMAKE_CURRENT_SOURCE_DIR}/packaging/README-UFC6.txt"
               "${CMAKE_CURRENT_SOURCE_DIR}/packaging/SOURCES.txt"
               "${CMAKE_CURRENT_SOURCE_DIR}/LICENSE" DESTINATION .)
 install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/scripts/patches/ufc6-realtime-25ms.json"
+              "${CMAKE_CURRENT_SOURCE_DIR}/scripts/patches/ufc6-60fps-1440p-v1005.json"
         DESTINATION patches)
 endif()
 if(KYTY_BUILD_LAUNCHER)
