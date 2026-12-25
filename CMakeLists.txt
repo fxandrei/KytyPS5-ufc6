@@ -1282,6 +1282,8 @@ install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/packaging/Run-UFC6.ps1"
 install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/scripts/patches/ufc6-realtime-25ms.json"
               "${CMAKE_CURRENT_SOURCE_DIR}/scripts/patches/ufc6-60fps-1440p-v1005.json"
         DESTINATION patches)
+# The experimental UFC 6 settings window (PowerShell / WPF), byte for byte: see .gitattributes.
+install(DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/packaging/launcher/" DESTINATION launcher)
 endif()
 if(KYTY_BUILD_LAUNCHER)
 	add_subdirectory("${KYTY_SOURCE_DIR}/launcher" "${CMAKE_CURRENT_BINARY_DIR}/launcher")

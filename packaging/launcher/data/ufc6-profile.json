@@ -1,0 +1,749 @@
+{
+    "schema": 1,
+    "about": [
+        "UFC 6 launcher profile: the one data file for presets, switches, environment values and title mods.",
+        "Edit this file to change a preset or a switch; the window and the command line are built from it.",
+        "releaseTag: the emulator release these settings belong to. knownExeSha256: SHA-256 of the kyty_emulator.exe files of that release (may be empty: then the launcher shows the hash without a verdict).",
+        "presets: the first one is what a first start shows. set: switch id -> value.",
+        "switch.type: choice (options[]), toggle (on{} and off{}; values 'on' / 'off'), envset (items[]; values 'on' / 'off').",
+        "An option (or on{} / off{}) may carry: env {NAME: VALUE}, mods [id, ...], args [argument, ...], marker, explain, note.",
+        "replaces [NAME, ...]: this option sets a variable that another switch also sets, on purpose (no warning is shown).",
+        "marker: title | exact | picture | flow | unproven | info (texts in 'markers').",
+        "mods: ids of the modInfo list. modInfo: every title mod the window can enable, in the order they are written to the patch file: id, the exact name of the mod in the mod file (modSources), and one plain line.",
+        "emulator.patchBom / patchNewline / patchFinalNewline: the text form of the written patch file (byte-order mark, CRLF line ends, a final newline).",
+        "env values may use {run} (logs\\ufc6-<date>-<time> in the launcher's data folder) and {logs}.",
+        "The shader cache's float mode is read from the final KYTY_RELAXED_FLOAT value (unset = exact).",
+        "The only switch id the scripts know is 'consoleLog' (keeps the emulator's output for the report).",
+        "emulator.userFolder: the data folder beside the launcher; emulator.dataFolderName: its name under %LOCALAPPDATA% when that place cannot be written."
+    ],
+    "releaseTag": "ufc6-v20261225-preview.1",
+    "knownExeSha256": [],
+    "title": {
+        "id": "PPSA23566",
+        "version": "01.005.000",
+        "name": "EA SPORTS UFC 6",
+        "process": "eboot.bin",
+        "ebootSha256": "AFB9E39347B20B9BF627B2A71764FFB33F9E21079951DFF0ABEF24DBB2887A35"
+    },
+    "emulator": {
+        "executable": "kyty_emulator.exe",
+        "processName": "kyty_emulator",
+        "userFolder": "user",
+        "dataFolderName": "KytyPS5-UFC6-Launcher",
+        "patchFile": "generated\\PPSA23566-launcher.json",
+        "patchBom": true,
+        "patchNewline": "crlf",
+        "patchFinalNewline": true,
+        "cacheFolder": "_PipelineCache",
+        "arguments": [
+            "--shader-cache",
+            "--user-name",
+            "Player",
+            "--user-id",
+            "1000",
+            "--present-mode",
+            "Mailbox",
+            "--tessellation",
+            "--redzone",
+            "--skip-notice-screen",
+            "--no-splash",
+            "--shader-log-direction",
+            "Silent",
+            "--printf-direction",
+            "Silent"
+        ],
+        "environment": {
+            "DISABLE_RTSS_LAYER": "1",
+            "DISABLE_VULKAN_OBS_CAPTURE": "1",
+            "VK_LOADER_LAYERS_DISABLE": "VK_LAYER_KHRONOS_validation"
+        },
+        "clearVariables": [
+            "VK_INSTANCE_LAYERS",
+            "VK_LOADER_LAYERS_ENABLE",
+            "VK_LAYER_ENABLES",
+            "VK_LOADER_DEBUG"
+        ],
+        "clearPrefixes": [
+            "KYTY_"
+        ],
+        "ownTempFolder": false,
+        "keepLogs": 20,
+        "freeSpaceWarnGiB": 5,
+        "freeSpaceStopGiB": 1
+    },
+    "shaderStore": {
+        "prepareSteps": [
+            "Wait at the title screen until the main menu is shown.",
+            "Start a FIGHT NOW match: pick the venue and both fighters.",
+            "Watch the walkouts and the referee's instructions (do not skip them the first time).",
+            "Fight one full round and watch a replay.",
+            "Leave the match and close the emulator normally (not with the task manager)."
+        ]
+    },
+    "modSources": [
+        {
+            "id": "mods",
+            "file": "mods\\PPSA23566-title-mods.json"
+        }
+    ],
+    "modInfo": [
+        {
+            "id": "REALTIME",
+            "name": "Real-time game speed (time scale = frame time / 25 ms)",
+            "plain": "Real-time game speed: the fight runs at real speed when the frame rate drops, not in slow motion"
+        },
+        {
+            "id": "DRS-B3",
+            "name": "Internal resolution scale capped at 0.6667: 2560x1440 for 3840x2160 output [DRS-B3]",
+            "plain": "1440p internal resolution: the game renders at 2560x1440 and scales the picture to 4K itself"
+        },
+        {
+            "id": "DRS-H2",
+            "name": "Internal resolution per scene: 3840x2160 in cinematic scenes, 2560x1440 elsewhere, for 3840x2160 output [DRS-H2]",
+            "plain": "Internal resolution per scene: 3840x2160 in cinematic scenes (walkouts, replays), 2560x1440 elsewhere"
+        },
+        {
+            "id": "MENU-RT-OFF",
+            "name": "Ray-traced lighting off [MENU-RT-OFF]",
+            "plain": "Ray-traced lighting off: the game's other lighting is used (the game uses ray tracing in the main menu)"
+        },
+        {
+            "id": "SKIP-INTRO-MOVIE",
+            "name": "Short EA SPORTS boot movie [SKIP-INTRO-MOVIE]",
+            "plain": "Short boot movie: it is cut after about half a second"
+        },
+        {
+            "id": "SKIP-INTRO-LEGAL",
+            "name": "Legal screen without its 2.5 s hold [SKIP-INTRO-LEGAL]",
+            "plain": "Legal screen without its 2.5 second hold"
+        },
+        {
+            "id": "HAIR-FIGHTERS",
+            "name": "Strand hair for fighters only; referee, corner and officials use the simpler look [HAIR-FIGHTERS]",
+            "plain": "Strand hair for the two fighters only: referee, corner and officials get the simpler hair (replays show strand hair for everybody)"
+        },
+        {
+            "id": "HAIR-SYS0",
+            "name": "No strand hair: everyone uses the simpler look [HAIR-SYS0]",
+            "plain": "No strand hair: everybody gets the simpler hair"
+        }
+    ],
+    "markers": {
+        "title": "original",
+        "exact": "exact",
+        "picture": "changes the picture",
+        "flow": "changes game flow",
+        "unproven": "not proven exact",
+        "info": ""
+    },
+    "groups": [
+        {
+            "id": "picture",
+            "title": "Picture",
+            "page": "settings"
+        },
+        {
+            "id": "game",
+            "title": "Game flow",
+            "page": "settings"
+        },
+        {
+            "id": "window",
+            "title": "Window",
+            "page": "settings"
+        },
+        {
+            "id": "performance",
+            "title": "Performance switches (the picture stays the same)",
+            "page": "advanced"
+        },
+        {
+            "id": "experimental",
+            "title": "Experimental (not proven exact)",
+            "page": "advanced"
+        },
+        {
+            "id": "diagnostics",
+            "title": "Logs and diagnostics",
+            "page": "advanced"
+        }
+    ],
+    "switches": [
+        {
+            "id": "internalRes",
+            "group": "picture",
+            "label": "Internal resolution",
+            "type": "choice",
+            "default": "none",
+            "options": [
+                {
+                    "value": "none",
+                    "label": "Original",
+                    "marker": "title",
+                    "explain": "The game picks its own render size, up to 3840x2160."
+                },
+                {
+                    "value": "b3",
+                    "label": "1440p everywhere",
+                    "marker": "picture",
+                    "mods": [
+                        "DRS-B3"
+                    ],
+                    "explain": "The game renders at 2560x1440 in every scene and scales the picture to 4K itself."
+                },
+                {
+                    "value": "h2",
+                    "label": "Cinematics 4K, fight 1440p",
+                    "marker": "picture",
+                    "mods": [
+                        "DRS-H2"
+                    ],
+                    "explain": "Walkouts and replays render at 3840x2160; main menu and fight at 2560x1440. Less tested than \"1440p everywhere\"."
+                }
+            ]
+        },
+        {
+            "id": "output",
+            "group": "picture",
+            "label": "Output resolution",
+            "type": "choice",
+            "default": "4k",
+            "options": [
+                {
+                    "value": "4k",
+                    "label": "4K",
+                    "marker": "title",
+                    "env": {
+                        "KYTY_OUTPUT_1080P": "0"
+                    },
+                    "explain": "The game is told it drives a 4K screen."
+                },
+                {
+                    "value": "1080p",
+                    "label": "1080p",
+                    "marker": "picture",
+                    "env": {
+                        "KYTY_OUTPUT_1080P": "1"
+                    },
+                    "explain": "The game renders for a 1080p screen and the window stretches it. Softer picture."
+                },
+                {
+                    "value": "1080p-sharp",
+                    "label": "1080p + sharper upscale",
+                    "marker": "picture",
+                    "env": {
+                        "KYTY_OUTPUT_1080P": "1",
+                        "KYTY_FSR": "1"
+                    },
+                    "explain": "As 1080p, with a sharper upscale filter."
+                }
+            ]
+        },
+        {
+            "id": "hair",
+            "group": "picture",
+            "label": "Strand hair",
+            "type": "choice",
+            "default": "all",
+            "options": [
+                {
+                    "value": "all",
+                    "label": "Everyone",
+                    "marker": "title",
+                    "explain": "Fighters, referee, corner and officials have strand hair."
+                },
+                {
+                    "value": "fighters",
+                    "label": "Fighters only",
+                    "marker": "picture",
+                    "mods": [
+                        "HAIR-FIGHTERS"
+                    ],
+                    "explain": "Strand hair for the two fighters; everybody else gets the simpler mesh hair."
+                },
+                {
+                    "value": "simple",
+                    "label": "Simple hair for everyone",
+                    "marker": "picture",
+                    "mods": [
+                        "HAIR-SYS0"
+                    ],
+                    "explain": "No strand hair at all."
+                }
+            ]
+        },
+        {
+            "id": "shadowRate",
+            "group": "picture",
+            "label": "Half-rate shadows",
+            "type": "toggle",
+            "default": "off",
+            "off": {
+                "marker": "title",
+                "explain": "Shadow maps are drawn every frame."
+            },
+            "on": {
+                "marker": "picture",
+                "env": {
+                    "KYTY_SHADOW_RATE": "2",
+                    "KYTY_SHADOW_RATE_LINES": "1"
+                },
+                "explain": "Shadow maps are drawn every second frame; shadows follow motion one frame late."
+            }
+        },
+        {
+            "id": "menuRt",
+            "group": "picture",
+            "label": "Menu ray tracing off",
+            "type": "toggle",
+            "default": "off",
+            "off": {
+                "marker": "title",
+                "explain": "The main menu uses the game's ray-traced lighting."
+            },
+            "on": {
+                "marker": "picture",
+                "mods": [
+                    "MENU-RT-OFF"
+                ],
+                "explain": "The game's ray-traced lighting is switched off. The game uses it in the main menu."
+            }
+        },
+        {
+            "id": "floatMode",
+            "group": "picture",
+            "label": "Shader float mode",
+            "type": "choice",
+            "default": "exact",
+            "options": [
+                {
+                    "value": "exact",
+                    "label": "Exact",
+                    "marker": "exact",
+                    "explain": "Shaders compute exactly as the console does. Shader cache: PPSA23566.shaders / .bin."
+                },
+                {
+                    "value": "2",
+                    "label": "Relaxed",
+                    "marker": "picture",
+                    "env": {
+                        "KYTY_RELAXED_FLOAT": "2"
+                    },
+                    "explain": "The graphics card's own float operations: tiny rounding differences are possible. It has its own shader cache (PPSA23566.f2.*), which fills on its first run."
+                }
+            ]
+        },
+        {
+            "id": "realtime",
+            "group": "game",
+            "label": "Real-time game speed",
+            "type": "toggle",
+            "default": "on",
+            "off": {
+                "marker": "title",
+                "explain": "The game advances at most 25 ms of game time per frame: slow motion below 40 FPS."
+            },
+            "on": {
+                "marker": "flow",
+                "mods": [
+                    "REALTIME"
+                ],
+                "explain": "Game time follows real time when a frame takes longer than 25 ms, so slow frames do not slow the fight down."
+            }
+        },
+        {
+            "id": "skipIntro",
+            "group": "game",
+            "label": "Short boot",
+            "type": "toggle",
+            "default": "off",
+            "off": {
+                "marker": "title",
+                "explain": "The boot movie and the legal screen play in full."
+            },
+            "on": {
+                "marker": "flow",
+                "mods": [
+                    "SKIP-INTRO-MOVIE",
+                    "SKIP-INTRO-LEGAL"
+                ],
+                "explain": "The boot movie is cut after half a second and the legal screen does not hold."
+            }
+        },
+        {
+            "id": "window",
+            "group": "window",
+            "label": "Window",
+            "type": "choice",
+            "default": "fullscreen",
+            "options": [
+                {
+                    "value": "fullscreen",
+                    "label": "Fullscreen 4K",
+                    "marker": "info",
+                    "args": [
+                        "--screen-width",
+                        "3840",
+                        "--screen-height",
+                        "2160",
+                        "--fullscreen",
+                        "--hide-cursor"
+                    ],
+                    "explain": "Fullscreen at 3840x2160 with the cursor hidden. For a 4K screen."
+                },
+                {
+                    "value": "w1080",
+                    "label": "Window 1920x1080",
+                    "marker": "info",
+                    "args": [
+                        "--screen-width",
+                        "1920",
+                        "--screen-height",
+                        "1080"
+                    ],
+                    "explain": "A 1920x1080 window."
+                },
+                {
+                    "value": "w720",
+                    "label": "Window 1280x720",
+                    "marker": "info",
+                    "args": [
+                        "--screen-width",
+                        "1280",
+                        "--screen-height",
+                        "720"
+                    ],
+                    "explain": "A 1280x720 window."
+                }
+            ]
+        },
+        {
+            "id": "vblank",
+            "group": "window",
+            "label": "Virtual vblank",
+            "type": "choice",
+            "default": "120",
+            "options": [
+                {
+                    "value": "60",
+                    "label": "60 Hz",
+                    "marker": "info",
+                    "args": [
+                        "--vblank-frequency",
+                        "60"
+                    ],
+                    "explain": "The console's rate. Scenes the game shows on every second vblank are capped at 30 FPS."
+                },
+                {
+                    "value": "120",
+                    "label": "120 Hz",
+                    "marker": "info",
+                    "args": [
+                        "--vblank-frequency",
+                        "120"
+                    ],
+                    "explain": "Scenes the game shows on every second vblank are capped at 60 FPS instead of 30. The default of this release."
+                },
+                {
+                    "value": "240",
+                    "label": "240 Hz",
+                    "marker": "info",
+                    "args": [
+                        "--vblank-frequency",
+                        "240"
+                    ],
+                    "explain": "A higher virtual refresh rate."
+                }
+            ]
+        },
+        {
+            "id": "overlay",
+            "group": "window",
+            "label": "Performance panel",
+            "type": "toggle",
+            "default": "off",
+            "off": {
+                "marker": "info",
+                "explain": "Not shown at start. F2 shows it at any time."
+            },
+            "on": {
+                "marker": "info",
+                "args": [
+                    "--perf-overlay"
+                ],
+                "explain": "The emulator's performance panel is shown from the start (F2 hides it)."
+            }
+        },
+        {
+            "id": "trophies",
+            "group": "window",
+            "label": "No trophy pop-ups",
+            "type": "toggle",
+            "default": "off",
+            "off": {
+                "marker": "info",
+                "explain": "Trophy pop-ups are shown."
+            },
+            "on": {
+                "marker": "info",
+                "args": [
+                    "--no-trophy-notifications"
+                ],
+                "explain": "No trophy pop-ups and no trophy sound."
+            }
+        },
+        {
+            "id": "bestSet",
+            "group": "performance",
+            "label": "Performance switches",
+            "type": "envset",
+            "default": "on",
+            "marker": "exact",
+            "explain": "Emulator optimizations that do not change the picture. Leave on.",
+            "offExplain": "Off: the emulator runs with its built-in defaults.",
+            "items": [
+                {
+                    "name": "KYTY_META_CLEAR_GUARD",
+                    "value": "3",
+                    "explain": "Only a write of exactly the registered size counts as a metadata clear."
+                },
+                {
+                    "name": "KYTY_TEX_GC_ALIAS",
+                    "value": "1,1,8,512",
+                    "explain": "Texture cache: unused alias images are released sooner (keeps video memory under the budget)."
+                },
+                {
+                    "name": "KYTY_FRAME_TRACE_DETAIL",
+                    "value": "0",
+                    "explain": "Diagnostics off: no detailed frame trace records."
+                },
+                {
+                    "name": "KYTY_HANG_DIAG",
+                    "value": "0",
+                    "explain": "Diagnostics off: no hang diagnosis bookkeeping."
+                },
+                {
+                    "name": "KYTY_CP_CORE",
+                    "value": "quiet",
+                    "explain": "The command processor thread runs on the CPU core with the least load from other programs."
+                },
+                {
+                    "name": "KYTY_GUEST_READ_EXACT",
+                    "value": "1",
+                    "explain": "Game reads of GPU-written memory are served by the exact-read path."
+                },
+                {
+                    "name": "KYTY_SRT_WAIT_FIX",
+                    "value": "1",
+                    "explain": "The shader resource walker reads the one value it waited for directly, without the wait."
+                },
+                {
+                    "name": "KYTY_CHAIN_CLASS",
+                    "value": "1",
+                    "explain": "Draw chains are invalidated per register class instead of on every register write."
+                },
+                {
+                    "name": "KYTY_BDA_PROTECT_BATCH",
+                    "value": "1",
+                    "explain": "Buffer sync protects memory pages in batches (fewer system calls)."
+                },
+                {
+                    "name": "KYTY_CP_WRITE_NOFAULT",
+                    "value": "1",
+                    "explain": "Two stores of the command processor no longer take a page fault."
+                },
+                {
+                    "name": "KYTY_FLIP_ON_READY",
+                    "value": "1",
+                    "explain": "While the game's flip rate is 0, a frame is presented as soon as it is ready."
+                },
+                {
+                    "name": "KYTY_CPU_GATHER",
+                    "value": "1",
+                    "explain": "Compute programs that only copy bytes run on the CPU, so nothing waits for the GPU for them."
+                },
+                {
+                    "name": "KYTY_CPU_FILL_DWORD",
+                    "value": "1",
+                    "explain": "The same for the compute program that only fills values."
+                },
+                {
+                    "name": "KYTY_DISPATCH_DIMS_GPU",
+                    "value": "1",
+                    "explain": "Dispatch sizes written by the GPU stay on the GPU instead of being read back."
+                },
+                {
+                    "name": "KYTY_DISPATCH_DIMS_GPU_EVERY",
+                    "value": "1000",
+                    "explain": "A counter line for the switch above every 1000 attempts."
+                },
+                {
+                    "name": "KYTY_REFRESH_SKIP",
+                    "value": "1",
+                    "explain": "Skips the upload of an image that a compute pass then overwrites completely."
+                },
+                {
+                    "name": "KYTY_WALKER_BATCH",
+                    "value": "1",
+                    "explain": "The shader resource walker runs in batches."
+                },
+                {
+                    "name": "KYTY_UNMAP_RANGED",
+                    "value": "1",
+                    "explain": "A game unmap waits only for the operations that touch its own memory range."
+                },
+                {
+                    "name": "KYTY_STAGE_LARGE_INVALIDATION_READBACKS",
+                    "value": "1",
+                    "explain": "Texture blocks are copied through a staging buffer when the game releases them (shorter long frames)."
+                }
+            ]
+        },
+        {
+            "id": "unmapDefer",
+            "group": "performance",
+            "label": "No copy when the game releases memory",
+            "type": "toggle",
+            "default": "on",
+            "off": {
+                "marker": "exact",
+                "explain": "GPU-written memory is copied back when the game releases it (the behaviour of earlier releases)."
+            },
+            "on": {
+                "marker": "exact",
+                "env": {
+                    "KYTY_UNMAP_DEFER": "1"
+                },
+                "explain": "GPU-written memory is not copied when the game releases it. New in this release; it does not change the picture."
+            }
+        },
+        {
+            "id": "refreshAlias",
+            "group": "experimental",
+            "label": "Refresh skip: alias class (not proven exact)",
+            "type": "toggle",
+            "default": "off",
+            "off": {
+                "marker": "exact",
+                "explain": "Off: only the proven part of the refresh skip is used."
+            },
+            "on": {
+                "marker": "unproven",
+                "env": {
+                    "KYTY_REFRESH_SKIP": "1,alias"
+                },
+                "replaces": [
+                    "KYTY_REFRESH_SKIP"
+                ],
+                "explain": "Also skips the texture refreshes of aliased images. Experimental and not proven exact: picture errors are possible."
+            }
+        },
+        {
+            "id": "consoleLog",
+            "group": "diagnostics",
+            "label": "Keep the emulator's console output",
+            "type": "toggle",
+            "default": "on",
+            "off": {
+                "marker": "info",
+                "explain": "The output is discarded. The report and the \"Last run\" box then have nothing to read."
+            },
+            "on": {
+                "marker": "info",
+                "explain": "Written to the launcher's logs folder (a few hundred lines per run). The report reads it."
+            }
+        },
+        {
+            "id": "perfCsv",
+            "group": "diagnostics",
+            "label": "Performance table (perf.csv)",
+            "type": "toggle",
+            "default": "off",
+            "off": {
+                "marker": "info",
+                "explain": "No table."
+            },
+            "on": {
+                "marker": "info",
+                "env": {
+                    "KYTY_PERF_CSV": "{run}.perf.csv"
+                },
+                "explain": "One row of counters per second, written next to the console log."
+            }
+        }
+    ],
+    "presets": [
+        {
+            "id": "optimized",
+            "label": "Optimized (recommended)",
+            "description": "1440p internal, 4K output, strand hair for the two fighters only, half-rate shadows, menu ray tracing off, short boot, relaxed shader float mode. The settings this release was tuned with.",
+            "set": {
+                "internalRes": "b3",
+                "output": "4k",
+                "hair": "fighters",
+                "shadowRate": "on",
+                "menuRt": "on",
+                "floatMode": "2",
+                "realtime": "on",
+                "skipIntro": "on",
+                "bestSet": "on",
+                "unmapDefer": "on",
+                "refreshAlias": "off"
+            }
+        },
+        {
+            "id": "turbo",
+            "label": "Turbo (experimental)",
+            "description": "Optimized, and it also skips the texture refreshes of aliased images. Not proven exact: picture errors are possible.",
+            "set": {
+                "internalRes": "b3",
+                "output": "4k",
+                "hair": "fighters",
+                "shadowRate": "on",
+                "menuRt": "on",
+                "floatMode": "2",
+                "realtime": "on",
+                "skipIntro": "on",
+                "bestSet": "on",
+                "unmapDefer": "on",
+                "refreshAlias": "on"
+            }
+        },
+        {
+            "id": "original",
+            "label": "Original picture",
+            "description": "Nothing that changes the picture: the game's own render size, strand hair for everyone, full-rate shadows. Heavier on the graphics card.",
+            "set": {
+                "internalRes": "none",
+                "output": "4k",
+                "hair": "all",
+                "shadowRate": "off",
+                "menuRt": "off",
+                "floatMode": "exact",
+                "realtime": "on",
+                "skipIntro": "off",
+                "bestSet": "on",
+                "unmapDefer": "on",
+                "refreshAlias": "off"
+            }
+        },
+        {
+            "id": "max-speed",
+            "label": "Maximum speed",
+            "description": "Turbo with simple hair for everyone.",
+            "set": {
+                "internalRes": "b3",
+                "output": "4k",
+                "hair": "simple",
+                "shadowRate": "on",
+                "menuRt": "on",
+                "floatMode": "2",
+                "realtime": "on",
+                "skipIntro": "on",
+                "bestSet": "on",
+                "unmapDefer": "on",
+                "refreshAlias": "on"
+            }
+        }
+    ]
+}

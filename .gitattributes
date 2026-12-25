@@ -1,0 +1,3 @@
+# The UFC 6 settings window (packaging/launcher) is shipped byte for byte: its .ps1 files are
+# UTF-8 with a byte-order mark and CRLF line ends, and its .cmd needs CRLF, on every checkout.
+packaging/launcher/** -text

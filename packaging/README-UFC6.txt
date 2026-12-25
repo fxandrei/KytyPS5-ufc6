@@ -14,11 +14,11 @@ Start
   general settings, or start the UFC 6 profile from the extracted folder.
   GamePath is your extracted game directory, the one that holds eboot.bin.
 
-    Run-UFC6-Optimized.cmd -GamePath "D:\games\UFC 6" -Fullscreen
+    Run-UFC6-Optimized.cmd -GamePath "C:\Games\UFC 6" -Fullscreen
 
   From PowerShell:
 
-    powershell -NoProfile -ExecutionPolicy Bypass -File .\Run-UFC6.ps1 -GamePath "D:\games\UFC 6" -Fullscreen
+    powershell -NoProfile -ExecutionPolicy Bypass -File .\Run-UFC6.ps1 -GamePath "C:\Games\UFC 6" -Fullscreen
 
   With -Fullscreen the game is shown at 3840x2160; without it in a 1280x720
   window. The script removes every KYTY_* setting inherited from the shell,
@@ -36,6 +36,12 @@ Profiles
                      resolution, hair and ray-traced lighting, shadows at
                      their full rate, exact shader arithmetic. The
                      optimisations meant not to change the picture stay on.
+                     This combination was NOT measured for this release. It
+                     leaves the game's own dynamic resolution on, as the
+                     December 19 preview did: the picture errors and the
+                     video-memory use found with the dynamic resolution,
+                     which led to the fixed 2560x1440 resolution of the
+                     Optimized profile, apply to it.
 
 Other switches
   -Output1080p       asks the game for 1080p output instead of 4K.
@@ -92,8 +98,24 @@ What it changes in the emulator
     KYTY_FRAME_TRACE_DETAIL=0, KYTY_HANG_DIAG=0
                                  diagnostics off.
   The optimisations are off in the emulator unless these variables are set;
-  kyty_launcher.exe does not set them. Run-UFC6.ps1 is the only place where
-  the profile is written.
+  kyty_launcher.exe does not set them. Run-UFC6.ps1 holds the profile; the
+  settings window below has its own copy in launcher\data\ufc6-profile.json.
+
+UFC 6 settings window (experimental)
+  launcher\UFC6-Launcher.cmd opens a settings window for UFC 6. It is a
+  PowerShell / WPF window run by the Windows PowerShell 5.1 that is part of
+  Windows; nothing is installed. It has nothing to do with kyty_launcher.exe.
+  It offers the game folder, the presets Optimized, Turbo, Original picture
+  and Maximum speed, the single switches, the state of the shader cache, a
+  dry run that shows what a start would use, and a report for problem
+  descriptions. launcher\README.md describes it.
+  The window is an extra and was checked by automated dry runs only. One of
+  them is part of this release's checks: the presets Optimized, Turbo and
+  Original picture set the same environment variables, emulator options and
+  title-patch writes as Run-UFC6.ps1 -Fullscreen does by default, with
+  -Turbo and with -OriginalPicture (see VALIDATION.json). Maximum speed has
+  no counterpart in Run-UFC6.ps1. Run-UFC6.ps1 remains the reference: use it
+  when the window gets in your way, and name the one you used in a report.
 
 First run
   The first run of a profile compiles its shaders and stutters until the
