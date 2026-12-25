@@ -3,6 +3,7 @@
 #include "common/abSwitch.h"
 #include "common/assert.h"
 #include "common/debugCounters.h"
+#include "common/dispatchDims.h"
 #include "common/emulatorConfig.h"
 #include "common/file.h"
 #include "common/logging/log.h"
@@ -10,6 +11,7 @@
 #include "common/threads.h"
 #include "graphics/guest_gpu/gpu_format.h"
 #include "graphics/guest_gpu/hardwareContext.h"
+#include "graphics/host_gpu/renderer/chainClass.h"
 #include "graphics/host_gpu/renderer/debug.h"
 #include "graphics/host_gpu/renderer/image/imageView.h"
 #include "graphics/host_gpu/renderer/image/textureCommon.h"
@@ -29,6 +31,7 @@
 #include <atomic>
 #include <cctype>
 #include <chrono>
+#include <cstddef>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -37,6 +40,7 @@
 #include <ranges>
 #include <span>
 #include <spirv-tools/libspirv.hpp>
+#include <string>
 #include <utility>
 #include <unordered_set>
 #include <vector>
@@ -196,6 +200,37 @@ void ValidateShaderSpirv(const char* stage, uint64_t shader_hash,
 
 } // namespace
 
+// The float mode of the profile. KYTY_RELAXED_FLOAT=3 needs the host's 32-bit denormal flush
+// mode; without it the exact mode is used (never a relaxed one, whose results differ more).
+static uint8_t EffectiveFloatMode(const GraphicContext& graphics) {
+	const auto mode = static_cast<uint8_t>(Config::ShaderFloatMode());
+	if (mode == ShaderRecompiler::Spirv::FloatRelaxedHostFlush && !graphics.denorm_flush_float32) {
+		return ShaderRecompiler::Spirv::FloatExact;
+	}
+	return mode;
+}
+
+// A relaxed float mode keeps its own shader store and driver cache beside the exact mode's
+// ("<title>.f1.shaders", "<title>.f1.bin"; f2 and f3 for the other modes). A run under it never
+// rewrites the exact files, and its caches move to another runtime as two files of their own.
+std::filesystem::path FloatModeFile(const std::filesystem::path& path, uint8_t mode) {
+	if (path.empty() || mode == ShaderRecompiler::Spirv::FloatExact) {
+		return path;
+	}
+	auto result = path;
+	result.replace_extension(
+	    fmt::format(".f{}{}", static_cast<unsigned>(mode), path.extension().string()));
+	return result;
+}
+
+ShaderRecompiler::Spirv::Profile SpirvProfile(const GraphicContext& graphics, int float_mode) {
+	auto profile = SpirvProfile(graphics);
+	if (float_mode >= 0) {
+		profile.relaxed_float = static_cast<uint8_t>(float_mode);
+	}
+	return profile;
+}
+
 ShaderRecompiler::Spirv::Profile SpirvProfile(const GraphicContext& graphics) {
 	// KYTY_GDS_FIX=1 (2026-11-21, A/B experiment, default off): DS_INC/DS_DEC with an all-ones
 	// limit use one native atomic instead of a load/compare-exchange loop. UFC 6's strand-hair
@@ -214,7 +249,7 @@ ShaderRecompiler::Spirv::Profile SpirvProfile(const GraphicContext& graphics) {
 	        .robust_buffer_access   = graphics.robust_buffer_access_enabled,
 	        .r8_srgb_views          = graphics.r8_srgb_views,
 	        .r8g8_srgb_views        = graphics.r8g8_srgb_views,
-	        .relaxed_float          = Config::RelaxedShaderFloatEnabled(),
+	        .relaxed_float          = EffectiveFloatMode(graphics),
 	        .inc_dec_add            = inc_dec_add,
 	        .ray_query              = graphics.ray_query_enabled};
 }
@@ -291,6 +326,37 @@ ShaderModule* PipelineCache::Program::FindModule(const ShaderRecompiler::IR::Srt
 	return nullptr;
 }
 
+// A module was compiled under a relaxed float mode: mirrors the emitter's totals into the
+// counters (perf.csv float_modules, float_sites, float_flush_modules) and says so on the
+// console for the first module and then every 256 (a stopped run prints no exit lines).
+static void NoteRelaxedFloatModule() {
+	using Common::DebugCounters::Counter;
+	static std::atomic<uint64_t> modules {0};
+	static std::atomic<uint64_t> shown_sites {0};
+	static std::atomic<uint64_t> shown_flush {0};
+	const auto mirror = [](std::atomic<uint64_t>& shown, uint64_t now, Counter counter) {
+		auto before = shown.load(std::memory_order_relaxed);
+		while (now > before &&
+		       !shown.compare_exchange_weak(before, now, std::memory_order_relaxed)) {
+		}
+		if (now > before) {
+			Common::DebugCounters::Add(counter, now - before);
+		}
+	};
+	const auto sites = ShaderRecompiler::Spirv::RelaxedFloatSites();
+	const auto flush = ShaderRecompiler::Spirv::HostFlushModules();
+	mirror(shown_sites, sites, Counter::RelaxedFloatSites);
+	mirror(shown_flush, flush, Counter::HostFlushModules);
+	Common::DebugCounters::Add(Counter::RelaxedFloatModules);
+	const auto count = modules.fetch_add(1, std::memory_order_relaxed) + 1;
+	if (count == 1 || count % 256 == 0) {
+		PipelineCacheLog("shader float: compiled modules={} changed sites={} host-flush modules={} "
+		                 "(mode {}, since start)",
+		                 count, sites, flush,
+		                 static_cast<unsigned>(ShaderRecompiler::Spirv::ReportedFloatMode()));
+	}
+}
+
 ShaderModule& PipelineCache::CompileModule(Program& program, const ProgramKey& key,
                                            ShaderRecompiler::CompileOptions       options,
                                            ShaderRecompiler::TranslateResult      translated,
@@ -302,6 +368,9 @@ ShaderModule& PipelineCache::CompileModule(Program& program, const ProgramKey& k
 	options.profile                            = &profile;
 	auto result = ShaderRecompiler::CompileProgram(std::move(translated), options,
 	                                               program.specialization, push_data);
+	if (profile.relaxed_float != ShaderRecompiler::Spirv::FloatExact) {
+		NoteRelaxedFloatModule();
+	}
 	auto info = std::move(result.program).TakeCompiledInfo();
 
 	// The same inputs give the same module id across runs.
@@ -323,6 +392,8 @@ ShaderModule& PipelineCache::CompileModule(Program& program, const ProgramKey& k
 	    .function_code  = {function_code.begin(), function_code.end()},
 	});
 	EXIT_IF(module.module == nullptr);
+	// KYTY_REFRESH_SKIP
+	module.cover             = RefreshSkip::Lookup(key.hash, result.spirv, "compiled");
 	program.last_module      = static_cast<uint32_t>(program.modules.size() - 1u);
 	program.last_push_cursor = PushWindowKey(push_data);
 	m_compiled[static_cast<size_t>(key.stage)]++;
@@ -448,6 +519,41 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 		            m_program_hint_lookups, m_program_hint_hits);
 		std::fflush(stdout);
 	}
+	// KYTY_DISPATCH_DIMS_GPU: the dispatch's dimensions are not known here (the workgroup counts
+	// of `runtime` are zero). Before anything is materialized or compiled, refuse a program whose
+	// plan is refreshed per dispatch and one whose plan reads a workgroup count; the caller then
+	// dispatches on the CPU path. Translation and the plan do not depend on the dimensions, so a
+	// program this path creates is the one the CPU path would have created. A program that
+	// dispatches nothing is not refused: it returns null below on either path.
+	using DimsOutcome = Common::DispatchDims::Outcome;
+	bool dims_on_gpu  = false;
+	// Shaders with GPU-selected callables that this path met before the CPU path created them.
+	static std::unordered_set<uint64_t> dims_call_shaders;
+	const auto dims_refuse = [&]([[maybe_unused]] DimsOutcome outcome) {
+		if constexpr (std::is_same_v<InputInfo, ShaderComputeInputInfo>) {
+			input_info.dims_refusal = static_cast<uint8_t>(outcome);
+		}
+		return nullptr;
+	};
+	const auto reads_workgroup_count = [](const Program& program) {
+		return std::ranges::any_of(program.resource_plan.descriptor_sources, [](const auto& source) {
+			return source.indirect_descriptor &&
+			       source.indirect_descriptor->workgroup_axis != UINT32_MAX;
+		});
+	};
+	if constexpr (std::is_same_v<InputInfo, ShaderComputeInputInfo>) {
+		dims_on_gpu = input_info.dims_on_gpu;
+		if (dims_on_gpu) [[unlikely]] {
+			if (entry == nullptr) {
+				if (dims_call_shaders.contains(params.hash)) return dims_refuse(DimsOutcome::CallSource);
+			} else if (!entry->second.skip_dispatch) {
+				if (entry->second.call_source != nullptr) return dims_refuse(DimsOutcome::CallSource);
+				if (reads_workgroup_count(entry->second)) {
+					return dims_refuse(DimsOutcome::WorkgroupSource);
+				}
+			}
+		}
+	}
 	const auto bind = [&](const ShaderModule& module) {
         // Diagnostic only: compare a retained shader against the same live inputs compiled
         // without the store. This deliberately does extra work and is not a benchmark mode.
@@ -543,6 +649,11 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 			m_program_cache.emplace(m_lookup_key, Program {.skip_dispatch = true});
 			return nullptr;
 		}
+		if (dims_on_gpu && !source.calls.empty()) [[unlikely]] {
+			// Its callables are selected from guest memory per dispatch: the CPU path creates it.
+			dims_call_shaders.insert(params.hash);
+			return dims_refuse(DimsOutcome::CallSource);
+		}
 	}
 	auto* current = entry == nullptr ? &source : entry->second.call_source.get();
 	ShaderRecompiler::TranslateResult translated;
@@ -577,6 +688,11 @@ const ShaderModule* PipelineCache::GetProgram(const ShaderParams& params, InputI
 			*compute_slot = entry;
 		}
 		auto& program = entry->second;
+		if (dims_on_gpu && reads_workgroup_count(program)) [[unlikely]] {
+			// The entry stays without resources and modules; the CPU path's lookup materializes
+			// it with the dispatch's counts and compiles, as it does for any new specialization.
+			return dims_refuse(DimsOutcome::WorkgroupSource);
+		}
 		EXIT_IF(!ShaderRecompiler::IR::MaterializeResources(
 		    program.resource_plan, runtime, program.resources, program.specialization,
 		    program.call_source == nullptr &&
@@ -690,8 +806,26 @@ PipelineCache::PipelineCache(GraphicContext&                        graphics,
     : m_graphics(graphics), m_image_heap(image_heap),
       m_next_driver_cache_save(std::chrono::steady_clock::now() + DriverCacheSaveInterval) {
 	EXIT_NOT_IMPLEMENTED(!Common::Thread::IsMainThread());
+	// KYTY_RELAXED_FLOAT / --relaxed-shader-float: run identity, before the store is opened.
+	const auto requested = Config::ShaderFloatMode();
+	const auto effective = EffectiveFloatMode(m_graphics);
+	ShaderRecompiler::Spirv::ReportFloatMode(effective);
+	const char* variable = std::getenv("KYTY_RELAXED_FLOAT");
+	if (requested != 0 || (variable != nullptr && variable[0] != '\0')) {
+		static constexpr const char* names[] = {"exact", "relaxed", "relaxed, exact compares",
+		                                        "relaxed + host denormal flush"};
+		PipelineCacheLog("shader float: mode={} ({}) requested={} KYTY_RELAXED_FLOAT={} "
+		                 "host flush float32={}{}",
+		                 static_cast<unsigned>(effective), names[effective], requested,
+		                 variable != nullptr && variable[0] != '\0' ? variable : "unset",
+		                 m_graphics.denorm_flush_float32 ? "supported" : "unsupported",
+		                 effective != requested
+		                     ? ": mode 3 needs shaderDenormFlushToZeroFloat32 with an independent "
+		                       "32-bit setting; the exact mode is used"
+		                     : "");
+	}
 	InitializeDriverCache();
-	WarmUp(shader_store);
+	WarmUp(FloatModeFile(shader_store, effective));
 }
 
 PipelineCache::~PipelineCache() {
@@ -722,9 +856,21 @@ void PipelineCache::InitializeDriverCache() {
 		PipelineCacheLog("Vulkan pipeline cache: disabled (non-Release build)");
 		return;
 	}
-	m_driver_cache_path     = std::filesystem::path("_PipelineCache") / (title_id + ".bin");
-	const auto path         = Common::PathToString(m_driver_cache_path);
-	const bool cache_exists = Common::File::IsFileExisting(m_driver_cache_path);
+	const auto exact_path = std::filesystem::path("_PipelineCache") / (title_id + ".bin");
+	m_driver_cache_path   = FloatModeFile(exact_path, EffectiveFloatMode(m_graphics));
+	// KYTY_RELAXED_FLOAT: a relaxed mode saves to its own file. While it has none it starts from
+	// the exact mode's entries (the driver matches them by content, so modules that the mode
+	// does not change are found there) and leaves that file as it is.
+	auto load_path = m_driver_cache_path;
+	if (load_path != exact_path && !Common::File::IsFileExisting(load_path) &&
+	    Common::File::IsFileExisting(exact_path)) {
+		load_path = exact_path;
+		PipelineCacheLog("Vulkan pipeline cache: {} does not exist yet; starting from {}",
+		                 Common::PathToString(m_driver_cache_path),
+		                 Common::PathToString(exact_path));
+	}
+	const auto path         = Common::PathToString(load_path);
+	const bool cache_exists = Common::File::IsFileExisting(load_path);
 	if (cache_exists) {
 		PipelineCacheLog("Vulkan pipeline cache: loading {}", path);
 	} else {
@@ -732,7 +878,7 @@ void PipelineCache::InitializeDriverCache() {
 	}
 	std::vector<uint8_t> initial_data;
 	if (cache_exists) {
-		Common::File file(m_driver_cache_path, Common::File::Mode::Read);
+		Common::File file(load_path, Common::File::Mode::Read);
 		const auto   file_size = file.IsInvalid() ? 0 : file.Size();
 		const auto   signature = DriverCacheSignature(m_graphics.GetPhysicalDeviceProperties());
 		if (file_size >= signature.size() + sizeof(uint64_t) &&
@@ -1346,11 +1492,80 @@ const ShaderModule* PipelineCache::GetComputeProgram(const HW::ComputeShaderInfo
 	    input_info.lds_size_dwords * 4u >
 	    m_graphics.GetPhysicalDeviceProperties().limits.maxComputeSharedMemorySize;
 	ShaderRecompiler::IR::PushData::Window push_data;
+	if (input_info.dims_on_gpu) {
+		// KYTY_DISPATCH_DIMS_GPU: push constants cannot come from GPU memory. An empty window
+		// selects (and on first use compiles) the module whose shader data, the thread extent
+		// included, is the ShaderData storage buffer; the host step writes the extent there.
+		push_data.begin = push_data.end;
+	}
 	const auto* module = GetProgram(params, input_info, push_data);
 	// HW_ID2 reads are translated with the graphics compute queue's values.
 	EXIT_NOT_IMPLEMENTED(module != nullptr && input_info.async_compute &&
 	                     module->info.info.reads_queue_id);
 	return module;
+}
+
+// KYTY_CHAIN_CLASS=verify: where the key of the kept pipeline and the key built now differ.
+static std::string PipelineKeyDifference(const GraphicsPipelineKey& kept,
+                                         const GraphicsPipelineKey& fresh) {
+	if (kept.stage_ids != fresh.stage_ids) {
+		return "stage ids";
+	}
+	const auto first_difference = [](const auto& a, const auto& b) {
+		const auto* left  = reinterpret_cast<const uint8_t*>(&a);
+		const auto* right = reinterpret_cast<const uint8_t*>(&b);
+		size_t      i     = 0;
+		while (i < sizeof(a) && left[i] == right[i]) {
+			i++;
+		}
+		return i;
+	};
+	if (const auto at = first_difference(kept.rendering, fresh.rendering);
+	    at != sizeof(kept.rendering)) {
+		return fmt::format("rendering formats or color count, byte {}", at);
+	}
+	if (const auto at = first_difference(kept.vertex_input, fresh.vertex_input);
+	    at != sizeof(kept.vertex_input)) {
+		return fmt::format("vertex input, byte {}", at);
+	}
+	const auto at = first_difference(kept.static_params, fresh.static_params);
+	using P       = PipelineStaticParameters;
+	struct Field {
+		size_t      offset;
+		const char* name;
+	};
+	static constexpr std::array<Field, 19> fields {{
+	    {offsetof(P, negative_one_to_one), "negative_one_to_one"},
+	    {offsetof(P, depth_clip_enable), "depth_clip_enable"},
+	    {offsetof(P, topology), "topology"},
+	    {offsetof(P, patch_control_points), "patch_control_points"},
+	    {offsetof(P, primitive_restart_enable), "primitive_restart_enable"},
+	    {offsetof(P, samples), "samples"},
+	    {offsetof(P, sample_shading_enable), "sample_shading_enable"},
+	    {offsetof(P, alpha_to_coverage_enable), "alpha_to_coverage_enable"},
+	    {offsetof(P, color_mask), "color_mask"},
+	    {offsetof(P, provoking_vtx_last), "provoking_vtx_last"},
+	    {offsetof(P, polygon_mode), "polygon_mode"},
+	    {offsetof(P, color_srcblend), "color_srcblend"},
+	    {offsetof(P, color_comb_fcn), "color_comb_fcn"},
+	    {offsetof(P, color_destblend), "color_destblend"},
+	    {offsetof(P, alpha_srcblend), "alpha_srcblend"},
+	    {offsetof(P, alpha_comb_fcn), "alpha_comb_fcn"},
+	    {offsetof(P, alpha_destblend), "alpha_destblend"},
+	    {offsetof(P, separate_alpha_blend), "separate_alpha_blend"},
+	    {offsetof(P, blend_enable), "blend_enable"},
+	}};
+	const char* name = "none";
+	for (const auto& field: fields) {
+		if (field.offset <= at) {
+			name = field.name;
+		}
+	}
+	const auto* left  = reinterpret_cast<const uint8_t*>(&kept.static_params);
+	const auto* right = reinterpret_cast<const uint8_t*>(&fresh.static_params);
+	return at == sizeof(P) ? std::string("no byte of the key")
+	                       : fmt::format("static parameter {} (byte {}): kept 0x{:02x} fresh 0x{:02x}",
+	                                     name, at, left[at], right[at]);
 }
 
 PipelineCache::Pipeline& PipelineCache::GetGraphicsPipeline(const CommandBuffer&   command,
@@ -1383,9 +1598,13 @@ PipelineCache::Pipeline& PipelineCache::GetGraphicsPipeline(const CommandBuffer&
 	// the kept pipeline is not the one the key finds.
 	static const bool keep_verify = std::getenv("KYTY_VERIFY_PIPELINE_KEEP") != nullptr;
 	Pipeline*         kept        = nullptr;
+	// KYTY_CHAIN_CLASS: by the pipeline's own serial, which only the registers the key reads move;
+	// what the key takes from the targets is covered by state.target_memo.
+	bool              by_class    = false;
 	if (Common::AbSwitch::Enabled(Common::AbSwitch::DRAW_CHAIN_PIPELINE) && state.target_memo &&
 	    m_last_graphics_inputs.valid && m_last_graphics_pipeline != nullptr &&
-	    m_last_graphics_inputs.state_serial == g_target_state_serial &&
+	    ChainClass::Holds({m_last_graphics_inputs.state_serial, m_last_graphics_inputs.class_serial},
+	                      g_target_state_serial, ChainClass::g_pipeline, &by_class) &&
 	    m_last_graphics_inputs.topology == state.topology &&
 	    m_last_graphics_inputs.primitive_restart == state.primitive_restart_enable &&
 	    m_last_graphics_inputs.pixel_active == ps_active && m_last_graphics_inputs.mesh == mesh &&
@@ -1421,9 +1640,18 @@ PipelineCache::Pipeline& PipelineCache::GetGraphicsPipeline(const CommandBuffer&
 			same = last.vertex_input.binding_count == 0 && last.vertex_input.attribute_count == 0;
 		}
 		if (same) {
-			if (!keep_verify) [[likely]] {
+			// A draw the global rule would have missed (and recorded: it then holds until a packet).
+			by_class = by_class && m_last_graphics_inputs.counted_serial != g_target_state_serial;
+			if (by_class) {
+				m_last_graphics_inputs.counted_serial = g_target_state_serial;
+				Common::DebugCounters::Add(Common::DebugCounters::Counter::ChainClassKeptPipeline);
+			}
+			if (!keep_verify && !ChainClass::Verifying()) [[likely]] {
 				Common::DebugCounters::Add(Common::DebugCounters::Counter::DrawChainPipeKept);
 				return *m_last_graphics_pipeline;
+			}
+			if (ChainClass::Verifying()) {
+				Common::DebugCounters::Add(Common::DebugCounters::Counter::DrawChainPipeKept);
 			}
 			kept = m_last_graphics_pipeline;
 		}
@@ -1579,12 +1807,31 @@ PipelineCache::Pipeline& PipelineCache::GetGraphicsPipeline(const CommandBuffer&
 	auto [iter, inserted] = m_graphics_pipelines.try_emplace(key);
 	auto& pipeline        = iter->second;
 	if (kept != nullptr && kept != &pipeline) [[unlikely]] {
-		EXIT("pipeline keep: the kept pipeline is not the one its key finds\n");
+		if (ChainClass::Verifying() && ChainClass::g_verify_sink != nullptr) {
+			// A test takes the report; the draw goes on with the pipeline found now.
+			ChainClass::g_verify_sink(ChainClass::PIPELINE,
+			                          PipelineKeyDifference(m_last_graphics_key, key).c_str());
+			kept = nullptr;
+		} else if (ChainClass::Verifying()) {
+			EXIT("chain-class verify: pipeline: the kept pipeline is not the one the key built now "
+			     "finds: %s; the global serial %s since it was kept; %s\n",
+			     PipelineKeyDifference(m_last_graphics_key, key).c_str(),
+			     m_last_graphics_inputs.state_serial == g_target_state_serial ? "has not moved"
+			                                                                  : "moved",
+			     ChainClass::DescribeForVerify(ChainClass::PIPELINE));
+		} else {
+			EXIT("pipeline keep: the kept pipeline is not the one its key finds\n");
+		}
+	}
+	if (kept != nullptr && ChainClass::Verifying()) [[unlikely]] {
+		ChainClass::NoteVerified(ChainClass::PIPELINE, by_class);
 	}
 	m_last_graphics_key      = key;
 	m_last_graphics_pipeline = &pipeline;
 	m_last_graphics_inputs   = {
 	      .state_serial      = g_target_state_serial,
+	      .class_serial      = ChainClass::g_pipeline,
+	      .counted_serial    = g_target_state_serial,
 	      .topology          = state.topology,
 	      .primitive_restart = state.primitive_restart_enable,
 	      .pixel_active      = ps_active,

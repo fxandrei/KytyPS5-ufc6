@@ -1,5 +1,7 @@
 #include "common/subsystems.h"
 
+#include "common/frameTrace.h"
+
 namespace Common {
 
 static Subsystems* g_active_subsystems = nullptr;
@@ -35,6 +37,8 @@ void Subsystems::EmergencyShutdown() {
 }
 
 void Subsystems::EmergencyShutdownActive() {
+	// quick_exit skips the frame trace's control thread: write its open window first.
+	FrameTrace::WriteOpenWindowForExit(FrameTrace::FlushExit);
 	if (g_active_subsystems != nullptr) {
 		g_active_subsystems->EmergencyShutdown();
 	}

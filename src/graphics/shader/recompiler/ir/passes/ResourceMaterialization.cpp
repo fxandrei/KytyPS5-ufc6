@@ -1,6 +1,7 @@
 #include "graphics/shader/recompiler/ir/passes/ResourceMaterialization.h"
 
 #include "common/abSwitch.h"
+#include "common/flipStats.h"
 #include "common/assert.h"
 #include "common/debugCounters.h"
 #include "kernel/memory.h"
@@ -1680,6 +1681,37 @@ static bool MaterializeWalked(const ResourcePlan& program, const SrtRuntime& obs
 
 const bool g_verify_prewalk = std::getenv("KYTY_VERIFY_PREWALK") != nullptr;
 
+// KYTY_FLIP_STATS, counting only: which words of a missed key differ from the stored one. A
+// source's record is nine DWORDs (eight descriptor words and the walker's `known` gate,
+// SrtWalker.h WalkedDescriptorStride): word 0 is the low address word of a buffer or texture
+// descriptor, word 1 holds the high address bits next to other fields. A miss that differs in
+// word 0 only (mat_miss_w0) changed nothing but an address; one that differs in words 0 and 1
+// only (mat_miss_w01) may have: the address-only misses lie between the two counts.
+static void NoteMemoKeyMiss(const ResourcePlan& program, const MaterializationMemo& memo,
+                            std::span<const uint8_t> key) {
+	namespace FS = Common::FlipStats;
+	FS::AddCp(FS::MatMissKey);
+	const size_t records = WalkedActiveOffset(program);
+	if (memo.key.size() != key.size() || records > key.size() ||
+	    std::memcmp(memo.key.data() + records, key.data() + records, key.size() - records) != 0) {
+		return; // another size, or the activity bytes differ
+	}
+	bool only_w0 = true;
+	for (size_t offset = 0; offset + sizeof(uint32_t) <= records; offset += sizeof(uint32_t)) {
+		if (std::memcmp(memo.key.data() + offset, key.data() + offset, sizeof(uint32_t)) != 0) {
+			const size_t word = (offset % WalkedDescriptorStride) / sizeof(uint32_t);
+			if (word > 1) {
+				return;
+			}
+			only_w0 &= word == 0;
+		}
+	}
+	FS::AddCp(FS::MatMissW01);
+	if (only_w0) {
+		FS::AddCp(FS::MatMissW0);
+	}
+}
+
 // AbSwitch SRT_PREWALK_MEMO: the inputs of the walk that just ran, if it may be reused (see
 // MaterializationMemo).
 static void RecordPrewalk(const ResourcePlan& program, const SrtRuntime& runtime,
@@ -1766,6 +1798,10 @@ bool MaterializeResources(const ResourcePlan& program, const SrtRuntime& runtime
                           MaterializationMemo* memo) {
 	for (auto& keys: program.selector_keys) keys.resolved = false;
 	if (!program.resource_tracking_complete) return false;
+	if (Common::FlipStats::CollectingOnCp()) [[unlikely]] {
+		Common::FlipStats::AddCp(Common::FlipStats::MatCalls);
+		if (memo == nullptr) Common::FlipStats::AddCp(Common::FlipStats::MatNoMemo);
+	}
 	const auto uses_workgroup_count = [](const DescriptorSource& source) {
 		return source.indirect_descriptor && source.indirect_descriptor->workgroup_axis != UINT32_MAX;
 	};
@@ -1874,7 +1910,10 @@ static bool MaterializeWalked(const ResourcePlan& program, const SrtRuntime& obs
 	// The uniform fill above and flattened_srt / specialization_reads / user_data are refreshed
 	// outside the memo, so a hit still uploads the current scalar SRT data.
 	if (memo != nullptr) {
+		// KYTY_FLIP_STATS, counting only: why the memo did not serve this call.
+		const bool flip_stats = Common::FlipStats::CollectingOnCp();
 		if (memo->cooldown > 0) {
+			if (flip_stats) [[unlikely]] Common::FlipStats::AddCp(Common::FlipStats::MatCooldown);
 			--memo->cooldown;
 			memo->valid  = false;
 			memo->reused = false;
@@ -1914,14 +1953,19 @@ static bool MaterializeWalked(const ResourcePlan& program, const SrtRuntime& obs
 						}
 						return true;
 					}
+					if (flip_stats) [[unlikely]] NoteMemoKeyMiss(program, *memo, key);
 					if (++memo->miss_streak >= MemoMissCooldownAfter) {
 						memo->miss_streak = 0;
 						memo->cooldown    = MemoCooldownRefreshes;
 						memo->key.clear();
 					}
+				} else if (flip_stats) [[unlikely]] {
+					Common::FlipStats::AddCp(Common::FlipStats::MatMissNoKey);
 				}
 				memo->valid  = false;
 				memo->reused = false;
+			} else if (flip_stats) [[unlikely]] {
+				Common::FlipStats::AddCp(Common::FlipStats::MatIneligible);
 			}
 		}
 	}

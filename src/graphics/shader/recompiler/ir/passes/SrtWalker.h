@@ -67,6 +67,11 @@ bool ValidateRuntimeValue(const ResourcePlan& program, Value value,
 // Uniform across a compute wave, including values derived from its workgroup ID.
 // This does not imply that the host can evaluate the value.
 bool ValidateWaveUniformValue(const ResourcePlan& program, Value value);
+// KYTY_SRT_WAIT_FIX as parsed: "off", "on", "verify", "verify-inject", "ab", or "ab-refused" (ab
+// asked for while its carrier bit was live or shared). The first call parses the variable, with
+// the AbSwitch mask of that moment, as the first guarded load of GPU-written bytes would. For
+// tests and diagnostics.
+[[nodiscard]] const char* SrtWaitFixState() noexcept;
 // Compiles the plan's x86 walker. Without values it walks the plan's resources; otherwise it
 // only evaluates the values, with every block reachable.
 void CompileSrtWalker(ResourcePlan& plan, std::span<const Value> values = {});
@@ -79,6 +84,22 @@ bool WalkedValue(const ResourcePlan& plan, Value value, uint32_t& result);
 bool WalkedDescriptor(const ResourcePlan& plan, uint32_t source, DescriptorValue& result);
 bool WalkedActive(const ResourcePlan& plan, uint32_t source);
 bool WalkedImageActive(const ResourcePlan& plan, uint32_t image);
+// KYTY_WALKER_BATCH: totals since the start (tests, and the line at exit). Compile time: walker
+// variants compiled with tables, their table runs, the reads in the tables, and the scalar SRT
+// reads of those variants that stayed code. Run time, counted without a lock: table reads whose
+// value was already evaluated, whose page was not the cached one, that went through the read
+// helper, and that had an address above 48 bits (the walk fails).
+struct SrtWalkerBatchTotals {
+	uint64_t walkers      = 0;
+	uint64_t runs         = 0;
+	uint64_t table_reads  = 0;
+	uint64_t code_reads   = 0;
+	uint64_t evaluated    = 0;
+	uint64_t page_misses  = 0;
+	uint64_t helper_reads = 0;
+	uint64_t unknown      = 0;
+};
+[[nodiscard]] SrtWalkerBatchTotals SrtWalkerBatchStats() noexcept;
 // Length of the guest load at rip if it belongs to the walker running on this thread, else 0.
 // The exception handler completes such a load from the backing, else as a zero read.
 uint32_t SrtWalkerLoadLength(uint64_t rip);

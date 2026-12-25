@@ -40,6 +40,8 @@
 namespace Libs::Graphics {
 
 static thread_local CommandScheduler* g_deferred_callback_scheduler = nullptr;
+// The operation RunOperation is running on this thread (CommandScheduler::CurrentOperation).
+static thread_local CommandScheduler::RunningOperation g_running_operation;
 
 namespace {
 
@@ -1001,6 +1003,10 @@ bool CommandScheduler::InDeferredOperation() noexcept {
 	return g_deferred_callback_scheduler != nullptr;
 }
 
+CommandScheduler::RunningOperation CommandScheduler::CurrentOperation() noexcept {
+	return g_running_operation;
+}
+
 CommandScheduler::CommandScheduler(RenderContext& context, GraphicContext& graphics)
     : m_master(graphics), m_context(context), m_graphics(graphics),
       m_command_pool(graphics, m_master), m_command(*this),
@@ -1185,7 +1191,7 @@ void CommandScheduler::PopPendingOperations() {
 			m_pending_operations.pop();
 		}
 		WaitPriorityOperations(operation.tick);
-		RunOperation(std::move(operation.callback));
+		RunOperation(std::move(operation.callback), {operation.tick, 0, 0, false});
 	}
 }
 
@@ -1197,6 +1203,10 @@ void CommandScheduler::DeferPriorityOperation(Common::UniqueFunction<void>&& ope
                                               uint64_t guest_vaddr, uint64_t guest_size) {
 	EXIT_IF(guest_size > UINT64_MAX - guest_vaddr);
 	QueueOperation(std::move(operation), true, guest_vaddr, guest_vaddr + guest_size);
+}
+
+void CommandScheduler::DeferHostPriorityOperation(Common::UniqueFunction<void>&& operation) {
+	QueueOperation(std::move(operation), true, HostOnlyRange, HostOnlyRange);
 }
 
 void CommandScheduler::QueueOperation(Common::UniqueFunction<void>&& operation, bool priority,
@@ -1231,20 +1241,23 @@ bool CommandScheduler::HasPendingPriorityOperations() {
 }
 
 uint64_t CommandScheduler::NewestGuestPublicationTick(uint64_t vaddr, uint64_t size) {
-	return NewestPriorityTick(vaddr, size, false);
+	return NewestPriorityTick(vaddr, size, false, false);
 }
 
-uint64_t CommandScheduler::NewestUnmapPriorityTick(uint64_t vaddr, uint64_t size) {
-	return NewestPriorityTick(vaddr, size, true);
+uint64_t CommandScheduler::NewestUnmapPriorityTick(uint64_t vaddr, uint64_t size, bool host_only) {
+	return NewestPriorityTick(vaddr, size, true, host_only);
 }
 
 uint64_t CommandScheduler::NewestPriorityTick(uint64_t vaddr, uint64_t size,
-                                              bool include_untagged) {
+                                              bool include_untagged, bool include_host_only) {
 	const uint64_t   end = size > UINT64_MAX - vaddr ? UINT64_MAX : vaddr + size;
 	uint64_t         tick = 0;
 	std::lock_guard  lock(m_operation_mutex);
 	const auto relevant = [&](uint64_t begin, uint64_t finish) {
-		return begin == finish ? include_untagged : begin < end && vaddr < finish;
+		if (begin == finish) {
+			return include_untagged && (include_host_only || begin != HostOnlyRange);
+		}
+		return begin < end && vaddr < finish;
 	};
 	if (m_priority_active_tick != 0 && relevant(m_priority_active_begin, m_priority_active_end)) {
 		tick = m_priority_active_tick;
@@ -1290,7 +1303,8 @@ void CommandScheduler::PriorityOperationsThread(std::stop_token stop) {
 		}
 		m_master.Wait(operation.tick);
 		if (!stop.stop_requested()) {
-			RunOperation(std::move(operation.callback));
+			RunOperation(std::move(operation.callback),
+			             {operation.tick, operation.guest_begin, operation.guest_end, true});
 		}
 		{
 			std::lock_guard lock(m_operation_mutex);
@@ -1321,10 +1335,14 @@ void CommandScheduler::WaitPriorityOperations(uint64_t tick) {
 	});
 }
 
-void CommandScheduler::RunOperation(Common::UniqueFunction<void>&& operation) {
+void CommandScheduler::RunOperation(Common::UniqueFunction<void>&& operation,
+                                    const RunningOperation&        identity) {
 	auto* previous                = g_deferred_callback_scheduler;
+	const auto previous_identity  = g_running_operation;
 	g_deferred_callback_scheduler = this;
+	g_running_operation           = identity;
 	operation();
+	g_running_operation           = previous_identity;
 	g_deferred_callback_scheduler = previous;
 }
 

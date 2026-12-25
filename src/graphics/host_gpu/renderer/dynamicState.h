@@ -105,6 +105,7 @@ struct DynamicState {
 		bound_compute_pipeline  = nullptr;
 		recorded_module         = nullptr;
 		recorded_serial         = 0;
+		recorded_class_serial   = 0;
 		recorded_rendering      = 0;
 	}
 
@@ -120,6 +121,8 @@ struct DynamicState {
 	// draw of a new command buffer always records.
 	const ShaderModule* recorded_module    = nullptr;
 	uint64_t            recorded_serial    = 0;
+	// KYTY_CHAIN_CLASS: the dynamic-state serial then (chainClass.h); 0 never matches.
+	uint64_t            recorded_class_serial = 0;
 	uint64_t            recorded_rendering = 0;
 
 	void SetViewports(std::span<const vk::Viewport> viewports_) {

@@ -3,9 +3,11 @@
 #include "common/abSwitch.h"
 #include "common/assert.h"
 #include "common/common.h"
+#include "common/coverageTrace.h"
 #include "common/debugCounters.h"
 #include "common/emulatorConfig.h"
 #include "common/file.h"
+#include "common/flipStats.h"
 #include "common/logging/log.h"
 #include "common/profiler.h"
 #include "common/stringUtils.h"
@@ -15,6 +17,7 @@
 #include "graphics/guest_gpu/hardwareContext.h"
 #include "graphics/guest_gpu/tile.h"
 #include "graphics/host_gpu/graphicContext.h"
+#include "graphics/host_gpu/renderer/chainClass.h"
 #include "graphics/host_gpu/renderer/colorRenderTarget.h"
 #include "graphics/host_gpu/renderer/debug.h"
 #include "graphics/host_gpu/renderer/depthRenderTarget.h"
@@ -23,6 +26,7 @@
 #include "graphics/host_gpu/renderer/pipeline/shaderResourceBarrier.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
+#include "graphics/host_gpu/renderer/shadowRate.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 #include "graphics/shader/recompiler/BufferFormat.h"
 #include "graphics/shader/recompiler/ir/ShaderIR.h"
@@ -51,6 +55,12 @@
 #include <string>
 #include <unordered_map>
 #include <vector>
+
+#ifdef _MSC_VER
+#include <intrin.h>
+#else
+#include <x86intrin.h>
+#endif
 
 namespace Libs::Graphics {
 
@@ -471,6 +481,146 @@ static void UpdateGraphicsDynamicState(const CommandBuffer& buffer, DynamicState
 	}
 }
 
+// KYTY_TRACE_COVERAGE (common/coverageTrace.h): one attachment as
+// "<addr> <format> guest=WxH host=WxH".
+static std::string CoverageAttachment(TextureCache& cache, ImageId id, uint64_t address,
+                                      vk::Format format, vk::Extent2D guest, uint32_t level) {
+	const auto& host = cache.GetImage(id).info;
+	return fmt::format("{:#x} {} guest={}x{} host={}x{}", address, vk::to_string(format),
+	                   guest.width, guest.height, std::max(host.extent.width >> level, 1u),
+	                   std::max(host.extent.height >> level, 1u));
+}
+
+// KYTY_TRACE_COVERAGE: a draw over a wide color target whose viewport or scissor (the values just
+// committed) ends left of 0.98 * the render width while covering >= 0.98 of its height.
+static void TraceDrawCoverage(const CommandBuffer& buffer, TextureCache& cache,
+                              const RenderColorInfo* colors, uint32_t color_count,
+                              const RenderState& rendering, const DynamicState& dynamic_state,
+                              uint64_t vs_hash, uint64_t ps_hash) {
+	namespace CT = Common::CoverageTrace;
+	uint32_t color_width = 0;
+	for (uint32_t i = 0; i < color_count; i++) {
+		color_width = std::max(color_width, colors[i].Extent().width);
+	}
+	if (color_width < 1280u || dynamic_state.num_viewports == 0 || !CT::InWindowSlow()) {
+		return;
+	}
+	const double width  = rendering.width;
+	const double height = rendering.height;
+	// The widest active slot decides (a cut must hold for every viewport the draw can use).
+	double vp_right = 0.0, sc_right = 0.0, vp_cover = 0.0, sc_cover = 0.0;
+	for (uint32_t i = 0; i < dynamic_state.num_viewports; i++) {
+		const auto& vp = dynamic_state.viewports[i];
+		const auto& sc = dynamic_state.scissors[i];
+		if (sc.extent.width == 0 || sc.extent.height == 0) {
+			continue;
+		}
+		const double vp_top    = std::min(vp.y, vp.y + vp.height);
+		const double vp_bottom = std::max(vp.y, vp.y + vp.height);
+		vp_right = std::max(vp_right, static_cast<double>(std::max(vp.x, vp.x + vp.width)));
+		sc_right = std::max(sc_right, static_cast<double>(sc.offset.x) + sc.extent.width);
+		vp_cover = std::max(vp_cover, std::min(vp_bottom, height) - std::max(vp_top, 0.0));
+		sc_cover = std::max(sc_cover, std::min(static_cast<double>(sc.offset.y) + sc.extent.height,
+		                                       height) -
+		                                  std::max(static_cast<double>(sc.offset.y), 0.0));
+	}
+	const bool narrow = vp_right < 0.98 * width || sc_right < 0.98 * width;
+	if (!narrow || vp_cover < 0.98 * height || sc_cover < 0.98 * height) {
+		return;
+	}
+	const auto& vp0 = dynamic_state.viewports[0];
+	const auto& sc0 = dynamic_state.scissors[0];
+	uint64_t    key = CT::Mix(CT::Mix(vs_hash, ps_hash), rendering.width | uint64_t {rendering.height} << 32u);
+	key = CT::Mix(key, uint64_t {static_cast<uint32_t>(sc0.offset.x)} | uint64_t {sc0.extent.width} << 32u);
+	key = CT::Mix(key, std::bit_cast<uint32_t>(vp0.x) | uint64_t {std::bit_cast<uint32_t>(vp0.width)} << 32u);
+	for (uint32_t i = 0; i < color_count; i++) {
+		key = CT::Mix(key, colors[i].desc.info.data.address);
+	}
+	double now = 0.0;
+	if (!CT::Admit(CT::Site::Draw, key | 1u, &now)) {
+		return;
+	}
+	const auto& ctx = buffer.GetRegisters();
+	const auto& sv  = ctx.GetScreenViewport();
+	const auto& g0  = sv.viewports[0];
+	std::string line = fmt::format(
+	    "rt={}x{} vp=[{:.1f},{:.1f} {:.1f}x{:.1f}] sc=[{},{} {}x{}] nvp={} vp_right={:.1f} "
+	    "sc_right={:.0f} ({:.3f} of rt) vs={:016x} ps={:016x} vte={:#x} xscale={:.2f} "
+	    "xoffset={:.2f} win_off={},{} hw_off={},{} vtx_win_off={} clip_disable={} "
+	    "clip_rect_rule={:#x} generic_sc=[{},{},{},{}]{} window_sc=[{},{},{},{}]{} "
+	    "screen_sc=[{},{},{},{}] vp_sc0=[{},{},{},{}]{} vport_sc_en={}",
+	    rendering.width, rendering.height, vp0.x, vp0.y, vp0.width, vp0.height, sc0.offset.x,
+	    sc0.offset.y, sc0.extent.width, sc0.extent.height, dynamic_state.num_viewports, vp_right,
+	    sc_right, std::min(vp_right, sc_right) / width, vs_hash, ps_hash, sv.transform_control,
+	    g0.xscale, g0.xoffset, sv.window_offset_x, sv.window_offset_y, sv.hw_offset_x,
+	    sv.hw_offset_y, ctx.GetModeControl().vtx_window_offset_enable ? 1 : 0,
+	    ctx.GetClipControl().clip_disable ? 1 : 0, sv.clip_rect_rule, sv.generic_scissor_left,
+	    sv.generic_scissor_top, sv.generic_scissor_right, sv.generic_scissor_bottom,
+	    sv.generic_scissor_window_offset_enable ? "+off" : "", sv.window_scissor_left,
+	    sv.window_scissor_top, sv.window_scissor_right, sv.window_scissor_bottom,
+	    sv.window_scissor_window_offset_enable ? "+off" : "", sv.screen_scissor_left,
+	    sv.screen_scissor_top, sv.screen_scissor_right, sv.screen_scissor_bottom,
+	    g0.viewport_scissor_left, g0.viewport_scissor_top, g0.viewport_scissor_right,
+	    g0.viewport_scissor_bottom, g0.viewport_scissor_window_offset_enable ? "+off" : "",
+	    ctx.GetScanModeControl().vport_scissor_enable ? 1 : 0);
+	for (uint32_t i = 0; i < color_count; i++) {
+		line += fmt::format(" color{}=[{}]", colors[i].target_slot,
+		                    CoverageAttachment(cache, colors[i].image_id,
+		                                       colors[i].desc.info.data.address,
+		                                       colors[i].desc.view_info.format, colors[i].Extent(),
+		                                       colors[i].desc.view_info.base_level));
+	}
+	CT::Print(CT::Site::Draw, now, line);
+}
+
+// KYTY_TRACE_COVERAGE: attachments of different extents; the render area is their minimum.
+static void TraceRenderArea(TextureCache& cache, const RenderColorInfo* colors,
+                            uint32_t color_count, const RenderDepthInfo& depth,
+                            const RenderState& state) {
+	namespace CT = Common::CoverageTrace;
+	const uint32_t count = color_count + (depth.image_id ? 1u : 0u);
+	if (count < 2) {
+		return;
+	}
+	const vk::Extent2D first = color_count > 0 ? colors[0].Extent()
+	                                           : vk::Extent2D {depth.desc.info.extent.width,
+	                                                           depth.desc.info.extent.height};
+	bool     differ = false;
+	uint64_t key    = 0;
+	for (uint32_t i = 0; i < color_count; i++) {
+		const auto extent = colors[i].Extent();
+		differ |= extent != first;
+		key = CT::Mix(key, colors[i].desc.info.data.address ^ (uint64_t {extent.width} << 48u));
+	}
+	if (depth.image_id) {
+		const vk::Extent2D extent {depth.desc.info.extent.width, depth.desc.info.extent.height};
+		differ |= extent != first;
+		key = CT::Mix(key, depth.desc.info.data.address ^ (uint64_t {extent.width} << 48u));
+	}
+	double now = 0.0;
+	if (!differ || !CT::InWindowSlow() || !CT::Admit(CT::Site::RenderArea, key | 1u, &now)) {
+		return;
+	}
+	std::string line = fmt::format("area={}x{}", state.width, state.height);
+	for (uint32_t i = 0; i < color_count; i++) {
+		line += fmt::format(" color{}=[{} mip={}]", colors[i].target_slot,
+		                    CoverageAttachment(cache, colors[i].image_id,
+		                                       colors[i].desc.info.data.address,
+		                                       colors[i].desc.view_info.format, colors[i].Extent(),
+		                                       colors[i].desc.view_info.base_level),
+		                    colors[i].guest_mip_level);
+	}
+	if (depth.image_id) {
+		line += fmt::format(
+		    " depth=[{}]",
+		    CoverageAttachment(cache, depth.image_id, depth.desc.info.data.address,
+		                       depth.desc.view_info.format,
+		                       {depth.desc.info.extent.width, depth.desc.info.extent.height},
+		                       depth.desc.view_info.base_level));
+	}
+	CT::Print(CT::Site::RenderArea, now, line);
+}
+
 // KYTY_VERIFY_DYNAMIC_KEEP=1: a draw that keeps the recorded dynamic state records it anyway, and
 // exits if that would have changed anything.
 static bool VerifyDynamicKeep() {
@@ -478,28 +628,113 @@ static bool VerifyDynamicKeep() {
 	return enabled;
 }
 
+// The values a draw records, in groups: the name of the first group that differs, or null.
+static const char* DynamicStateDifference(const DynamicState& a, const DynamicState& b) {
+	if (a.num_viewports != b.num_viewports || a.viewports != b.viewports) {
+		return "viewports";
+	}
+	if (a.num_scissors != b.num_scissors || a.scissors != b.scissors) {
+		return "scissors";
+	}
+	if (a.depth_test_enabled != b.depth_test_enabled ||
+	    a.depth_write_enabled != b.depth_write_enabled || a.depth_compare_op != b.depth_compare_op) {
+		return "depth test";
+	}
+	if (a.depth_bounds_test_enabled != b.depth_bounds_test_enabled ||
+	    a.depth_bounds_min != b.depth_bounds_min || a.depth_bounds_max != b.depth_bounds_max) {
+		return "depth bounds";
+	}
+	if (a.depth_bias_enabled != b.depth_bias_enabled ||
+	    a.depth_bias_constant != b.depth_bias_constant || a.depth_bias_clamp != b.depth_bias_clamp ||
+	    a.depth_bias_slope != b.depth_bias_slope) {
+		return "depth bias";
+	}
+	if (a.stencil_test_enabled != b.stencil_test_enabled ||
+	    a.stencil_front_ops != b.stencil_front_ops || a.stencil_back_ops != b.stencil_back_ops ||
+	    a.stencil_front_reference != b.stencil_front_reference ||
+	    a.stencil_back_reference != b.stencil_back_reference ||
+	    a.stencil_front_write_mask != b.stencil_front_write_mask ||
+	    a.stencil_back_write_mask != b.stencil_back_write_mask ||
+	    a.stencil_front_compare_mask != b.stencil_front_compare_mask ||
+	    a.stencil_back_compare_mask != b.stencil_back_compare_mask) {
+		return "stencil";
+	}
+	if (a.cull_mode != b.cull_mode || a.front_face != b.front_face) {
+		return "cull mode or front face";
+	}
+	if (a.blend_constants != b.blend_constants) {
+		return "blend constants";
+	}
+	if (a.line_width != b.line_width) {
+		return "line width";
+	}
+	if (a.feedback_loop_aspects != b.feedback_loop_aspects) {
+		return "feedback loop aspects";
+	}
+	return nullptr;
+}
+
 static bool SameDynamicState(const DynamicState& a, const DynamicState& b) {
-	return a.num_viewports == b.num_viewports && a.viewports == b.viewports &&
-	       a.num_scissors == b.num_scissors && a.scissors == b.scissors &&
-	       a.depth_test_enabled == b.depth_test_enabled &&
-	       a.depth_write_enabled == b.depth_write_enabled &&
-	       a.depth_compare_op == b.depth_compare_op &&
-	       a.depth_bounds_test_enabled == b.depth_bounds_test_enabled &&
-	       a.depth_bounds_min == b.depth_bounds_min && a.depth_bounds_max == b.depth_bounds_max &&
-	       a.depth_bias_enabled == b.depth_bias_enabled &&
-	       a.depth_bias_constant == b.depth_bias_constant &&
-	       a.depth_bias_clamp == b.depth_bias_clamp && a.depth_bias_slope == b.depth_bias_slope &&
-	       a.stencil_test_enabled == b.stencil_test_enabled &&
-	       a.stencil_front_ops == b.stencil_front_ops && a.stencil_back_ops == b.stencil_back_ops &&
-	       a.stencil_front_reference == b.stencil_front_reference &&
-	       a.stencil_back_reference == b.stencil_back_reference &&
-	       a.stencil_front_write_mask == b.stencil_front_write_mask &&
-	       a.stencil_back_write_mask == b.stencil_back_write_mask &&
-	       a.stencil_front_compare_mask == b.stencil_front_compare_mask &&
-	       a.stencil_back_compare_mask == b.stencil_back_compare_mask &&
-	       a.cull_mode == b.cull_mode && a.front_face == b.front_face &&
-	       a.blend_constants == b.blend_constants && a.line_width == b.line_width &&
-	       a.feedback_loop_aspects == b.feedback_loop_aspects;
+	return DynamicStateDifference(a, b) == nullptr;
+}
+
+// KYTY_CHAIN_CLASS=verify: the difference with its values, for the exit message.
+static std::string DescribeDynamicStateDifference(const DynamicState& kept,
+                                                  const DynamicState& fresh) {
+	const std::string_view group = DynamicStateDifference(kept, fresh);
+	if (group == "scissors") {
+		for (uint32_t i = 0; i < kept.scissors.size(); i++) {
+			const auto& a = kept.scissors[i];
+			const auto& b = fresh.scissors[i];
+			if (a != b) {
+				return fmt::format("scissor {}: kept ({},{} {}x{}) fresh ({},{} {}x{}); count kept {} "
+				                   "fresh {}",
+				                   i, a.offset.x, a.offset.y, a.extent.width, a.extent.height, b.offset.x,
+				                   b.offset.y, b.extent.width, b.extent.height, kept.num_scissors,
+				                   fresh.num_scissors);
+			}
+		}
+	}
+	if (group == "viewports") {
+		for (uint32_t i = 0; i < kept.viewports.size(); i++) {
+			const auto& a = kept.viewports[i];
+			const auto& b = fresh.viewports[i];
+			if (a != b) {
+				return fmt::format("viewport {}: kept ({},{} {}x{} z {}..{}) fresh ({},{} {}x{} z {}..{}); "
+				                   "count kept {} fresh {}",
+				                   i, a.x, a.y, a.width, a.height, a.minDepth, a.maxDepth, b.x, b.y, b.width,
+				                   b.height, b.minDepth, b.maxDepth, kept.num_viewports,
+				                   fresh.num_viewports);
+			}
+		}
+	}
+	if (group == "cull mode or front face") {
+		return fmt::format("cull mode kept {} fresh {}, front face kept {} fresh {}",
+		                   vk::to_string(kept.cull_mode), vk::to_string(fresh.cull_mode),
+		                   vk::to_string(kept.front_face), vk::to_string(fresh.front_face));
+	}
+	if (group == "blend constants") {
+		return fmt::format("blend constants kept ({},{},{},{}) fresh ({},{},{},{})",
+		                   kept.blend_constants[0], kept.blend_constants[1], kept.blend_constants[2],
+		                   kept.blend_constants[3], fresh.blend_constants[0], fresh.blend_constants[1],
+		                   fresh.blend_constants[2], fresh.blend_constants[3]);
+	}
+	if (group == "depth bounds") {
+		return fmt::format("depth bounds kept {} {}..{} fresh {} {}..{}",
+		                   kept.depth_bounds_test_enabled, kept.depth_bounds_min,
+		                   kept.depth_bounds_max, fresh.depth_bounds_test_enabled,
+		                   fresh.depth_bounds_min, fresh.depth_bounds_max);
+	}
+	if (group == "depth bias") {
+		return fmt::format("depth bias kept {} {}/{}/{} fresh {} {}/{}/{}", kept.depth_bias_enabled,
+		                   kept.depth_bias_constant, kept.depth_bias_clamp, kept.depth_bias_slope,
+		                   fresh.depth_bias_enabled, fresh.depth_bias_constant,
+		                   fresh.depth_bias_clamp, fresh.depth_bias_slope);
+	}
+	if (group == "line width") {
+		return fmt::format("line width kept {} fresh {}", kept.line_width, fresh.line_width);
+	}
+	return fmt::format("{} (these follow the targets, not a register of the dynamic class)", group);
 }
 
 static bool DrawHasValidVertexShader(const HW::Shader& sh_ctx) {
@@ -565,7 +800,12 @@ RenderState RenderExecutor::AcquireRenderTargets(CommandBuffer& buffer, RenderCo
 		    metadata.kind == ImageMetadataKind::Htile &&
 		    cache.IsMetaCleared(metadata.range.address, depth.desc.view_info.base_layer);
 		depth.load_clear_aspects = {};
-		if (depth.depth_clear_enable || (meta_clear && (aspects & vk::ImageAspectFlagBits::eDepth)))
+		// KYTY_SHADOW_RATE: the title's whole clear of its shadow atlas spares the views that keep
+		// their content in this frame; rectangle clears after BeginRendering cover the rest.
+		const bool rect_clear = meta_clear && ShadowRate::Active() &&
+		                        ShadowRate::TakeWholeClear(depth, cache.GetImage(depth.image_id));
+		if (depth.depth_clear_enable ||
+		    (meta_clear && !rect_clear && (aspects & vk::ImageAspectFlagBits::eDepth)))
 			depth.load_clear_aspects |= vk::ImageAspectFlagBits::eDepth;
 		// Apply pending clears to compressed stencil as well as depth.
 		if (depth.stencil_clear_enable || (meta_clear && metadata.stencil_compressed))
@@ -675,6 +915,9 @@ RenderState RenderExecutor::AcquireRenderTargets(CommandBuffer& buffer, RenderCo
 	}
 	if (depth.image_id) {
 		clamp_to_attachment("depth", depth.image_id, depth.desc.view_info.base_level);
+	}
+	if (Common::CoverageTrace::Enabled()) [[unlikely]] {
+		TraceRenderArea(cache, colors, color_count, depth, state);
 	}
 	return state;
 }
@@ -1279,6 +1522,12 @@ struct TargetMemo {
 	const CommandBuffer*                                      buffer               = nullptr;
 	uint64_t                                                  rendering_serial     = 0;
 	uint64_t                                                  state_serial         = 0;
+	uint64_t                                                  class_serial         = 0;
+	// KYTY_CHAIN_CLASS counters: the global serial at which the global rule would last have
+	// recorded these targets (it records at every draw it misses), and whether the last take was
+	// one it would have missed.
+	uint64_t                                                  counted_serial       = 0;
+	bool                                                      taken_by_class       = false;
 	uint64_t                                                  structure_generation = 0;
 	uint32_t                                                  mrt_mask             = 0;
 	uint32_t                                                  slice_offset         = 0;
@@ -1307,9 +1556,35 @@ bool RenderExecutor::TakeTargetMemo(CommandBuffer& buffer, DrawRenderState& stat
 		Common::DebugCounters::Add(Common::DebugCounters::Counter::TargetMemoStateMiss);
 		return false;
 	}
-	if (memo.state_serial != g_target_state_serial) {
+	// KYTY_CHAIN_CLASS: by the targets' own serial, which only their registers move.
+	bool by_class = false;
+	if (!ChainClass::Holds({memo.state_serial, memo.class_serial}, g_target_state_serial,
+	                       ChainClass::g_targets, &by_class)) {
 		Common::DebugCounters::Add(Common::DebugCounters::Counter::TargetMemoSerialMiss);
 		Common::DebugCounters::Add(Common::DebugCounters::Counter::TargetMemoStateMiss);
+		// KYTY_FLIP_STATS, counting only (nothing is taken and the result stays false): would
+		// every later test of this function have passed? Such a draw is what a finer serial can
+		// recover at most; a serial miss that fails a later test as well is lost anyway.
+		if (Common::FlipStats::CollectingOnCp()) [[unlikely]] {
+			auto&      images = m_context.GetTextureCache();
+			const auto usable = [&](const auto& image_id) {
+				const auto& image = images.m_slot_images[image_id];
+				return image.registered && !image.binding.needs_rebind;
+			};
+			bool rest = buffer.IsRendering() && memo.rendering_serial == buffer.RenderingSerial() &&
+			            memo.mrt_mask == state.mrt_mask && memo.slice_offset == state.slice_offset &&
+			            memo.ps_active == state.ps_active &&
+			            memo.structure_generation == images.StructureGeneration();
+			for (uint32_t i = 0; rest && i < memo.color_count; i++) {
+				rest = static_cast<bool>(memo.colors[i].image_id) && usable(memo.colors[i].image_id);
+			}
+			if (rest && memo.depth.image_id) {
+				rest = usable(memo.depth.image_id);
+			}
+			if (rest) {
+				Common::FlipStats::NoteSerialMissRestOk();
+			}
+		}
 		return false;
 	}
 	if (!buffer.IsRendering() || memo.rendering_serial != buffer.RenderingSerial()) {
@@ -1346,7 +1621,23 @@ bool RenderExecutor::TakeTargetMemo(CommandBuffer& buffer, DrawRenderState& stat
 			return false;
 		}
 	}
-	// As resolving and acquiring leave the targets for the rest of the draw.
+	ApplyTargetMemo();
+	state.target_memo = true;
+	Common::DebugCounters::Add(Common::DebugCounters::Counter::DrawChainTaken);
+	// A draw the global rule would have missed, and after which it would hold again until the
+	// next packet.
+	g_target_memo.taken_by_class = by_class && memo.counted_serial != g_target_state_serial;
+	if (g_target_memo.taken_by_class) {
+		g_target_memo.counted_serial = g_target_state_serial;
+		Common::DebugCounters::Add(Common::DebugCounters::Counter::ChainClassKeptTargets);
+	}
+	return true;
+}
+
+// As resolving and acquiring leave the targets for the rest of the draw.
+void RenderExecutor::ApplyTargetMemo() {
+	const auto& memo  = g_target_memo;
+	auto&       cache = m_context.GetTextureCache();
 	for (uint32_t i = 0; i < memo.color_count; i++) {
 		m_targets.colors[i]             = memo.colors[i];
 		auto& image                     = cache.GetImage(memo.colors[i].image_id);
@@ -1366,9 +1657,6 @@ bool RenderExecutor::TakeTargetMemo(CommandBuffer& buffer, DrawRenderState& stat
 		                                  vk::AccessFlagBits2::eDepthStencilAttachmentWrite;
 		BindRenderTarget(memo.depth.image_id);
 	}
-	state.target_memo = true;
-	Common::DebugCounters::Add(Common::DebugCounters::Counter::DrawChainTaken);
-	return true;
 }
 
 // Whether the draw that took the memo binds one of its targets as a texture or storage image.
@@ -1410,6 +1698,9 @@ void RenderExecutor::KeepTargetMemo(CommandBuffer& buffer, const DrawRenderState
 	memo.buffer               = &buffer;
 	memo.rendering_serial     = buffer.RenderingSerial();
 	memo.state_serial         = g_target_state_serial;
+	memo.class_serial         = ChainClass::g_targets;
+	memo.counted_serial       = g_target_state_serial;
+	memo.taken_by_class       = false;
 	memo.structure_generation = cache.StructureGeneration();
 	memo.mrt_mask             = state.mrt_mask;
 	memo.slice_offset         = state.slice_offset;
@@ -1551,40 +1842,10 @@ void RenderExecutor::PrepareProgramsInline(CommandBuffer& buffer, DrawRenderStat
 	}
 }
 
-bool RenderExecutor::PrepareDrawRenderState(CommandBuffer& buffer, const DrawCallInfo& draw,
-                                            DrawRenderState& state) {
-	// KYTY_SKIP_DRAW_* (measurement only): drop the draw before its programs are looked up.
-	if (DrawPassStats::Active() && DrawPassStats::SkipBeforePrograms(buffer)) [[unlikely]] {
-		return false;
-	}
-	m_context.GetImageHeap().BeginDraw();
-	if (g_draw_prep_inline) [[unlikely]] {
-		PrepareProgramsInline(buffer, state);
-	} else {
-		m_context.GetPipelineCache().GetGraphicsPrograms(buffer, state);
-	}
-	// Vertex programs beyond the host mesh limits or with unsupported call targets are not
-	// compiled.
-	if (state.vertex_info[0].stage.module == nullptr) {
-		return false;
-	}
-	// An empty screen scissor rasterizes nothing in any viewport, so only vertex-stage buffer
-	// writes would remain (PPSA02110 ends mip reductions with a 0x0 pass past the last level).
-	const auto& vp = buffer.GetRegisters().GetScreenViewport();
-	if ((vp.screen_scissor_right <= vp.screen_scissor_left ||
-	     vp.screen_scissor_bottom <= vp.screen_scissor_top) &&
-	    std::ranges::none_of(state.VertexStages(), HasShaderBufferWrites,
-	                         &ShaderVertexInputInfo::stage)) {
-		return false;
-	}
-	auto& targets = m_targets;
-	targets.color_count = 0;
-	targets.depth = {};
-	// Raw render-target view registers carry the complete slice selection.
-	state.slice_offset = 0;
-	if (TakeTargetMemo(buffer, state)) {
-		return true;
-	}
+// The draw's targets from the registers: the color slots its pixel program writes, and the depth
+// target.
+void RenderExecutor::ResolveDrawTargets(CommandBuffer& buffer, const DrawRenderState& state,
+                                        DrawTargets& targets) {
 	for (uint32_t slot = 0; slot < RENDER_COLOR_ATTACHMENTS_MAX; slot++) {
 		if ((state.mrt_mask & (1u << slot)) != 0) {
 			ResolveRenderColorTarget(buffer, targets.colors[targets.color_count], slot);
@@ -1617,6 +1878,238 @@ bool RenderExecutor::PrepareDrawRenderState(CommandBuffer& buffer, const DrawCal
 			    "Warning: dropping attachments whose sample count differs from the raster.\n");
 		}
 	}
+}
+
+// KYTY_CHAIN_CLASS=verify: the first member in which two target descriptions differ, or nothing.
+// The structured bindings name every member of the description, of the image information and of
+// its metadata: a member added later does not compile here until it is compared or left out.
+// Left out, each for its reason:
+//  - the resolve stamp: the lookup's own bookkeeping (epoch, draw window, tick), which differs
+//    between two lookups of one image by design;
+//  - for the depth target (`acquired_clear_word`), the HTile clear word: resolving leaves it
+//    zero and AcquireRenderTargets stores the depth clear value there, so the kept description
+//    has it and the one resolved now has not. The caller compares it with the clear value.
+static const char* DescriptionDifference(const TextureCache::ImageDesc& kept,
+                                         const TextureCache::ImageDesc& fresh,
+                                         bool                           acquired_clear_word) {
+	[[maybe_unused]] const auto& [a_info, a_view, a_type, a_heap, a_stamp] = kept;
+	[[maybe_unused]] const auto& [b_info, b_view, b_type, b_heap, b_stamp] = fresh;
+	const auto& [a_data, a_stencil, a_meta, a_initial_clear, a_format, a_guest_format, a_image_type,
+	             a_extent, a_resources, a_pitch, a_block_bytes, a_samples, a_tile_mode, a_bgra16,
+	             a_mips, a_tiling, a_slice_stride, a_tail_level] = a_info;
+	const auto& [b_data, b_stencil, b_meta, b_initial_clear, b_format, b_guest_format, b_image_type,
+	             b_extent, b_resources, b_pitch, b_block_bytes, b_samples, b_tile_mode, b_bgra16,
+	             b_mips, b_tiling, b_slice_stride, b_tail_level] = b_info;
+	const auto& [a_meta_range, a_meta_kind, a_clear_word, a_compression, a_stencil_compressed,
+	             a_clear_register, a_dcc_alpha_msb] = a_meta;
+	const auto& [b_meta_range, b_meta_kind, b_clear_word, b_compression, b_stencil_compressed,
+	             b_clear_register, b_dcc_alpha_msb] = b_meta;
+	const auto& [a_block, a_texel_width, a_texel_height] = a_tiling;
+	const auto& [b_block, b_texel_width, b_texel_height] = b_tiling;
+	const auto& [a_family, a_element_bytes, a_block_size, a_block_width, a_block_height,
+	             a_block_depth] = a_block;
+	const auto& [b_family, b_element_bytes, b_block_size, b_block_width, b_block_height,
+	             b_block_depth] = b_block;
+	return !(a_view == b_view)                                  ? "view"
+	       : a_format != b_format                               ? "format"
+	       : a_samples != b_samples                             ? "sample count"
+	       : a_extent != b_extent                               ? "extent"
+	       : a_data.address != b_data.address                   ? "address"
+	       : a_data.size != b_data.size                         ? "size"
+	       : a_type != b_type                                   ? "binding type"
+	       : a_heap != b_heap                                   ? "image heap flag"
+	       : a_stencil != b_stencil                             ? "stencil range"
+	       : a_meta_kind != b_meta_kind                         ? "metadata kind"
+	       : a_meta_range != b_meta_range                       ? "metadata range"
+	       : (!acquired_clear_word && a_clear_word != b_clear_word) ? "metadata clear word"
+	       : a_compression != b_compression                     ? "metadata compression"
+	       : a_stencil_compressed != b_stencil_compressed       ? "HTile stencil compression"
+	       : a_clear_register != b_clear_register               ? "metadata clear register flag"
+	       : a_dcc_alpha_msb != b_dcc_alpha_msb                 ? "DCC alpha position"
+	       : a_initial_clear != b_initial_clear                 ? "HTile initial clear flag"
+	       : a_guest_format != b_guest_format                   ? "guest format"
+	       : a_image_type != b_image_type                       ? "image type"
+	       : a_resources != b_resources                         ? "levels or layers"
+	       : a_pitch != b_pitch                                 ? "pitch"
+	       : a_block_bytes != b_block_bytes                     ? "bytes per block"
+	       : a_tile_mode != b_tile_mode                         ? "tile mode"
+	       : a_bgra16 != b_bgra16                               ? "BGRA16 flag"
+	       : a_mips != b_mips                                   ? "mip layout"
+	       : a_family != b_family                               ? "tile block family"
+	       : a_element_bytes != b_element_bytes                 ? "tile element bytes"
+	       : a_block_size != b_block_size                       ? "tile block size"
+	       : a_block_width != b_block_width                     ? "tile block width"
+	       : a_block_height != b_block_height                   ? "tile block height"
+	       : a_block_depth != b_block_depth                     ? "tile block depth"
+	       : a_texel_width != b_texel_width                     ? "tile texel width"
+	       : a_texel_height != b_texel_height                   ? "tile texel height"
+	       : a_slice_stride != b_slice_stride                   ? "tiled slice stride"
+	       : a_tail_level != b_tail_level                       ? "first tail level"
+	                                                            : nullptr;
+}
+
+// KYTY_CHAIN_CLASS=verify: the first difference between the targets a draw took from the memo and
+// the targets its registers resolve to, or nothing. It compares everything resolving decides
+// (DescriptionDifference names the two members left out), not what AcquireRenderTargets adds
+// afterwards: the load clears (ExecutePreparedDraw acquires again and compares the result) and
+// the HTile clear word, which must be the kept clear value.
+static std::string TargetDifference(const DrawTargets& kept, const DrawTargets& fresh) {
+	if (kept.color_count != fresh.color_count) {
+		return fmt::format("color target count: kept {} fresh {}", kept.color_count,
+		                   fresh.color_count);
+	}
+	const auto desc_difference = [](const TextureCache::ImageDesc& a,
+	                                const TextureCache::ImageDesc& b) {
+		return DescriptionDifference(a, b, false);
+	};
+	for (uint32_t i = 0; i < kept.color_count; i++) {
+		const auto& a     = kept.colors[i];
+		const auto& b     = fresh.colors[i];
+		const char* field = a.image_id != b.image_id                          ? "image"
+		                    : a.target_slot != b.target_slot                  ? "slot"
+		                    : a.guest_mip_level != b.guest_mip_level          ? "mip level"
+		                    : a.guest_array_layer != b.guest_array_layer      ? "array layer"
+		                    : a.export_mapping.packed != b.export_mapping.packed ? "export mapping"
+		                                                                      : desc_difference(a.desc,
+		                                                                                        b.desc);
+		if (field != nullptr) {
+			return fmt::format("color target {}: {}: kept image {} slot {} mip {} layer {} at 0x{:x} "
+			                   "{}x{} {}; fresh image {} slot {} mip {} layer {} at 0x{:x} {}x{} {}",
+			                   i, field, a.image_id.index, a.target_slot, a.guest_mip_level,
+			                   a.guest_array_layer, a.desc.info.data.address, a.desc.info.extent.width,
+			                   a.desc.info.extent.height, vk::to_string(a.desc.info.pixel_format),
+			                   b.image_id.index, b.target_slot, b.guest_mip_level, b.guest_array_layer,
+			                   b.desc.info.data.address, b.desc.info.extent.width,
+			                   b.desc.info.extent.height, vk::to_string(b.desc.info.pixel_format));
+		}
+	}
+	const auto& a = kept.depth;
+	const auto& b = fresh.depth;
+	if (!a.image_id && !b.image_id) {
+		return {};
+	}
+	const char* field =
+	    a.image_id != b.image_id                                 ? "image"
+	    : a.depth_clear_enable != b.depth_clear_enable           ? "depth clear enable"
+	    : std::bit_cast<uint32_t>(a.depth_clear_value) != std::bit_cast<uint32_t>(b.depth_clear_value)
+	        ? "depth clear value"
+	    : a.depth_test_enable != b.depth_test_enable             ? "depth test enable"
+	    : a.depth_write_enable != b.depth_write_enable           ? "depth write enable"
+	    : a.depth_compare_op != b.depth_compare_op               ? "depth compare"
+	    : a.depth_bounds_test_enable != b.depth_bounds_test_enable ? "depth bounds enable"
+	    : a.stencil_clear_enable != b.stencil_clear_enable       ? "stencil clear enable"
+	    : a.stencil_clear_value != b.stencil_clear_value         ? "stencil clear value"
+	    : a.stencil_test_enable != b.stencil_test_enable         ? "stencil test enable"
+	    : a.stencil_front != b.stencil_front                     ? "stencil front state"
+	    : a.stencil_back != b.stencil_back                       ? "stencil back state"
+	    // What AcquireRenderTargets stored when these targets were kept, against the clear value
+	    // the registers give now.
+	    : a.desc.info.metadata.clear_word != std::bit_cast<uint32_t>(b.depth_clear_value)
+	        ? "HTile clear word"
+	        : DescriptionDifference(a.desc, b.desc, true);
+	if (field != nullptr) {
+		return fmt::format(
+		    "depth target: {}: kept image {} at 0x{:x} test {} write {} compare {} bounds {} stencil "
+		    "{} clears {}/{}; fresh image {} at 0x{:x} test {} write {} compare {} bounds {} stencil "
+		    "{} clears {}/{}",
+		    field, a.image_id.index, a.desc.info.data.address, a.depth_test_enable,
+		    a.depth_write_enable, vk::to_string(a.depth_compare_op), a.depth_bounds_test_enable,
+		    a.stencil_test_enable, a.depth_clear_enable, a.stencil_clear_enable, b.image_id.index,
+		    b.desc.info.data.address, b.depth_test_enable, b.depth_write_enable,
+		    vk::to_string(b.depth_compare_op), b.depth_bounds_test_enable, b.stencil_test_enable,
+		    b.depth_clear_enable, b.stencil_clear_enable);
+	}
+	return {};
+}
+
+// KYTY_CHAIN_CLASS=verify: the state of the taken targets that an acquire acts on and a kept draw
+// does not look at: an image that is no longer tracked (a guest CPU write untracks it,
+// TextureCache::MarkAsMaybeDirty), CPU-dirty or modified through a buffer is tracked, hashed and
+// uploaded again by FindRenderTarget / FindDepthTarget. Empty when there is none.
+std::string RenderExecutor::DeferredAcquireWork() {
+	std::string text;
+	auto&       cache = m_context.GetTextureCache();
+	const auto  note  = [&](const char* kind, ImageId id) {
+		if (!id) {
+			return;
+		}
+		std::scoped_lock lock {cache.m_lock};
+		const auto&      image = cache.m_slot_images[id];
+		if (image.IsTracked() && !image.IsCpuDirty() && !image.IsBufferModified()) {
+			return;
+		}
+		text += fmt::format(" {} image {} at 0x{:x}{}{}{};", kind, id.index, image.info.data.address,
+		                    image.IsTracked() ? "" : " untracked",
+		                    image.IsCpuDirty() ? " CPU-dirty" : "",
+		                    image.IsBufferModified() ? " buffer-modified" : "");
+	};
+	for (uint32_t i = 0; i < m_targets.color_count; i++) {
+		note("color", m_targets.colors[i].image_id);
+	}
+	note("depth", m_targets.depth.image_id);
+	return text;
+}
+
+// KYTY_CHAIN_CLASS=verify: a draw that took the memo resolves its targets from the registers as
+// well, as it would have had any packet since the memo moved the serial, and exits when they are
+// not the targets it took.
+void RenderExecutor::VerifyTakenTargets(CommandBuffer& buffer, const DrawRenderState& state) {
+	DrawTargets fresh;
+	ResolveDrawTargets(buffer, state, fresh);
+	if (const auto difference = TargetDifference(m_targets, fresh); !difference.empty()) {
+		if (ChainClass::g_verify_sink == nullptr) {
+			EXIT("chain-class verify: targets: %s; the global serial %s since they were kept; %s\n",
+			     difference.c_str(),
+			     g_target_memo.state_serial == g_target_state_serial ? "has not moved" : "moved",
+			     ChainClass::DescribeForVerify(ChainClass::TARGETS));
+		}
+		// A test takes the report; the draw goes on with the targets it took.
+		ChainClass::g_verify_sink(ChainClass::TARGETS, difference.c_str());
+	} else {
+		ChainClass::NoteVerified(ChainClass::TARGETS, g_target_memo.taken_by_class);
+	}
+	// Resolving bound the same images again; leave them as taking the memo left them.
+	ApplyTargetMemo();
+}
+
+bool RenderExecutor::PrepareDrawRenderState(CommandBuffer& buffer, const DrawCallInfo& draw,
+                                            DrawRenderState& state) {
+	// KYTY_SKIP_DRAW_* (measurement only): drop the draw before its programs are looked up.
+	if (DrawPassStats::Active() && DrawPassStats::SkipBeforePrograms(buffer)) [[unlikely]] {
+		return false;
+	}
+	m_context.GetImageHeap().BeginDraw();
+	if (g_draw_prep_inline) [[unlikely]] {
+		PrepareProgramsInline(buffer, state);
+	} else {
+		m_context.GetPipelineCache().GetGraphicsPrograms(buffer, state);
+	}
+	// Vertex programs beyond the host mesh limits or with unsupported call targets are not
+	// compiled.
+	if (state.vertex_info[0].stage.module == nullptr) {
+		return false;
+	}
+	// An empty screen scissor rasterizes nothing in any viewport, so only vertex-stage buffer
+	// writes would remain (PPSA02110 ends mip reductions with a 0x0 pass past the last level).
+	const auto& vp = buffer.GetRegisters().GetScreenViewport();
+	if ((vp.screen_scissor_right <= vp.screen_scissor_left ||
+	     vp.screen_scissor_bottom <= vp.screen_scissor_top) &&
+	    std::ranges::none_of(state.VertexStages(), HasShaderBufferWrites,
+	                         &ShaderVertexInputInfo::stage)) {
+		return false;
+	}
+	auto& targets = m_targets;
+	targets.color_count = 0;
+	targets.depth = {};
+	// Raw render-target view registers carry the complete slice selection.
+	state.slice_offset = 0;
+	if (TakeTargetMemo(buffer, state)) {
+		if (ChainClass::Verifying()) [[unlikely]] {
+			VerifyTakenTargets(buffer, state);
+		}
+		return true;
+	}
+	ResolveDrawTargets(buffer, state, targets);
 
 	if (targets.color_count == 0 && !targets.depth.image_id && !state.ps_active) {
 		LogFramebufferSkip(draw.Name(), targets.depth, buffer, draw.index_count, 0);
@@ -1624,6 +2117,91 @@ bool RenderExecutor::PrepareDrawRenderState(CommandBuffer& buffer, const DrawCal
 	}
 
 	return true;
+}
+
+// KYTY_INDEX_OBTAIN_PROBE=1 (measurement only): the time stamp counter around the index buffer's
+// ObtainBuffer call, as a histogram per 5 s, by whether the stream buffer or a cached buffer came
+// back. Samples of the CP thread put 2.6 % of a combat frame on that call's return instruction.
+// =2: the call goes through a frame of its own (ObtainIndexBufferPadded), which moves the return
+// address ObtainBuffer returns through to another cache line; the call is timed inside that frame
+// ("inner") and around it. If the time stays inside, the cost belongs to ObtainBuffer's return
+// itself; if it moves to the outer measurement, it belongs to the stack line under the caller.
+static int IndexObtainProbeMode() {
+	static const int mode = [] {
+		const char* value = std::getenv("KYTY_INDEX_OBTAIN_PROBE");
+		if (value == nullptr || *value == '\0' || std::strcmp(value, "0") == 0) {
+			return 0;
+		}
+		return std::strcmp(value, "2") == 0 ? 2 : 1;
+	}();
+	return mode;
+}
+
+static void NoteIndexObtain(uint64_t ticks, uint64_t size, bool stream, bool inner = false) {
+	struct Window {
+		std::array<std::array<uint64_t, 12>, 4> buckets {};
+		std::array<uint64_t, 4>                 calls {};
+		std::array<uint64_t, 4>                 ticks {};
+		std::array<uint64_t, 4>                 bytes {};
+		std::chrono::steady_clock::time_point   start = std::chrono::steady_clock::now();
+		uint64_t                                tsc   = __rdtsc();
+	};
+	static Window window; // CP thread only.
+	const size_t  kind = (stream ? 1 : 0) + (inner ? 2 : 0);
+	// Bucket b holds calls of [64 << b, 128 << b) ticks; the first also the shorter ones.
+	size_t bucket = 0;
+	for (uint64_t limit = 128; bucket + 1 < window.buckets[kind].size() && ticks >= limit; limit <<= 1u) {
+		bucket++;
+	}
+	window.buckets[kind][bucket]++;
+	window.calls[kind]++;
+	window.ticks[kind] += ticks;
+	window.bytes[kind] += size;
+	if (inner || ((window.calls[0] + window.calls[1]) & 0xfffu) != 0) {
+		return;
+	}
+	const auto now     = std::chrono::steady_clock::now();
+	const auto seconds = std::chrono::duration<double>(now - window.start).count();
+	if (seconds < 5.0) {
+		return;
+	}
+	const double ticks_per_ns = static_cast<double>(__rdtsc() - window.tsc) / (seconds * 1e9);
+	static constexpr std::array<const char*, 4> names {"cached", "stream", "cached-inner", "stream-inner"};
+	for (size_t k = 0; k < 4; k++) {
+		if (window.calls[k] == 0) {
+			continue;
+		}
+		const auto calls = window.calls[k];
+		std::printf("index-obtain: %.1fs %s calls/s=%.0f mean_ns=%.1f mean_bytes=%.0f total_ms/s=%.3f hist(ns<",
+		            seconds, names[k], static_cast<double>(window.calls[k]) / seconds,
+		            static_cast<double>(window.ticks[k]) / static_cast<double>(calls) / ticks_per_ns,
+		            static_cast<double>(window.bytes[k]) / static_cast<double>(calls),
+		            static_cast<double>(window.ticks[k]) / ticks_per_ns / 1e6 / seconds);
+		for (size_t b = 0; b < window.buckets[k].size(); b++) {
+			std::printf("%s%.0f:%llu", b == 0 ? "" : " ", static_cast<double>(128ull << b) / ticks_per_ns,
+			            static_cast<unsigned long long>(window.buckets[k][b]));
+		}
+		std::printf(")\n");
+	}
+	std::fflush(stdout);
+	window = Window {};
+}
+
+#ifdef _MSC_VER
+__declspec(noinline)
+#else
+__attribute__((noinline))
+#endif
+static std::pair<Buffer*, uint64_t> ObtainIndexBufferPadded(BufferCache& cache, StreamBuffer& stream,
+                                                            uint64_t address, uint64_t size) {
+	volatile char pad[320];
+	pad[0]               = 0;
+	pad[sizeof(pad) - 1] = 0;
+	const uint64_t begin  = __rdtsc();
+	const auto     result = cache.ObtainBuffer(address, size, false);
+	NoteIndexObtain(__rdtsc() - begin, size, result.first->Handle() == stream.Handle(), true);
+	pad[1] = 1; // Not a tail call: the frame stays until ObtainBuffer has returned.
+	return result;
 }
 
 template <bool Probe = false>
@@ -1654,10 +2232,19 @@ static PreparedIndexBuffer PrepareIndexBuffer(CommandBuffer&               buffe
 		prepared.offset = stream.Copy(source.host_data, source.size, 16);
 		prepared.buffer = stream.Handle();
 	} else {
+		const int      timed = IndexObtainProbeMode();
+		const uint64_t begin = timed != 0 ? __rdtsc() : 0;
+		auto&          cache = buffer.GetContext().GetBufferCache();
 		auto [buffer_ptr, offset] =
-		    buffer.GetContext().GetBufferCache().ObtainBuffer(source.address, source.size, false);
+		    timed == 2 ? ObtainIndexBufferPadded(cache, cache.GetUtilityBuffer(MemoryUsage::Stream),
+		                                         source.address, source.size)
+		               : cache.ObtainBuffer(source.address, source.size, false);
 		prepared.buffer = buffer_ptr->Handle();
 		prepared.offset = offset;
+		if (timed != 0) [[unlikely]] {
+			auto& stream = cache.GetUtilityBuffer(MemoryUsage::Stream);
+			NoteIndexObtain(__rdtsc() - begin, source.size, prepared.buffer == stream.Handle());
+		}
 	}
 	if constexpr (Probe) {
 		auto& probe = VertexIndexProbe::Get();
@@ -1810,10 +2397,58 @@ bool RenderExecutor::CopyDepthToColor(CommandBuffer& buffer, const DrawCallInfo&
 	return true;
 }
 
+// KYTY_REFRESH_CENSUS, build 3: what the census prints of the draw that asks for a color target
+// refresh.
+static void NoteCensusDraw(CommandBuffer& buffer, const DrawCallInfo& draw,
+                           const DrawRenderState& state) {
+	const auto&               hw = buffer.GetRegisters();
+	TextureCache::RefreshDraw note;
+	note.set  = true;
+	note.vs   = state.vertex_info[0].stage.module->info.shader_hash;
+	note.ps   = state.ps_active ? state.ps_input_info.stage.module->info.shader_hash : 0;
+	note.mask = hw.GetRenderTargetMask();
+	for (uint32_t slot = 0; slot < RENDER_COLOR_ATTACHMENTS_MAX && slot < 8u; slot++) {
+		note.blend |= hw.GetBlendControl(slot).enable ? static_cast<uint8_t>(1u << slot) : 0u;
+	}
+	note.kill       = state.ps_active && state.ps_input_info.ps_pixel_kill_enable;
+	note.depth_test = hw.GetDepthControl().z_enable;
+	note.stencil    = hw.GetDepthControl().stencil_enable;
+	const auto prim = buffer.GetUserConfig().GetPrimType();
+	note.prim       = static_cast<uint8_t>(prim);
+	note.rect_list  = Prospero::IsRectList(prim);
+	note.count      = draw.index_count;
+	note.instances  = draw.instance_count;
+	const auto& sv   = hw.GetScreenViewport();
+	const auto  rect = calc_final_scissor(sv, hw.GetScanModeControl(), {16384, 16384}, 0);
+	note.scissor[0]  = rect.left;
+	note.scissor[1]  = rect.top;
+	note.scissor[2]  = rect.right;
+	note.scissor[3]  = rect.bottom;
+	const auto& vp   = sv.viewports[0];
+	note.viewport[0] = vp.xoffset - std::abs(vp.xscale);
+	note.viewport[1] = vp.yoffset - std::abs(vp.yscale);
+	note.viewport[2] = vp.xoffset + std::abs(vp.xscale);
+	note.viewport[3] = vp.yoffset + std::abs(vp.yscale);
+	TextureCache::refresh_draw = note;
+}
+
 void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buffer,
                                          const DrawCallInfo& draw, DrawRenderState& state,
                                          const DrawEmitInfo&          emit,
                                          const DrawIndexBufferSource& index_source) {
+	// KYTY_REFRESH_CENSUS, build 3: one read of the flag per draw when the census is off.
+	struct CensusDrawScope {
+		bool on;
+		~CensusDrawScope() {
+			if (on) [[unlikely]] {
+				TextureCache::refresh_draw = {};
+			}
+		}
+	};
+	const CensusDrawScope census_draw {TextureCache::refresh_census_on};
+	if (census_draw.on) [[unlikely]] {
+		NoteCensusDraw(buffer, draw, state);
+	}
 	auto&      ucfg                     = buffer.GetUserConfig();
 	const bool primitive_restart_enable = state.primitive_restart_enable;
 	if (CopyDepthToColor(buffer, draw, emit, state)) {
@@ -1911,15 +2546,94 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 	vk::ImageAspectFlags feedback_aspects {};
 	const bool           target_memo_taken = state.target_memo && !TargetMemoBound(state);
 	auto                 rendering = target_memo_taken ? g_target_memo.rendering : RenderState {};
+	// KYTY_SHADOW_RATE: read once per draw; off, the three tests below are never taken.
+	const bool shadow_rate = ShadowRate::Active();
+	if (shadow_rate) [[unlikely]] {
+		if (!mesh_active && ShadowRate::WantsInputs()) [[unlikely]] {
+			// The census signature: what the draw reads besides the bindings of its programs.
+			const ShadowRate::HookScope shadow_hook;
+			ShadowRate::DrawInputs      inputs;
+			inputs.pipeline       = &pipeline;
+			inputs.indexed        = draw.indexed;
+			inputs.index_count    = draw.index_count;
+			inputs.instance_count = draw.instance_count;
+			inputs.first_instance = emit.first_instance;
+			inputs.vertex_offset  = emit.vertex_offset;
+			if (draw.indexed) {
+				inputs.index_element = index_source.guest_element_size;
+				if (index_source.host_data != nullptr) {
+					// Indices the emulator expanded: not guest memory.
+					inputs.index_host_hash = ShadowRate::HashHostBytes(index_source.host_data,
+					                                                   index_source.size);
+				} else {
+					inputs.index = {index_source.address, index_source.size, 0};
+				}
+			}
+			if (emit.indirect.address != 0) {
+				inputs.indirect_count = emit.indirect.count;
+				inputs.indirect       = {emit.indirect.address,
+				                         static_cast<uint64_t>(emit.indirect.count) *
+				                             emit.indirect.stride,
+				                         emit.indirect.stride};
+			}
+			const auto& vertex_input = state.vertex_info[0];
+			for (int i = 0; i < vertex_input.buffers_num; i++) {
+				inputs.vertex[inputs.vertex_count++] = {vertex_input.buffers[i].addr,
+				                                        VertexBufferDescriptorSize(i, vertex_input),
+				                                        vertex_input.buffers[i].stride};
+			}
+			ShadowRate::BeforeAcquire(buffer, m_context, state, m_targets, stages, mesh_active,
+			                          &inputs);
+		} else {
+			ShadowRate::BeforeAcquire(buffer, m_context, state, m_targets, stages, mesh_active);
+		}
+	}
 	if (!target_memo_taken) {
 		rendering = AcquireRenderTargets(buffer, m_targets.colors, m_targets.color_count,
 		                                 m_targets.depth, feedback_aspects, stages);
-	} else if (VerifyTargetMemo()) [[unlikely]] {
+	} else if (VerifyTargetMemo() || ChainClass::Verifying()) [[unlikely]] {
+		// KYTY_CHAIN_CLASS=verify: what this acquire finds to do besides giving the kept state. A
+		// kept draw skips it with =1 (the base skips it for a draw that directly follows a draw),
+		// so the next draw that acquires does it instead; a verify run does it here and counts.
+		std::string    deferred_work;
+		const uint64_t rendering_before = buffer.RenderingSerial();
+		if (ChainClass::Verifying()) {
+			deferred_work = DeferredAcquireWork();
+		}
 		vk::ImageAspectFlags check_aspects;
 		const auto check = AcquireRenderTargets(buffer, m_targets.colors, m_targets.color_count,
 		                                        m_targets.depth, check_aspects, stages);
+		if (ChainClass::Verifying()) {
+			// The serial moves when a rendering instance ends or begins (CommandBuffer).
+			if (buffer.RenderingSerial() != rendering_before) {
+				deferred_work += " the rendering instance ended;";
+			}
+			if (!deferred_work.empty()) {
+				ChainClass::NoteVerifyAcquireWork(g_target_memo.taken_by_class,
+				                                  deferred_work.c_str());
+			}
+		}
 		if (!(check == rendering) || check_aspects) {
-			EXIT("target memo: the kept rendering state differs from the one acquired now\n");
+			if (ChainClass::Verifying() && ChainClass::g_verify_sink != nullptr) {
+				// A test takes the report; the draw goes on with the state acquired now.
+				ChainClass::g_verify_sink(ChainClass::TARGETS,
+				                          "the rendering state acquired now differs from the kept "
+				                          "one");
+				rendering        = check;
+				feedback_aspects = check_aspects;
+			} else if (ChainClass::Verifying()) {
+				EXIT("chain-class verify: targets: the rendering state acquired now differs from the "
+				     "kept one (%ux%u, %u layers, %u colors, depth clear %d/%d, feedback 0x%x against "
+				     "kept %ux%u, %u layers, %u colors); %s\n",
+				     check.width, check.height, check.num_layers, check.num_color_attachments,
+				     check.depth_stencil_attachment.depth_clear ? 1 : 0,
+				     check.depth_stencil_attachment.stencil_clear ? 1 : 0,
+				     static_cast<uint32_t>(check_aspects), rendering.width, rendering.height,
+				     rendering.num_layers, rendering.num_color_attachments,
+				     ChainClass::DescribeForVerify(ChainClass::TARGETS));
+			} else {
+				EXIT("target memo: the kept rendering state differs from the one acquired now\n");
+			}
 		}
 	}
 	// A buffer obtained after the shader bindings (vertex, index, arguments, target refreshes) can
@@ -2032,24 +2746,55 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 	// working them out (sixteen viewports and scissors, a dozen other values) was 3% of the GPU
 	// thread in the fork's GPU Jungle (Bruno Cardenas Torres dc7524760).
 	// KYTY_VERIFY_DYNAMIC_KEEP=1 records anyway and exits on a difference.
-	const bool dynamic_kept = state.target_memo &&
-	                          dynamic_state.recorded_module == vertex_stages.back().stage.module &&
-	                          dynamic_state.recorded_serial == g_target_state_serial &&
-	                          dynamic_state.recorded_rendering == buffer.RenderingSerial() &&
-	                          Common::AbSwitch::Enabled(Common::AbSwitch::DRAW_CHAIN_DYNAMIC);
+	// KYTY_CHAIN_CLASS: by the dynamic state's own serial, which only its registers move; the
+	// values that follow the targets are covered by state.target_memo.
+	bool       dynamic_by_class = false;
+	const bool dynamic_kept     =
+	    state.target_memo && dynamic_state.recorded_module == vertex_stages.back().stage.module &&
+	    ChainClass::Holds({dynamic_state.recorded_serial, dynamic_state.recorded_class_serial},
+	                      g_target_state_serial, ChainClass::g_dynamic, &dynamic_by_class) &&
+	    dynamic_state.recorded_rendering == buffer.RenderingSerial() &&
+	    Common::AbSwitch::Enabled(Common::AbSwitch::DRAW_CHAIN_DYNAMIC);
 	if (!dynamic_kept) {
 		UpdateGraphicsDynamicState(buffer, dynamic_state, vertex_stages.back(), m_targets.depth,
 		                           rendering);
 	} else {
 		Common::DebugCounters::Add(Common::DebugCounters::Counter::DrawChainDynKept);
-		if (VerifyDynamicKeep()) [[unlikely]] {
+		if (dynamic_by_class) {
+			Common::DebugCounters::Add(Common::DebugCounters::Counter::ChainClassKeptDynamic);
+		}
+		if (VerifyDynamicKeep() || ChainClass::Verifying()) [[unlikely]] {
 			const auto before = dynamic_state;
 			UpdateGraphicsDynamicState(buffer, dynamic_state, vertex_stages.back(),
 			                           m_targets.depth, rendering);
 			if (!SameDynamicState(before, dynamic_state)) {
-				EXIT("dynamic keep: the kept dynamic state differs from the one recorded now\n");
+				if (ChainClass::Verifying() && ChainClass::g_verify_sink != nullptr) {
+					// A test takes the report; the draw goes on with the values recorded now.
+					ChainClass::g_verify_sink(
+					    ChainClass::DYNAMIC,
+					    DescribeDynamicStateDifference(before, dynamic_state).c_str());
+				} else if (ChainClass::Verifying()) {
+					EXIT("chain-class verify: dynamic state: %s; the global serial %s since it was "
+					     "recorded; %s\n",
+					     DescribeDynamicStateDifference(before, dynamic_state).c_str(),
+					     dynamic_state.recorded_serial == g_target_state_serial ? "has not moved"
+					                                                            : "moved",
+					     ChainClass::DescribeForVerify(ChainClass::DYNAMIC));
+				} else {
+					EXIT("dynamic keep: the kept dynamic state differs from the one recorded now\n");
+				}
+			} else if (ChainClass::Verifying()) {
+				ChainClass::NoteVerified(ChainClass::DYNAMIC, dynamic_by_class);
 			}
 		}
+	}
+	if (Common::CoverageTrace::Enabled()) [[unlikely]] {
+		// After the keep/record decision: dynamic_state holds what this draw uses either way.
+		const auto* ps = state.ps_active ? state.ps_input_info.stage.module : nullptr;
+		TraceDrawCoverage(buffer, m_context.GetTextureCache(), m_targets.colors,
+		                  m_targets.color_count, rendering, dynamic_state,
+		                  state.vertex_info[0].stage.module->info.shader_hash,
+		                  ps != nullptr ? ps->info.shader_hash : 0);
 	}
 	dynamic_state.SetAttachmentFeedbackLoopAspects(feedback_aspects);
 	dynamic_state.Commit(m_context.GetGraphics(), vk_buffer);
@@ -2072,6 +2817,9 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 		SetDrawDebugPhase(buffer, submit_id, draw, 0x400u);
 	}
 	buffer.BeginRendering(rendering);
+	if (shadow_rate && ShadowRate::ClearsPending()) [[unlikely]] {
+		ShadowRate::RecordClears(vk_buffer);
+	}
 	if (!target_memo_taken) {
 		KeepTargetMemo(buffer, state, rendering, feedback_aspects);
 	}
@@ -2080,6 +2828,7 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 	// open instance afterwards: recording before it would cost one recompute per pass.
 	dynamic_state.recorded_module    = vertex_stages.back().stage.module;
 	dynamic_state.recorded_serial    = g_target_state_serial;
+	dynamic_state.recorded_class_serial = ChainClass::g_dynamic;
 	dynamic_state.recorded_rendering = buffer.RenderingSerial();
 	auto& bound = m_context.GetCommandScheduler().GetDynamicState().bound_graphics_pipeline;
 	if (bound != pipeline.pipeline ||
@@ -2152,6 +2901,9 @@ void RenderExecutor::ExecutePreparedDraw(uint64_t submit_id, CommandBuffer& buff
 	if (DrawPassStats::Active()) [[unlikely]] {
 		DrawPassStats::NoteDraw(buffer, state, m_targets, draw.index_count, draw.instance_count,
 		                        args_buffer.first != nullptr ? emit.indirect.count : 0u, mesh_active);
+	}
+	if (shadow_rate) [[unlikely]] {
+		ShadowRate::AfterDraw(m_context, m_targets);
 	}
 
 	if (shader_write_stages) {
@@ -2231,6 +2983,11 @@ bool RenderExecutor::DrawIndex(uint64_t submit_id, CommandBuffer& buffer,
 	}
 
 	if (!DrawHasValidVertexShader(sh_ctx)) {
+		return true;
+	}
+	// KYTY_SHADOW_RATE: a draw of a shadow-atlas view that is not due in this frame ends here,
+	// before the draw state is built, the programs are looked up and the SRT is walked.
+	if (ShadowRate::Active() && ShadowRate::SkipDraw(buffer, m_context)) [[unlikely]] {
 		return true;
 	}
 
@@ -2340,6 +3097,11 @@ bool RenderExecutor::DrawAuto(uint64_t submit_id, CommandBuffer& buffer, const D
 	}
 
 	if (!DrawHasValidVertexShader(sh_ctx)) {
+		return true;
+	}
+	// KYTY_SHADOW_RATE: a draw of a shadow-atlas view that is not due in this frame ends here,
+	// before the draw state is built, the programs are looked up and the SRT is walked.
+	if (ShadowRate::Active() && ShadowRate::SkipDraw(buffer, m_context)) [[unlikely]] {
 		return true;
 	}
 

@@ -104,6 +104,30 @@ static void SleepHighResolution100ns(uint64_t units_100ns) {
 	}
 }
 
+// The same sleep, ended early when `event` is signaled. True: the event ended it.
+static bool SleepHighResolution100nsOrEvent(uint64_t units_100ns, HANDLE event) {
+	if (units_100ns == 0) {
+		return WaitForSingleObject(event, 0) == WAIT_OBJECT_0;
+	}
+	// A timer of its own: the plain sleep's timer may be left set here.
+	thread_local const std::unique_ptr<void, decltype(&CloseHandle)> timer {
+	    CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+	                           TIMER_ALL_ACCESS),
+	    &CloseHandle};
+	LARGE_INTEGER due_time {};
+	due_time.QuadPart = -static_cast<LONGLONG>(units_100ns);
+	if (SetWaitableTimerEx(timer.get(), &due_time, 0, nullptr, nullptr, nullptr, 0) == 0) {
+		return WaitForSingleObject(event, 0) == WAIT_OBJECT_0;
+	}
+	// The event first: when both are signaled the wake wins.
+	const HANDLE handles[2] {event, timer.get()};
+	const bool   woken = WaitForMultipleObjects(2, handles, FALSE, INFINITE) == WAIT_OBJECT_0;
+	if (woken) {
+		CancelWaitableTimer(timer.get());
+	}
+	return woken;
+}
+
 // IWYU pragma: no_include <minwindef.h>
 // IWYU pragma: no_include <synchapi.h>
 // IWYU pragma: no_include <minwinbase.h>
@@ -277,6 +301,47 @@ void CondVar::Signal() {
 
 void CondVar::SignalAll() {
 	WakeAllConditionVariable(ToCv(&m_cv));
+}
+
+WakeEvent::WakeEvent(): m_event(CreateEventW(nullptr, FALSE, FALSE, nullptr)) {}
+
+WakeEvent::~WakeEvent() {
+	if (m_event != nullptr) {
+		CloseHandle(m_event);
+	}
+}
+
+void WakeEvent::Set() {
+	if (m_event != nullptr) {
+		SetEvent(m_event);
+	}
+}
+
+bool WakeEvent::WaitFor(uint64_t nanos) {
+	if (m_event == nullptr) {
+		Thread::SleepNano(nanos);
+		return false;
+	}
+	return SleepHighResolution100nsOrEvent((nanos + 99) / 100, m_event);
+}
+#else
+WakeEvent::WakeEvent()  = default;
+WakeEvent::~WakeEvent() = default;
+
+void WakeEvent::Set() {
+	{
+		const std::lock_guard lock(m_mutex);
+		m_set = true;
+	}
+	m_cv.notify_one();
+}
+
+bool WakeEvent::WaitFor(uint64_t nanos) {
+	std::unique_lock lock(m_mutex);
+	const bool       woken =
+	    m_cv.wait_for(lock, std::chrono::nanoseconds(nanos), [this] { return m_set; });
+	m_set = false;
+	return woken;
 }
 #endif
 

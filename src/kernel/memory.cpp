@@ -2,11 +2,15 @@
 
 #include "common/abSwitch.h"
 #include "common/assert.h"
+#include "common/debugCounters.h"
+#include "common/flipStats.h"
+#include "common/frameTrace.h"
 #include "common/logging/log.h"
 #include "common/stringUtils.h"
 #include "common/threads.h"
 #include "common/virtualMemory.h"
 #include "graphics/guest_gpu/graphicsRun.h"
+#include "graphics/host_gpu/protectTally.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 #include "libs/errno.h"
 #include "libs/libs.h"
@@ -27,7 +31,11 @@
 #include <memory>
 #include <mutex>
 #include <shared_mutex>
+#include <span>
+#include <string_view>
 #include <tuple>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 
 #if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
@@ -152,6 +160,654 @@ void DrainDirectMapEvents() noexcept {
 	std::fflush(stdout);
 }
 
+// KYTY_UNMAP_CALLERS=1 (combat-60 package "unmap", diagnostic): who maps and unmaps GPU ranges.
+// Guest threads only count (no text is formatted on a guest stack): rows keyed by operation,
+// range type, size, the outermost emulator frame (the kernel entry point; `via` is the frame it
+// called) and the first return address outside the emulator image (the guest caller). The GPU
+// thread prints the busiest rows of each 5 s (DrainGpuRangeCallers, from
+// RenderContext::RunGarbageCollector). The frames are image-relative: resolve them with the
+// build's symbols (pkg-unmap/analysis/callers.py).
+namespace {
+struct GpuRangeCallerRow {
+	uint64_t entry = 0, via = 0, caller = 0, size = 0, last_vaddr = 0, count = 0;
+	uint8_t  op      = 0;  // 1 map, 2 unmap.
+	int8_t   type    = -1; // VirtualRangeType of the run's first fragment; -1: not given.
+	uint8_t  backing = 0;  // RenderContext::UNMAP_BACKING_*.
+};
+constexpr uint32_t GpuRangeCallerRows = 512;
+struct GpuRangeCallers {
+	std::mutex        mutex;
+	GpuRangeCallerRow rows[GpuRangeCallerRows];
+	uint64_t          maps = 0, unmaps = 0, unmap_bytes = 0, remap_same = 0, dropped = 0;
+	// The last unmapped ranges: a map of exactly one of them counts as a remap.
+	struct {
+		uint64_t vaddr, size;
+	} recent[16] {};
+	uint32_t                              recent_next = 0;
+	std::chrono::steady_clock::time_point printed     = std::chrono::steady_clock::now();
+};
+GpuRangeCallers& GetGpuRangeCallers() {
+	static GpuRangeCallers callers;
+	return callers;
+}
+} // namespace
+
+static bool GpuRangeCallersEnabled() noexcept {
+	static const bool enabled = [] {
+		const char* value = std::getenv("KYTY_UNMAP_CALLERS");
+		return value != nullptr && *value == '1';
+	}();
+	return enabled;
+}
+
+// The emulator frames of the calling thread's kernel call, image-relative: `entry` is the outermost
+// emulator frame (the kernel entry point), `via` the frame it called; `caller` is the first return
+// address outside the emulator image (the guest caller). Formats no text (guest stacks).
+struct KernelCallFrames {
+	uint64_t entry = 0, via = 0, caller = 0;
+};
+
+[[gnu::noinline]] static KernelCallFrames CaptureKernelCallFrames() noexcept {
+	uint64_t entry = 0, via = 0, caller = 0;
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+	// Unwinds by the image's unwind data (the stack may be a guest stack, which the system's
+	// backtrace refuses) and stops at the first frame outside the emulator image.
+	static const auto image = []() -> std::pair<uint64_t, uint64_t> {
+		const auto  base = reinterpret_cast<uint64_t>(GetModuleHandleW(nullptr));
+		const auto* dos  = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+		const auto* nt   = reinterpret_cast<const IMAGE_NT_HEADERS*>(base + dos->e_lfanew);
+		return {base, base + nt->OptionalHeader.SizeOfImage};
+	}();
+	CONTEXT context;
+	RtlCaptureContext(&context);
+	for (int depth = 0; depth < 48; depth++) {
+		const auto pc = context.Rip;
+		if (pc < image.first || pc >= image.second) {
+			caller = pc;
+			break;
+		}
+		via   = entry;
+		entry = pc - image.first;
+		DWORD64 image_base = 0;
+		auto*   function   = RtlLookupFunctionEntry(pc, &image_base, nullptr);
+		if (function == nullptr) {
+			break; // No unwind data inside the image: the frames so far are all there is.
+		}
+		void*   handler_data = nullptr;
+		DWORD64 establisher  = 0;
+		RtlVirtualUnwind(UNW_FLAG_NHANDLER, image_base, pc, function, &context, &handler_data,
+		                 &establisher, nullptr);
+		if (context.Rip == 0) {
+			break;
+		}
+	}
+#endif
+	return {entry, via, caller};
+}
+
+[[gnu::noinline]] static void NoteGpuRangeCaller(uint8_t op, uint64_t vaddr, uint64_t size,
+                                                 uint8_t backing, int type) noexcept {
+	const auto [entry, via, caller] = CaptureKernelCallFrames();
+	auto&           callers = GetGpuRangeCallers();
+	std::lock_guard lock(callers.mutex);
+	if (op == 2) {
+		callers.unmaps++;
+		callers.unmap_bytes += size;
+		callers.recent[callers.recent_next++ % std::size(callers.recent)] = {vaddr, size};
+	} else {
+		callers.maps++;
+		for (auto& recent: callers.recent) {
+			if (recent.size == size && recent.vaddr == vaddr && size != 0) {
+				callers.remap_same++;
+				recent = {};
+				break;
+			}
+		}
+	}
+	uint64_t hash = (entry * 0x9e3779b97f4a7c15ull) ^ (caller * 0xc2b2ae3d27d4eb4full) ^
+	                (size * 0x165667b19e3779f9ull) ^ (uint64_t {op} << 8) ^
+	                static_cast<uint8_t>(type) ^ (uint64_t {backing} << 16);
+	hash ^= hash >> 29;
+	for (uint32_t probe = 0; probe < 24; probe++) {
+		auto& row = callers.rows[(hash + probe) % GpuRangeCallerRows];
+		if (row.count != 0 && (row.entry != entry || row.caller != caller || row.size != size ||
+		                       row.op != op || row.type != type || row.backing != backing)) {
+			continue;
+		}
+		if (row.count == 0) {
+			row = {entry, via, caller, size, vaddr, 0, op, static_cast<int8_t>(type), backing};
+		}
+		row.count++;
+		row.last_vaddr = vaddr;
+		return;
+	}
+	callers.dropped++;
+}
+
+void DrainGpuRangeCallers() noexcept {
+	if (!GpuRangeCallersEnabled()) return;
+	auto&      callers = GetGpuRangeCallers();
+	const auto now     = std::chrono::steady_clock::now();
+	// Only the GPU thread drains: the copy needs no lock of its own.
+	static GpuRangeCallerRow rows[GpuRangeCallerRows];
+	uint64_t                 maps = 0, unmaps = 0, unmap_bytes = 0, remap_same = 0, dropped = 0;
+	{
+		std::lock_guard lock(callers.mutex);
+		if (now - callers.printed < std::chrono::seconds(5) ||
+		    (callers.maps == 0 && callers.unmaps == 0)) {
+			return;
+		}
+		callers.printed = now;
+		std::copy(std::begin(callers.rows), std::end(callers.rows), std::begin(rows));
+		std::fill(std::begin(callers.rows), std::end(callers.rows), GpuRangeCallerRow {});
+		maps        = std::exchange(callers.maps, 0);
+		unmaps      = std::exchange(callers.unmaps, 0);
+		unmap_bytes = std::exchange(callers.unmap_bytes, 0);
+		remap_same  = std::exchange(callers.remap_same, 0);
+		dropped     = std::exchange(callers.dropped, 0);
+	}
+	std::sort(std::begin(rows), std::end(rows),
+	          [](const auto& a, const auto& b) { return a.count > b.count; });
+	std::printf("map-callers: window unmaps=%" PRIu64 " (%.1f MiB) maps=%" PRIu64
+	            " remapped_same_range=%" PRIu64 " uncounted=%" PRIu64 "\n",
+	            unmaps, static_cast<double>(unmap_bytes) / (1024.0 * 1024.0), maps, remap_same,
+	            dropped);
+	static constexpr const char* Types[] = {"reserved", "prt",   "pool-reserved", "direct", "flexible",
+	                                        "pooled",   "stack", "code",          "runtime"};
+	for (uint32_t i = 0; i < 16 && rows[i].count != 0; i++) {
+		const auto& row = rows[i];
+		std::printf("map-callers:   %s n=%" PRIu64 " size=0x%" PRIx64 " type=%s backing=%u entry=+0x%"
+		            PRIx64 " via=+0x%" PRIx64 " caller=0x%016" PRIx64 " last_va=0x%016" PRIx64 "\n",
+		            row.op == 2 ? "unmap" : "map", row.count, row.size,
+		            row.type >= 0 && row.type < static_cast<int>(std::size(Types)) ? Types[row.type]
+		                                                                          : "-",
+		            row.backing, row.entry, row.via, row.caller, row.last_vaddr);
+	}
+	std::fflush(stdout);
+}
+
+// KYTY_UNMAP_DEAD_CENSUS=1 (combat-60 package "unmap", build 3 step A; diagnostic, changes no
+// behaviour; memory.h has the classes). An unmap command whose buffer download held GPU-written
+// bytes opens a record over the direct memory behind its range (DeadCensusUnmap, further down);
+// PhysicalMemory::Release and Map resolve it. Guest threads only keep the books, under the memory
+// operation lock; the GPU thread prints (DrainUnmapDeadCensus).
+namespace {
+enum DeadCensusClass : uint8_t {
+	CensusDead,
+	CensusLive,
+	CensusAlias,
+	CensusMixed,
+	CensusOther,
+	CensusOpen, // Examples only.
+	CensusClasses
+};
+constexpr uint32_t DeadCensusExamples    = 8;     // Printed per class.
+constexpr size_t   DeadCensusReleasedMax = 16384; // Released ranges followed until mapped again.
+
+struct DeadCensusRecord {
+	uint64_t         id = 0, vaddr = 0, size = 0, phys = 0, dirty = 0;
+	uint64_t         open = 0, dead = 0, live = 0; // Its direct memory, by what became of it.
+	uint32_t         pieces     = 0;
+	int8_t           type       = -1;
+	uint8_t          backing    = 0;
+	bool             noted_open = false;
+	int64_t          unmap_ns   = 0;
+	double           unmap_time = 0;
+	KernelCallFrames frames;
+};
+struct DeadCensusExample {
+	DeadCensusRecord record;
+	uint8_t          cls = 0;
+	// The release or the new mapping that resolved the record, or the other mapping of an alias.
+	uint64_t         event_vaddr = 0, event_phys = 0, event_size = 0;
+	int64_t          after_ns = 0;
+	KernelCallFrames event;
+};
+struct DeadCensusSums {
+	uint64_t commands = 0, bytes = 0;
+	uint64_t classes[CensusOpen] {}, class_bytes[CensusOpen] {};
+	uint64_t dead_big = 0, dead_big_bytes = 0; // dead, with 1 MiB or more of GPU-written bytes.
+	// dead: from the unmap to the release that completed it: < 100 us, < 1 ms, < 10 ms, < 100 ms, more.
+	uint64_t release_delay[5] {};
+	uint64_t partial_releases = 0; // Releases that left part of a record's memory open.
+	// Released memory of dead records mapped again, and the time from the release to that
+	// mapping: < 1 ms, < 10 ms, < 100 ms, < 1 s, more.
+	uint64_t reused = 0, reused_bytes = 0;
+	uint64_t reuse_delay[5] {};
+};
+// The same, by who unmapped: the kernel entry point and the guest caller.
+struct DeadCensusCallerRow {
+	uint64_t commands = 0, bytes = 0;
+	uint64_t classes[CensusOpen] {}, class_bytes[CensusOpen] {};
+};
+constexpr size_t DeadCensusCallerRows = 64; // Further callers share the row (0, 0).
+struct DeadCensusState {
+	std::mutex mutex;
+	// The direct memory of the open records: begin -> (end, record). No two pieces overlap.
+	std::map<uint64_t, std::pair<uint64_t, uint64_t>> pending;
+	std::map<uint64_t, DeadCensusRecord>              open;
+	// Released memory of dead records until it is mapped again: begin -> (end, release time).
+	std::map<uint64_t, std::pair<uint64_t, int64_t>> released;
+	uint64_t                                         next_id = 1, anomalies = 0, untracked = 0;
+	DeadCensusSums                                   window, total;
+	std::vector<DeadCensusExample>                   examples; // Not printed yet.
+	std::map<std::pair<uint64_t, uint64_t>, DeadCensusCallerRow> callers; // (entry, guest caller)
+	uint32_t                                         example_count[CensusClasses] {};
+	bool                                             events  = false;
+	std::chrono::steady_clock::time_point            printed = std::chrono::steady_clock::now();
+};
+DeadCensusState& GetDeadCensus() {
+	static DeadCensusState census;
+	return census;
+}
+std::atomic<int8_t> g_dead_census_mode {-1}; // -1: the environment has not been read.
+// pending.size() + released.size(): the hooks leave at once while nothing is followed.
+std::atomic<uint64_t> g_dead_census_followed {0};
+
+int64_t DeadCensusNowNs() noexcept {
+	return std::chrono::duration_cast<std::chrono::nanoseconds>(
+	           std::chrono::steady_clock::now().time_since_epoch())
+	    .count();
+}
+
+DeadCensusCallerRow& DeadCensusCaller(DeadCensusState& census, const DeadCensusRecord& record) {
+	const std::pair key {record.frames.entry, record.frames.caller};
+	if (census.callers.size() >= DeadCensusCallerRows && !census.callers.contains(key)) {
+		return census.callers[std::pair {uint64_t {0}, uint64_t {0}}];
+	}
+	return census.callers[key];
+}
+
+void DeadCensusCount(DeadCensusState& census, uint8_t cls, const DeadCensusRecord& record) {
+	for (auto* sums: {&census.window, &census.total}) {
+		sums->classes[cls]++;
+		sums->class_bytes[cls] += record.dirty;
+	}
+	auto& caller = DeadCensusCaller(census, record);
+	caller.classes[cls]++;
+	caller.class_bytes[cls] += record.dirty;
+	using Common::DebugCounters::Counter;
+	if (cls == CensusDead) {
+		Common::DebugCounters::Add(Counter::UnmapRbDead);
+		Common::DebugCounters::Add(Counter::UnmapRbDeadBytes, record.dirty);
+	} else if (cls == CensusLive || cls == CensusMixed) {
+		Common::DebugCounters::Add(Counter::UnmapRbLive);
+		Common::DebugCounters::Add(Counter::UnmapRbLiveBytes, record.dirty);
+	} else if (cls == CensusAlias) {
+		Common::DebugCounters::Add(Counter::UnmapRbAlias);
+		Common::DebugCounters::Add(Counter::UnmapRbAliasBytes, record.dirty);
+	}
+	census.events = true;
+}
+
+// Visits the entries of an interval map (begin -> (end, payload)) that overlap [begin, end) and
+// takes the overlap out of them: visit(first, last, payload).
+template <typename Payload, typename Visit>
+void DeadCensusCut(std::map<uint64_t, std::pair<uint64_t, Payload>>& ranges, uint64_t begin,
+                   uint64_t end, Visit&& visit) {
+	auto it = ranges.upper_bound(begin);
+	if (it != ranges.begin() && std::prev(it)->second.first > begin) {
+		--it;
+	}
+	while (it != ranges.end() && it->first < end) {
+		const auto piece_begin = it->first;
+		const auto piece_end   = it->second.first;
+		const auto payload     = it->second.second;
+		const auto first       = std::max(piece_begin, begin);
+		const auto last        = std::min(piece_end, end);
+		it                     = ranges.erase(it);
+		if (piece_begin < first) {
+			ranges.emplace(piece_begin, std::pair {first, payload});
+		}
+		if (last < piece_end) {
+			ranges.emplace(last, std::pair {piece_end, payload}); // At or behind `end`: not visited.
+		}
+		visit(first, last, payload);
+	}
+}
+
+// A release (vaddr 0) or a new mapping of direct memory [phys, phys + len). Census lock held.
+void DeadCensusTouch(DeadCensusState& census, uint64_t vaddr, uint64_t phys, uint64_t len,
+                     bool release) {
+	const auto now = DeadCensusNowNs();
+	const auto end = phys + len;
+	DeadCensusCut(census.pending, phys, end, [&](uint64_t first, uint64_t last, uint64_t id) {
+		const auto found = census.open.find(id);
+		if (found == census.open.end()) {
+			return;
+		}
+		auto&      record = found->second;
+		const auto bytes  = last - first;
+		record.open -= bytes;
+		(release ? record.dead : record.live) += bytes;
+		census.events = true;
+		if (release) {
+			if (census.released.size() < DeadCensusReleasedMax) {
+				census.released.emplace(first, std::pair {last, now});
+			} else {
+				census.untracked++;
+			}
+			if (record.open != 0) {
+				census.window.partial_releases++;
+				census.total.partial_releases++;
+			}
+		}
+		if (record.open != 0) {
+			return;
+		}
+		const uint8_t cls = record.live == 0   ? CensusDead
+		                    : record.dead == 0 ? CensusLive
+		                                       : CensusMixed;
+		const auto    after = now - record.unmap_ns;
+		DeadCensusCount(census, cls, record);
+		if (cls == CensusDead) {
+			const int bucket = after < 100'000       ? 0
+			                   : after < 1'000'000   ? 1
+			                   : after < 10'000'000  ? 2
+			                   : after < 100'000'000 ? 3
+			                                         : 4;
+			for (auto* sums: {&census.window, &census.total}) {
+				sums->release_delay[bucket]++;
+				if (record.dirty >= 1024 * 1024) {
+					sums->dead_big++;
+					sums->dead_big_bytes += record.dirty;
+				}
+			}
+		}
+		if (census.example_count[cls] < DeadCensusExamples) {
+			census.example_count[cls]++;
+			census.examples.push_back(
+			    {record, cls, vaddr, phys, len, after, CaptureKernelCallFrames()});
+		}
+		census.open.erase(found);
+	});
+	if (!release) {
+		DeadCensusCut(census.released, phys, end, [&](uint64_t first, uint64_t last, int64_t at) {
+			const auto after  = now - at;
+			const int  bucket = after < 1'000'000       ? 0
+			                    : after < 10'000'000    ? 1
+			                    : after < 100'000'000   ? 2
+			                    : after < 1'000'000'000 ? 3
+			                                            : 4;
+			for (auto* sums: {&census.window, &census.total}) {
+				sums->reused++;
+				sums->reused_bytes += last - first;
+				sums->reuse_delay[bucket]++;
+			}
+			census.events = true;
+		});
+	}
+	g_dead_census_followed.store(census.pending.size() + census.released.size(),
+	                             std::memory_order_relaxed);
+}
+} // namespace
+
+static bool UnmapDeadCensusEnabled() noexcept {
+	auto mode = g_dead_census_mode.load(std::memory_order_relaxed);
+	if (mode < 0) [[unlikely]] {
+		const char* value = std::getenv("KYTY_UNMAP_DEAD_CENSUS");
+		mode              = value != nullptr && value[0] == '1' && value[1] == '\0' ? 1 : 0;
+		g_dead_census_mode.store(mode, std::memory_order_relaxed);
+	}
+	return mode > 0;
+}
+
+void SetUnmapDeadCensusForTest(bool on) noexcept {
+	g_dead_census_mode.store(on ? 1 : 0, std::memory_order_relaxed);
+}
+
+// PhysicalMemory::Release and the two places that map direct memory (the state lock is held).
+static void DeadCensusRelease(uint64_t phys, uint64_t len) noexcept {
+	if (g_dead_census_followed.load(std::memory_order_relaxed) == 0) {
+		return;
+	}
+	auto&           census = GetDeadCensus();
+	std::lock_guard lock(census.mutex);
+	DeadCensusTouch(census, 0, phys, len, true);
+}
+
+static void DeadCensusMap(uint64_t vaddr, uint64_t phys, uint64_t len) noexcept {
+	if (g_dead_census_followed.load(std::memory_order_relaxed) == 0) {
+		return;
+	}
+	auto&           census = GetDeadCensus();
+	std::lock_guard lock(census.mutex);
+	DeadCensusTouch(census, vaddr, phys, len, false);
+}
+
+UnmapDeadCensusTotals GetUnmapDeadCensusTotals() noexcept {
+	auto&                 census = GetDeadCensus();
+	std::lock_guard       lock(census.mutex);
+	const auto&           total = census.total;
+	UnmapDeadCensusTotals totals;
+	totals.commands    = total.commands;
+	totals.bytes       = total.bytes;
+	totals.dead        = total.classes[CensusDead];
+	totals.dead_bytes  = total.class_bytes[CensusDead];
+	totals.live        = total.classes[CensusLive];
+	totals.live_bytes  = total.class_bytes[CensusLive];
+	totals.alias       = total.classes[CensusAlias];
+	totals.alias_bytes = total.class_bytes[CensusAlias];
+	totals.mixed       = total.classes[CensusMixed];
+	totals.mixed_bytes = total.class_bytes[CensusMixed];
+	totals.other       = total.classes[CensusOther];
+	totals.other_bytes = total.class_bytes[CensusOther];
+	totals.open        = census.open.size();
+	for (const auto& [id, record]: census.open) {
+		totals.open_bytes += record.dirty;
+	}
+	totals.reused       = total.reused;
+	totals.reused_bytes = total.reused_bytes;
+	totals.anomalies    = census.anomalies;
+	return totals;
+}
+
+void DrainUnmapDeadCensus(bool force) noexcept {
+	if (!UnmapDeadCensusEnabled()) return;
+	auto&                          census = GetDeadCensus();
+	DeadCensusSums                 window, total;
+	std::vector<DeadCensusExample> examples;
+	std::vector<std::pair<std::pair<uint64_t, uint64_t>, DeadCensusCallerRow>> callers;
+	uint64_t open = 0, open_bytes = 0, anomalies = 0, untracked = 0, followed = 0;
+	int64_t  oldest_ns = 0;
+	{
+		std::lock_guard lock(census.mutex);
+		const auto      now = std::chrono::steady_clock::now();
+		if (!force && now - census.printed < std::chrono::seconds(5)) {
+			return;
+		}
+		// A record still open after 10 s is shown once as an example of its own.
+		const auto now_ns = DeadCensusNowNs();
+		for (auto& [id, record]: census.open) {
+			const auto age = now_ns - record.unmap_ns;
+			open++;
+			open_bytes += record.dirty;
+			oldest_ns = std::max(oldest_ns, age);
+			if (!record.noted_open && (force || age >= 10'000'000'000) &&
+			    census.example_count[CensusOpen] < DeadCensusExamples) {
+				record.noted_open = true;
+				census.example_count[CensusOpen]++;
+				census.examples.push_back({record, CensusOpen, 0, 0, 0, age, {}});
+				census.events = true;
+			}
+		}
+		if (!force && !census.events) {
+			return;
+		}
+		census.printed = now;
+		census.events  = false;
+		window         = census.window;
+		census.window  = {};
+		total          = census.total;
+		anomalies      = census.anomalies;
+		untracked      = census.untracked;
+		followed       = census.released.size();
+		examples.swap(census.examples);
+		callers.assign(census.callers.begin(), census.callers.end());
+	}
+	const double time =
+	    std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count();
+	const auto kib = [](uint64_t bytes) { return bytes / 1024; };
+	const auto sums = [&](const char* what, const DeadCensusSums& s) {
+		std::printf("unmap-dead: t=%.3f %s readbacks=%" PRIu64 " kib=%" PRIu64 " | dead=%" PRIu64
+		            "/%" PRIu64 " live=%" PRIu64 "/%" PRIu64 " alias=%" PRIu64 "/%" PRIu64
+		            " mixed=%" PRIu64 "/%" PRIu64 " other=%" PRIu64 "/%" PRIu64 " | dead_1mib=%" PRIu64
+		            "/%" PRIu64 " | release_us lt100=%" PRIu64 " lt1k=%" PRIu64 " lt10k=%" PRIu64
+		            " lt100k=%" PRIu64 " more=%" PRIu64 " partial=%" PRIu64 " | reuse=%" PRIu64
+		            "/%" PRIu64 " reuse_ms lt1=%" PRIu64 " lt10=%" PRIu64 " lt100=%" PRIu64
+		            " lt1000=%" PRIu64 " more=%" PRIu64 "\n",
+		            time, what, s.commands, kib(s.bytes), s.classes[CensusDead],
+		            kib(s.class_bytes[CensusDead]), s.classes[CensusLive],
+		            kib(s.class_bytes[CensusLive]), s.classes[CensusAlias],
+		            kib(s.class_bytes[CensusAlias]), s.classes[CensusMixed],
+		            kib(s.class_bytes[CensusMixed]), s.classes[CensusOther],
+		            kib(s.class_bytes[CensusOther]), s.dead_big, kib(s.dead_big_bytes),
+		            s.release_delay[0], s.release_delay[1], s.release_delay[2], s.release_delay[3],
+		            s.release_delay[4], s.partial_releases, s.reused, kib(s.reused_bytes),
+		            s.reuse_delay[0], s.reuse_delay[1], s.reuse_delay[2], s.reuse_delay[3],
+		            s.reuse_delay[4]);
+	};
+	sums("window", window);
+	sums("total", total);
+	std::printf("unmap-dead: t=%.3f state open=%" PRIu64 "/%" PRIu64 " oldest_open_s=%.1f"
+	            " released_followed=%" PRIu64 " released_not_followed=%" PRIu64 " anomalies=%" PRIu64
+	            "\n",
+	            time, open, kib(open_bytes), static_cast<double>(oldest_ns) / 1e9, followed,
+	            untracked, anomalies);
+	// Run totals by who unmapped, the largest first (open = not resolved yet).
+	std::sort(callers.begin(), callers.end(),
+	          [](const auto& a, const auto& b) { return a.second.bytes > b.second.bytes; });
+	for (size_t i = 0; i < callers.size() && i < 8; i++) {
+		const auto& [key, row] = callers[i];
+		uint64_t    resolved = 0, resolved_bytes = 0;
+		for (int cls = 0; cls < CensusOpen; cls++) {
+			resolved += row.classes[cls];
+			resolved_bytes += row.class_bytes[cls];
+		}
+		std::printf("unmap-dead:   by-caller entry=+0x%" PRIx64 " caller=0x%016" PRIx64
+		            " readbacks=%" PRIu64 "/%" PRIu64 " dead=%" PRIu64 "/%" PRIu64 " live=%" PRIu64
+		            "/%" PRIu64 " alias=%" PRIu64 "/%" PRIu64 " mixed=%" PRIu64 "/%" PRIu64
+		            " other=%" PRIu64 "/%" PRIu64 " open=%" PRIu64 "/%" PRIu64 "\n",
+		            key.first, key.second, row.commands, kib(row.bytes), row.classes[CensusDead],
+		            kib(row.class_bytes[CensusDead]), row.classes[CensusLive],
+		            kib(row.class_bytes[CensusLive]), row.classes[CensusAlias],
+		            kib(row.class_bytes[CensusAlias]), row.classes[CensusMixed],
+		            kib(row.class_bytes[CensusMixed]), row.classes[CensusOther],
+		            kib(row.class_bytes[CensusOther]), row.commands - resolved,
+		            kib(row.bytes - resolved_bytes));
+	}
+	static constexpr const char* Classes[] = {"dead", "live", "alias", "mixed", "other", "open"};
+	static constexpr const char* Types[]   = {"reserved", "prt",   "pool-reserved", "direct", "flexible",
+	                                          "pooled",   "stack", "code",          "runtime"};
+	for (const auto& example: examples) {
+		const auto& record = example.record;
+		std::printf("unmap-dead:   %s #%" PRIu64 " t=%.3f va=0x%016" PRIx64 "+0x%" PRIx64
+		            " phys=0x%" PRIx64 " pieces=%u type=%s backing=%u dirty_kib=%" PRIu64
+		            " released_kib=%" PRIu64 " mapped_again_kib=%" PRIu64 " unmap entry=+0x%" PRIx64
+		            " via=+0x%" PRIx64 " caller=0x%016" PRIx64 " | after_us=%" PRId64
+		            " event va=0x%016" PRIx64 " phys=0x%" PRIx64 "+0x%" PRIx64 " entry=+0x%" PRIx64
+		            " via=+0x%" PRIx64 " caller=0x%016" PRIx64 "\n",
+		            Classes[example.cls], record.id, record.unmap_time, record.vaddr, record.size,
+		            record.phys, record.pieces,
+		            record.type >= 0 && record.type < static_cast<int>(std::size(Types))
+		                ? Types[record.type]
+		                : "-",
+		            record.backing, kib(record.dirty), kib(record.dead), kib(record.live),
+		            record.frames.entry, record.frames.via, record.frames.caller,
+		            example.after_ns / 1000, example.event_vaddr, example.event_phys,
+		            example.event_size, example.event.entry, example.event.via,
+		            example.event.caller);
+	}
+	std::fflush(stdout);
+}
+
+// KYTY_UNMAP_DEFER (memory.h): the mode and its options as read once (-1: not read yet), the
+// number of pending physical ranges (the kernel's hooks leave at once while it is 0) and the
+// count of resolutions made here. The books themselves stand behind PhysicalMemory.
+namespace {
+std::atomic<int8_t>   g_unmap_defer_mode {-1};
+std::atomic<bool>     g_unmap_defer_fill {false};
+std::atomic<bool>     g_unmap_defer_protect {false};
+std::atomic<uint32_t> g_unmap_defer_faults {0};
+std::atomic<uint64_t> g_unmap_defer_pending {0};
+std::atomic<uint64_t> g_unmap_defer_generation {0};
+std::atomic<uint64_t> g_unmap_defer_next_id {1};
+// A release of direct memory is unmapping what is still mapped of it: verify compares those
+// records right after their unmap command, the release drops them in the same call.
+thread_local bool t_unmap_defer_releasing = false;
+} // namespace
+
+static int8_t ReadUnmapDeferEnvironment() noexcept {
+	auto        mode    = UnmapDeferMode::Off;
+	bool        fill    = false;
+	bool        protect = false;
+	const char* value   = std::getenv("KYTY_UNMAP_DEFER");
+	if (value != nullptr) {
+		std::string_view text(value);
+		const auto       comma = text.find(',');
+		const auto       head  = text.substr(0, comma);
+		mode = head == "1"        ? UnmapDeferMode::On
+		       : head == "verify" ? UnmapDeferMode::Verify
+		       : head == "ab"     ? UnmapDeferMode::Ab
+		                          : UnmapDeferMode::Off;
+		text    = comma == std::string_view::npos ? std::string_view {} : text.substr(comma + 1);
+		protect = mode == UnmapDeferMode::Verify;
+		if (comma != std::string_view::npos && text.empty()) {
+			mode = UnmapDeferMode::Off; // Not a form of the switch: off.
+		}
+		while (!text.empty()) {
+			const auto next   = text.find(',');
+			const auto option = text.substr(0, next);
+			if (mode == UnmapDeferMode::Verify && option == "fill") {
+				fill = true;
+			} else if (mode == UnmapDeferMode::Verify && option == "noprotect") {
+				protect = false;
+			} else {
+				mode = UnmapDeferMode::Off;
+			}
+			text = next == std::string_view::npos ? std::string_view {} : text.substr(next + 1);
+		}
+	}
+	int8_t unread = -1;
+	if (g_unmap_defer_mode.compare_exchange_strong(unread, static_cast<int8_t>(mode),
+	                                               std::memory_order_relaxed)) {
+		g_unmap_defer_fill.store(fill && mode == UnmapDeferMode::Verify, std::memory_order_relaxed);
+		g_unmap_defer_protect.store(protect && mode == UnmapDeferMode::Verify,
+		                            std::memory_order_relaxed);
+		return static_cast<int8_t>(mode);
+	}
+	return unread;
+}
+
+UnmapDeferMode GetUnmapDeferMode() noexcept {
+	auto mode = g_unmap_defer_mode.load(std::memory_order_relaxed);
+	if (mode < 0) [[unlikely]] {
+		mode = ReadUnmapDeferEnvironment();
+	}
+	return static_cast<UnmapDeferMode>(mode);
+}
+
+uint64_t UnmapDeferGeneration() noexcept {
+	return g_unmap_defer_generation.load(std::memory_order_relaxed);
+}
+
+// Defined behind PhysicalMemory. MakeOffer: the unmapping thread, before the unmap command;
+// AfterUnmap: after it. Release, Mapped: PhysicalMemory's own hooks (the state lock is held).
+// BeforeMap, BeforeGuestMap, BeforeRelease: ahead of a mapping of the physical range, of a new
+// mapping at the guest addresses and of a release, outside the state lock, where the GPU thread
+// can be asked.
+static bool UnmapDeferMakeOffer(UnmapDeferOffer& offer, uint64_t vaddr, uint64_t size);
+static void UnmapDeferAfterUnmap(const UnmapDeferOffer& offer);
+static void UnmapDeferRelease(uint64_t phys, uint64_t len) noexcept;
+static void UnmapDeferMapped(uint64_t vaddr, uint64_t phys, uint64_t len) noexcept;
+static void UnmapDeferBeforeMap(uint64_t phys, uint64_t len);
+static void UnmapDeferBeforeGuestMap(uint64_t vaddr, uint64_t size);
+static void UnmapDeferBeforeRelease(uint64_t phys, uint64_t len);
+
+// Defined behind PhysicalMemory, whose mappings it reads.
+static void DeadCensusUnmap(uint64_t vaddr, uint64_t size, uint8_t backing, int type,
+                            uint64_t dirty);
+
 static void MapGpuRange(uint64_t vaddr, uint64_t size) {
 	g_guest_map_epoch.fetch_add(1, std::memory_order_acq_rel);
 #if defined(KYTY_VIRTUAL_MEMORY_ALLOCATION_TESTS)
@@ -160,10 +816,17 @@ static void MapGpuRange(uint64_t vaddr, uint64_t size) {
 	if (g_gpu_resources == nullptr || !IsGpuAddressRange(vaddr, size)) {
 		return;
 	}
+	if (GpuRangeCallersEnabled()) [[unlikely]] {
+		NoteGpuRangeCaller(1, vaddr, size, 0, -1);
+	}
+	UnmapDeferBeforeGuestMap(vaddr, size); // KYTY_UNMAP_DEFER.
 	GetGpuResources().MapMemory(vaddr, size);
 }
 
-static void UnmapGpuRange(uint64_t vaddr, uint64_t size) {
+// `backing`: what the unmap does to the range's memory (RenderContext::UNMAP_BACKING_*; 0, kept,
+// also stands for "not known"). `type`: the VirtualRangeType of the run's first fragment for the
+// caller diagnostic, -1 where the caller has none (a range that is reserved or free already).
+static void UnmapGpuRange(uint64_t vaddr, uint64_t size, uint8_t backing = 0, int type = -1) {
 	g_guest_map_epoch.fetch_add(1, std::memory_order_acq_rel);
 #if defined(KYTY_VIRTUAL_MEMORY_ALLOCATION_TESTS)
 	if (g_test_gpu_range != nullptr) g_test_gpu_range(false, vaddr, size);
@@ -171,7 +834,28 @@ static void UnmapGpuRange(uint64_t vaddr, uint64_t size) {
 	if (g_gpu_resources == nullptr || !IsGpuAddressRange(vaddr, size)) {
 		return;
 	}
-	GetGpuResources().UnmapMemory(vaddr, size);
+	if (GpuRangeCallersEnabled()) [[unlikely]] {
+		NoteGpuRangeCaller(2, vaddr, size, backing, type);
+	}
+	// KYTY_UNMAP_DEFER: the direct memory behind a range whose owner is being unmapped (`type` is
+	// known) and whose memory keeps its bytes. Never for the cleanup ahead of a new mapping.
+	UnmapDeferOffer offer;
+	const bool      offered = g_unmap_defer_mode.load(std::memory_order_relaxed) != 0 &&
+	                          type >= 0 && backing == Graphics::RenderContext::UNMAP_BACKING_KEPT &&
+	                          UnmapDeferMakeOffer(offer, vaddr, size);
+	const auto*     defer   = offered ? &offer : nullptr;
+	if (UnmapDeadCensusEnabled()) [[unlikely]] {
+		uint64_t dirty = 0;
+		GetGpuResources().UnmapMemory(vaddr, size, backing, &dirty, defer);
+		if (dirty != 0) {
+			DeadCensusUnmap(vaddr, size, backing, type, dirty);
+		}
+	} else {
+		GetGpuResources().UnmapMemory(vaddr, size, backing, nullptr, defer);
+	}
+	if (offered) [[unlikely]] {
+		UnmapDeferAfterUnmap(offer);
+	}
 }
 
 static bool DecodeMemoryProtection(int prot, VirtualMemory::Mode* mode) {
@@ -865,7 +1549,37 @@ static uint64_t FindGuestFreeRange(uint64_t search_addr, uint64_t size, uint64_t
 	return addr;
 }
 
+static std::atomic<BackingWriteHook> g_backing_write_hook {nullptr};
+static std::atomic<void*>            g_backing_write_context {nullptr};
+static std::atomic<BackingWriteWatch> g_backing_write_watch {nullptr};
+
+void SetBackingWriteWatch(BackingWriteWatch watch) noexcept {
+	g_backing_write_watch.store(watch, std::memory_order_release);
+}
+
+void SetBackingWriteHook(BackingWriteHook hook, void* context) noexcept {
+	if (hook == nullptr) {
+		g_backing_write_hook.store(nullptr, std::memory_order_release);
+		g_backing_write_context.store(nullptr, std::memory_order_release);
+		return;
+	}
+	g_backing_write_context.store(context, std::memory_order_release);
+	g_backing_write_hook.store(hook, std::memory_order_release);
+}
+
 bool TryWriteBacking(uint64_t vaddr, const void* data, uint64_t size) {
+	if (const auto watch = g_backing_write_watch.load(std::memory_order_acquire); watch != nullptr)
+	    [[unlikely]] {
+		watch(vaddr, size);
+	}
+	if (const auto hook = g_backing_write_hook.load(std::memory_order_acquire); hook != nullptr)
+	    [[unlikely]] {
+		auto* context = g_backing_write_context.load(std::memory_order_acquire);
+		hook(context, vaddr, size, false);
+		const bool written = g_guest_address_space->TryWriteBacking(vaddr, data, size);
+		hook(context, vaddr, size, true);
+		return written;
+	}
 	return g_guest_address_space->TryWriteBacking(vaddr, data, size);
 }
 
@@ -880,6 +1594,15 @@ bool TryReadBufferBacking(uint64_t vaddr, void* data, uint64_t size) {
 		}
 		auto& buffers = GetGpuResources().GetBufferCache();
 		if (buffers.HasGpuDirtyBytes(vaddr, size)) {
+			// KYTY_GUEST_READ_EXACT: the command processor's own read of GPU-written bytes whose
+			// write is older than the one their page waits for. The caller wants the value, so
+			// no instruction has to be decoded.
+			if (GuestReadExact::Active() && size <= Graphics::BufferCache::ExactReadMaxBytes &&
+			    GetGpuResources().ReadExact(vaddr, data, size, 0,
+			                                Common::FrameTrace::SourceCpRead)) [[unlikely]] {
+				return true;
+			}
+			const Common::FrameTrace::SourceScope source(Common::FrameTrace::SourceCpRead);
 			buffers.ReadMemory(vaddr, size);
 		}
 	}
@@ -934,17 +1657,109 @@ void InstallGpuResources(Graphics::RenderContext* resources) noexcept {
 	g_gpu_resources = resources;
 }
 
-bool HandleGpuFault(Graphics::PageFaultAccess access, uint64_t fault_vaddr) noexcept {
-	return g_gpu_resources != nullptr && g_gpu_resources->HandleFault(access, fault_vaddr);
+bool HandleGpuFault(Graphics::PageFaultAccess access, uint64_t fault_vaddr,
+                    uint64_t fault_rip) noexcept {
+	// KYTY_FLIP_STATS: handled faults and their handler time, by thread class and access.
+	if (Common::FlipStats::Collecting()) [[unlikely]] {
+		const auto start   = Common::Tsc::Ticks();
+		const bool handled = g_gpu_resources != nullptr &&
+		                     g_gpu_resources->HandleFault(access, fault_vaddr, fault_rip);
+		if (handled) {
+			Common::FlipStats::NoteFault(access == Graphics::PageFaultAccess::Write,
+			                             Common::Tsc::Ticks() - start);
+		}
+		return handled;
+	}
+	return g_gpu_resources != nullptr &&
+	       g_gpu_resources->HandleFault(access, fault_vaddr, fault_rip);
 }
 
 bool TryReadGpuCleanBytes(uint64_t vaddr, void* data, uint64_t size) noexcept {
 	return g_gpu_resources != nullptr && g_gpu_resources->ReadCleanBytes(vaddr, data, size);
 }
 
+namespace GuestReadExact {
+
+Mode ParseMode(const char* text) noexcept {
+	if (text == nullptr || *text == '\0' || std::strcmp(text, "0") == 0) {
+		return Mode::Off;
+	}
+	if (std::strcmp(text, "1") == 0) {
+		return Mode::On;
+	}
+	if (std::strcmp(text, "verify") == 0) {
+		return Mode::Verify;
+	}
+	if (std::strcmp(text, "ab") == 0) {
+		return Mode::Ab;
+	}
+	std::printf("KYTY_GUEST_READ_EXACT=%s is not one of 0, 1, verify, ab: off\n", text);
+	return Mode::Off;
+}
+
+std::atomic<Mode> g_mode {ParseMode(std::getenv("KYTY_GUEST_READ_EXACT"))};
+
+} // namespace GuestReadExact
+
+bool ReadGpuExact(uint64_t vaddr, void* data, uint64_t size, uint64_t fault_rip,
+                  uint8_t source) noexcept {
+	return g_gpu_resources != nullptr &&
+	       g_gpu_resources->ReadExact(vaddr, data, size, fault_rip, source);
+}
+
+void NoteGpuExactUndecodable(uint64_t fault_vaddr, uint64_t fault_rip, bool store) noexcept {
+	if (g_gpu_resources != nullptr) {
+		g_gpu_resources->NoteExactUndecodable(fault_vaddr, fault_rip, store);
+	}
+}
+
+bool WriteGpuExact(uint64_t vaddr, const void* data, uint64_t size, uint64_t fault_rip,
+                   bool* verify_native) noexcept {
+	return g_gpu_resources != nullptr &&
+	       g_gpu_resources->WriteExact(vaddr, data, size, fault_rip, verify_native);
+}
+
+bool IsGpuWrittenPageHint(uint64_t vaddr) noexcept {
+	return g_gpu_resources != nullptr && g_gpu_resources->IsGpuWrittenPageHint(vaddr);
+}
+
+static std::atomic<uint64_t> g_exact_native_stores_compared {0};
+
+uint64_t GpuExactNativeStoresCompared() noexcept {
+	return g_exact_native_stores_compared.load(std::memory_order_relaxed);
+}
+
+void VerifyGpuExactStore(uint64_t vaddr, const uint8_t* predicted, const uint8_t* stored,
+                         uint64_t size, uint64_t expected_rip, uint64_t rip, bool matches) noexcept {
+	if (matches) {
+		// Counted only: this runs inside the exception handler of a guest thread, on its stack.
+		// The GPU thread's verify lines carry the count.
+		g_exact_native_stores_compared.fetch_add(1, std::memory_order_relaxed);
+		return;
+	}
+	char predicted_text[65] = "";
+	char stored_text[65]    = "";
+	for (uint64_t i = 0; i < size && i < 32; i++) {
+		std::snprintf(predicted_text + 2 * i, 3, "%02x", static_cast<unsigned>(predicted[i]));
+		std::snprintf(stored_text + 2 * i, 3, "%02x", static_cast<unsigned>(stored[i]));
+	}
+	std::printf("guest-read-exact: verify store difference addr=0x%" PRIx64 " size=%" PRIu64
+	            " predicted=%s native=%s expected_rip=0x%" PRIx64 " rip=0x%" PRIx64
+	            " (bytes in memory order; compared after the instruction ran natively)\n",
+	            vaddr, size, predicted_text, stored_text, expected_rip, rip);
+	std::fflush(stdout);
+	EXIT("guest-read-exact: the decoded store and the native store differ\n");
+}
+
 bool GpuWriteInFlightAt(uint64_t vaddr) noexcept {
 	return g_gpu_resources == nullptr || !Graphics::GuestGpu::IsGpuThread() ||
 	       g_gpu_resources->GetBufferCache().HasInFlightWriteAt(vaddr);
+}
+
+GpuExactRead TryReadGpuExactDword(uint64_t vaddr, uint32_t& value, GpuExactMode mode,
+                                  GpuExactInfo* info) noexcept {
+	return g_gpu_resources != nullptr ? g_gpu_resources->ReadExactDword(vaddr, value, mode, info)
+	                                  : GpuExactRead::NotGpuThread;
 }
 
 void TraceGpuDirtyRead(const char* what, uint64_t vaddr) noexcept {
@@ -1357,6 +2172,8 @@ bool PhysicalMemory::Release(uint64_t start, size_t len) {
 		m_physical.emplace(right.start_addr, right);
 	}
 	AddFreeRange(m_free, start, len);
+	DeadCensusRelease(start, len); // KYTY_UNMAP_DEAD_CENSUS.
+	UnmapDeferRelease(start, len); // KYTY_UNMAP_DEFER: what is pending of it is dropped.
 	return true;
 }
 
@@ -1371,8 +2188,10 @@ bool PhysicalMemory::Map(uint64_t vaddr, uint64_t phys_addr, size_t len) {
 		return false;
 	}
 
+	UnmapDeferMapped(vaddr, phys_addr, len); // KYTY_UNMAP_DEFER: nothing of it may be pending.
 	m_mappings.emplace_hint(next, vaddr, Mapping {phys_addr, len});
 	RemoveFreeRange(m_automatic_free, phys_addr, len);
+	DeadCensusMap(vaddr, phys_addr, len); // KYTY_UNMAP_DEAD_CENSUS.
 	NoteDirectMapEvent(1, vaddr, phys_addr, len);
 	for (const auto& [other_va, other]: m_mappings) {
 		if (DirectMapDiagEnabled() && other_va != vaddr && other.start_addr < phys_addr + len &&
@@ -1513,6 +2332,907 @@ std::vector<VirtualRanges::Range> PhysicalMemory::FindMappings(uint64_t phys_add
 		}
 	}
 	return mappings;
+}
+
+// KYTY_UNMAP_DEFER (memory.h): the books of the deferral, which physical ranges hold bytes that
+// are still only in the buffer cache's buffers. Kernel calls change them under the memory
+// operation lock. The GPU thread registers inside the unmap command (the unmapping thread waits
+// for it and holds that lock) and publishes later, when the lock may be anyone's: the mutex here
+// makes a publication and a release exclusive, so nothing is ever written into released memory.
+// It is a leaf lock; no graphics call is made under it.
+namespace {
+constexpr uint64_t DeferPage        = 0x4000;
+constexpr uint32_t DeferFillPattern = 0xDEFE22EDu;
+constexpr size_t   DeferReasons     = static_cast<size_t>(UnmapDeferReason::Count);
+
+struct DeferTag {
+	uint64_t id    = 0;
+	uint64_t delta = 0; // Guest address minus physical offset (wraps); constant over a range.
+};
+struct DeferRecord {
+	uint64_t vaddr = 0, size = 0; // The unmapped range.
+	// What is still pending, by guest address: begin -> (end, guest address - physical offset).
+	std::map<uint64_t, std::pair<uint64_t, uint64_t>> parts;
+	uint64_t bytes = 0, pending = 0;
+	int64_t  unmap_ns = 0;
+	// verify: the unmap published. opened: being read, its alias pages are accessible.
+	// compared: the comparison ahead of a release was made.
+	bool verify = false, opened = false, compared = false;
+};
+struct DeferSums {
+	uint64_t offers = 0, aliased = 0, not_direct = 0, records = 0, bytes = 0;
+	uint64_t dropped = 0, dropped_bytes = 0, partial = 0, unverified = 0, abandoned = 0;
+	uint64_t resolved[DeferReasons] {};
+	uint64_t published_bytes = 0, verified = 0, verified_bytes = 0, fills = 0, fill_bytes = 0;
+	// From the unmap to the release that ended the record: < 100 us, < 1 ms, < 10 ms, < 100 ms,
+	// more.
+	uint64_t drop_delay[5] {};
+};
+struct DeferState {
+	std::mutex mutex;
+	// Pending physical ranges: begin -> (end, record and address delta). No two overlap.
+	std::map<uint64_t, std::pair<uint64_t, DeferTag>> pending;
+	std::unordered_map<uint64_t, DeferRecord>         records;
+	DeferSums                                         window, total;
+	uint64_t pending_bytes = 0, peak_pending_bytes = 0, protect_calls = 0;
+	bool     events = false, handler = false;
+	std::chrono::steady_clock::time_point printed = std::chrono::steady_clock::now();
+};
+DeferState& GetDeferState() {
+	static DeferState state;
+	return state;
+}
+
+template <typename Change>
+void DeferCount(DeferState& state, Change&& change) {
+	change(state.window);
+	change(state.total);
+	state.events = true;
+}
+
+uint8_t* DeferAlias() noexcept {
+	return reinterpret_cast<uint8_t*>(g_guest_address_space->GetBackingBase());
+}
+
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+// verify: nothing but the protection below makes a page of the backing alias inaccessible, so an
+// access violation inside the alias is an emulator access to the page of a pending range.
+LONG CALLBACK DeferProtectHandler(EXCEPTION_POINTERS* info) {
+	const auto* record = info->ExceptionRecord;
+	if (record->ExceptionCode != EXCEPTION_ACCESS_VIOLATION || record->NumberParameters < 2 ||
+	    g_guest_address_space == nullptr) {
+		return EXCEPTION_CONTINUE_SEARCH;
+	}
+	const auto address = static_cast<uint64_t>(record->ExceptionInformation[1]);
+	const auto base    = g_guest_address_space->GetBackingBase();
+	if (address < base || address - base >= g_guest_address_space->GetBackingSize()) {
+		return EXCEPTION_CONTINUE_SEARCH;
+	}
+	const auto image = reinterpret_cast<uint64_t>(GetModuleHandleW(nullptr));
+	EXIT("unmap-defer-verify: UNSAFE: the emulator %s the backing of a pending range before its "
+	     "resolution: physical offset 0x%016" PRIx64 ", instruction +0x%" PRIx64 "\n",
+	     record->ExceptionInformation[0] == 1 ? "wrote" : "read", address - base,
+	     reinterpret_cast<uint64_t>(record->ExceptionAddress) - image);
+	return EXCEPTION_CONTINUE_SEARCH;
+}
+#endif
+
+void DeferSetAccess(DeferState& state, uint64_t begin, uint64_t end, bool accessible) {
+	if (begin >= end) {
+		return;
+	}
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+	DWORD previous = 0;
+	if (VirtualProtect(DeferAlias() + begin, end - begin,
+	                   accessible ? PAGE_READWRITE : PAGE_NOACCESS, &previous) == 0) {
+		EXIT("unmap-defer-verify: the backing alias could not be protected at 0x%016" PRIx64
+		     "+0x%" PRIx64 ": 0x%08" PRIx32 "\n",
+		     begin, end - begin, static_cast<uint32_t>(GetLastError()));
+	}
+	state.protect_calls++;
+#else
+	(void)state;
+	(void)accessible;
+#endif
+}
+
+// verify with protection: the alias pages over [begin, end) are no-access exactly where a pending
+// range of a record that is not being read lies in them. Records do not share a page: an unmapped
+// range and the direct mappings behind it are whole pages.
+void DeferReprotect(DeferState& state, uint64_t begin, uint64_t end) {
+	if (!g_unmap_defer_protect.load(std::memory_order_relaxed) || begin >= end) {
+		return;
+	}
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+	if (!state.handler) {
+		state.handler = true;
+		AddVectoredExceptionHandler(1, DeferProtectHandler);
+	}
+#endif
+	begin   = begin & ~(DeferPage - 1);
+	end     = (end + DeferPage - 1) & ~(DeferPage - 1);
+	auto it = state.pending.upper_bound(begin);
+	if (it != state.pending.begin() && std::prev(it)->second.first > begin) {
+		--it;
+	}
+	uint64_t cursor = begin;
+	for (; it != state.pending.end() && it->first < end && cursor < end; ++it) {
+		const auto record = state.records.find(it->second.second.id);
+		if (record == state.records.end() || record->second.opened) {
+			continue;
+		}
+		const auto first = std::max(cursor, it->first & ~(DeferPage - 1));
+		const auto last  = std::min(end, (it->second.first + DeferPage - 1) & ~(DeferPage - 1));
+		if (first >= last) {
+			continue;
+		}
+		DeferSetAccess(state, cursor, first, true);
+		DeferSetAccess(state, first, last, false);
+		cursor = last;
+	}
+	DeferSetAccess(state, cursor, end, true);
+}
+
+// verify,fill: the dword 0xDEFE22ED at the multiples of four of the physical offset.
+void DeferFill(uint64_t begin, uint64_t end) {
+	static const auto block = [] {
+		std::array<uint8_t, 4096> bytes {};
+		for (size_t i = 0; i < bytes.size(); i++) {
+			bytes[i] = static_cast<uint8_t>(DeferFillPattern >> (8u * (i & 3u)));
+		}
+		return bytes;
+	}();
+	auto* alias = DeferAlias();
+	for (auto at = begin; at < end;) {
+		const auto phase = at & (block.size() - 1);
+		const auto count = std::min<uint64_t>(end - at, block.size() - phase);
+		std::memcpy(alias + at, block.data() + phase, count);
+		at += count;
+	}
+}
+
+void DeferStorePending(DeferState& state) {
+	g_unmap_defer_pending.store(state.pending.size(), std::memory_order_relaxed);
+}
+
+enum class DeferEnd : uint8_t { Release, Resolved, Abandoned };
+
+// Takes [begin, end) of the physical ranges out of the books: a release drops it, a resolution by
+// the buffer cache has published or compared it. The lock is held.
+void DeferTake(DeferState& state, uint64_t begin, uint64_t end, DeferEnd how) {
+	using Common::DebugCounters::Counter;
+	const bool release = how == DeferEnd::Release;
+	const auto now     = DeadCensusNowNs();
+	std::vector<std::pair<uint64_t, uint64_t>> taken;
+	DeadCensusCut(state.pending, begin, end, [&](uint64_t first, uint64_t last, DeferTag tag) {
+		taken.emplace_back(first, last);
+		const auto bytes = last - first;
+		state.pending_bytes -= bytes;
+		const auto found = state.records.find(tag.id);
+		if (found == state.records.end()) {
+			return;
+		}
+		auto& record = found->second;
+		DeadCensusCut(record.parts, first + tag.delta, last + tag.delta,
+		              [](uint64_t, uint64_t, uint64_t) {});
+		record.pending -= bytes;
+		if (release) {
+			DeferCount(state, [&](DeferSums& sums) {
+				sums.dropped_bytes += bytes;
+				sums.partial += record.pending != 0 ? 1 : 0;
+			});
+			Common::DebugCounters::Add(Counter::UnmapDeferDroppedBytes, bytes);
+		}
+		if (record.pending != 0) {
+			return;
+		}
+		if (release) {
+			const auto after  = now - record.unmap_ns;
+			const int  bucket = after < 100'000       ? 0
+			                    : after < 1'000'000   ? 1
+			                    : after < 10'000'000  ? 2
+			                    : after < 100'000'000 ? 3
+			                                          : 4;
+			const bool unverified = record.verify && !record.compared;
+			DeferCount(state, [&](DeferSums& sums) {
+				sums.dropped++;
+				sums.drop_delay[bucket]++;
+				sums.unverified += unverified ? 1 : 0;
+			});
+			Common::DebugCounters::Add(Counter::UnmapDeferDropped);
+		}
+		state.records.erase(found);
+		g_unmap_defer_generation.fetch_add(1, std::memory_order_relaxed);
+	});
+	for (const auto& [first, last]: taken) {
+		DeferReprotect(state, first, last);
+	}
+	if (release && g_unmap_defer_fill.load(std::memory_order_relaxed)) {
+		for (const auto& [first, last]: taken) {
+			DeferFill(first, last);
+			DeferCount(state, [&](DeferSums& sums) {
+				sums.fills++;
+				sums.fill_bytes += last - first;
+			});
+		}
+	}
+	DeferStorePending(state);
+}
+
+// The records with a pending range inside [phys, phys + len). The lock is held.
+std::vector<uint64_t> DeferRecordsIn(DeferState& state, uint64_t phys, uint64_t len,
+                                     bool uncompared_only) {
+	std::vector<uint64_t> ids;
+	const auto            end = phys + len;
+	auto                  it  = state.pending.upper_bound(phys);
+	if (it != state.pending.begin() && std::prev(it)->second.first > phys) {
+		--it;
+	}
+	for (; it != state.pending.end() && it->first < end; ++it) {
+		const auto id = it->second.second.id;
+		if (std::find(ids.begin(), ids.end(), id) != ids.end()) {
+			continue;
+		}
+		if (uncompared_only) {
+			const auto record = state.records.find(id);
+			if (record == state.records.end() || !record->second.verify ||
+			    record->second.compared) {
+				continue;
+			}
+		}
+		ids.push_back(id);
+	}
+	return ids;
+}
+
+// The parts of a record's pending bytes inside the guest range: visit(guest address, physical
+// offset, size). The lock is held.
+template <typename Visit>
+void DeferForEachPart(const DeferRecord& record, uint64_t vaddr, uint64_t size, Visit&& visit) {
+	const auto end = vaddr + size;
+	auto       it  = record.parts.upper_bound(vaddr);
+	if (it != record.parts.begin() && std::prev(it)->second.first > vaddr) {
+		--it;
+	}
+	for (; it != record.parts.end() && it->first < end; ++it) {
+		const auto first = std::max(it->first, vaddr);
+		const auto last  = std::min(it->second.first, end);
+		if (first < last) {
+			visit(first, first - it->second.second, last - first);
+		}
+	}
+}
+
+void DeferResolveOnGpu(std::span<const uint64_t> ids, UnmapDeferReason reason) {
+	if (!ids.empty() && g_gpu_resources != nullptr) {
+		GetGpuResources().ResolveDeferredUnmaps(ids, reason);
+	}
+}
+} // namespace
+
+static bool UnmapDeferMakeOffer(UnmapDeferOffer& offer, uint64_t vaddr, uint64_t size) {
+	const auto mode = GetUnmapDeferMode();
+	if (g_physical_memory == nullptr || g_guest_address_space == nullptr ||
+	    mode == UnmapDeferMode::Off ||
+	    (mode == UnmapDeferMode::Ab &&
+	     !Common::AbSwitch::Enabled(Common::AbSwitch::BARRIER_LITE))) {
+		return false;
+	}
+	const auto  end      = vaddr + size;
+	const auto& mappings = g_physical_memory->GetMappings();
+	auto        it       = mappings.upper_bound(vaddr);
+	if (it != mappings.begin()) {
+		--it;
+	}
+	for (; it != mappings.end() && it->first < end; ++it) {
+		const auto first = std::max(it->first, vaddr);
+		const auto last  = std::min(it->first + it->second.size, end);
+		if (first < last) {
+			offer.pieces.push_back(
+			    {first, it->second.start_addr + (first - it->first), last - first});
+		}
+	}
+	if (offer.pieces.empty()) {
+		return false; // No direct memory behind the range.
+	}
+	// Only plain direct allocations: their memory comes back through sceKernelReleaseDirectMemory
+	// alone. Automatic and pool memory is handed out again without a release.
+	bool not_direct = false;
+	for (const auto& piece: offer.pieces) {
+		std::vector<PhysicalMemory::AllocatedBlock> blocks;
+		if (!g_physical_memory->GetAllocatedSpan(piece.phys, piece.size, false, &blocks) ||
+		    std::any_of(blocks.begin(), blocks.end(), [](const auto& block) {
+			    return block.kind != PhysicalMemory::AllocationKind::Direct;
+		    })) {
+			not_direct = true;
+			break;
+		}
+	}
+	// Another mapping of the same pages that the unmap leaves alive keeps the bytes readable, and
+	// two addresses of the range itself over the same pages would be two records of one range.
+	bool aliased = false;
+	if (!not_direct &&
+	    (g_unmap_defer_faults.load(std::memory_order_relaxed) & UnmapDeferFaultAlias) == 0) {
+		for (size_t i = 0; i < offer.pieces.size() && !aliased; i++) {
+			const auto& piece = offer.pieces[i];
+			for (const auto& [other_va, other]: mappings) {
+				const auto first = std::max(piece.phys, other.start_addr);
+				const auto last  = std::min(piece.phys + piece.size, other.start_addr + other.size);
+				if (first < last &&
+				    other_va + (first - other.start_addr) != piece.vaddr + (first - piece.phys)) {
+					aliased = true;
+					break;
+				}
+			}
+		}
+	}
+	auto&           state = GetDeferState();
+	std::lock_guard lock(state.mutex);
+	DeferCount(state, [&](DeferSums& sums) {
+		(not_direct ? sums.not_direct : aliased ? sums.aliased : sums.offers)++;
+	});
+	if (not_direct || aliased) {
+		return false;
+	}
+	offer.id     = g_unmap_defer_next_id.fetch_add(1, std::memory_order_relaxed);
+	offer.vaddr  = vaddr;
+	offer.size   = size;
+	offer.verify = mode == UnmapDeferMode::Verify;
+	return true;
+}
+
+bool UnmapDeferCovers(const UnmapDeferOffer& offer, uint64_t vaddr, uint64_t size) noexcept {
+	const auto end = vaddr + size;
+	auto       at  = vaddr;
+	for (const auto& piece: offer.pieces) { // In guest address order.
+		if (piece.vaddr > at) {
+			break;
+		}
+		at = std::max(at, piece.vaddr + piece.size);
+		if (at >= end) {
+			return true;
+		}
+	}
+	return at >= end;
+}
+
+void UnmapDeferRegister(const UnmapDeferOffer& offer, uint64_t vaddr, uint64_t size) noexcept {
+	using Common::DebugCounters::Counter;
+	auto&           state = GetDeferState();
+	std::lock_guard lock(state.mutex);
+	const auto [found, created] = state.records.try_emplace(offer.id);
+	auto&      record           = found->second;
+	if (created) {
+		record.vaddr    = offer.vaddr;
+		record.size     = offer.size;
+		record.verify   = offer.verify;
+		record.unmap_ns = DeadCensusNowNs();
+		DeferCount(state, [](DeferSums& sums) { sums.records++; });
+		Common::DebugCounters::Add(Counter::UnmapDefer);
+	}
+	const auto end    = vaddr + size;
+	const auto faults = g_unmap_defer_faults.load(std::memory_order_relaxed);
+	for (const auto& piece: offer.pieces) {
+		const auto first = std::max(piece.vaddr, vaddr);
+		const auto last  = std::min(piece.vaddr + piece.size, end);
+		if (first >= last) {
+			continue;
+		}
+		const auto bytes = last - first;
+		// Tests: the offset a wrong piece table would give.
+		const auto phys = piece.phys + (first - piece.vaddr) +
+		                  ((faults & UnmapDeferFaultOffset) != 0 ? DeferPage : 0);
+		// A pending range has no mapping, so no unmap can hold bytes of it again.
+		const auto following = state.pending.upper_bound(phys);
+		if ((following != state.pending.begin() && std::prev(following)->second.first > phys) ||
+		    (following != state.pending.end() && following->first < phys + bytes)) {
+			EXIT("unmap-defer%s: UNSAFE: an unmap of 0x%016" PRIx64 "+0x%" PRIx64
+			     " holds GPU-written bytes of direct memory 0x%016" PRIx64 "+0x%" PRIx64
+			     " that is pending already\n",
+			     record.verify ? "-verify" : "", offer.vaddr, offer.size, phys, bytes);
+		}
+		state.pending.emplace(phys, std::pair {phys + bytes, DeferTag {offer.id, first - phys}});
+		record.parts.emplace(first, std::pair {last, first - phys});
+		record.bytes += bytes;
+		record.pending += bytes;
+		state.pending_bytes += bytes;
+		state.peak_pending_bytes = std::max(state.peak_pending_bytes, state.pending_bytes);
+		DeferCount(state, [&](DeferSums& sums) { sums.bytes += bytes; });
+		Common::DebugCounters::Add(Counter::UnmapDeferBytes, bytes);
+		DeferReprotect(state, phys, phys + bytes);
+	}
+	DeferStorePending(state);
+}
+
+bool UnmapDeferIsPending(uint64_t id) noexcept {
+	auto&           state = GetDeferState();
+	std::lock_guard lock(state.mutex);
+	return state.records.contains(id);
+}
+
+void UnmapDeferOpen(uint64_t id) noexcept {
+	auto&           state = GetDeferState();
+	std::lock_guard lock(state.mutex);
+	const auto      found = state.records.find(id);
+	if (found == state.records.end() || found->second.opened) {
+		return;
+	}
+	found->second.opened = true;
+	for (const auto& [begin, part]: found->second.parts) {
+		DeferReprotect(state, begin - part.second, part.first - part.second);
+	}
+}
+
+uint64_t UnmapDeferPublish(uint64_t id, uint64_t vaddr, const uint8_t* bytes,
+                           uint64_t size) noexcept {
+	auto&           state = GetDeferState();
+	std::lock_guard lock(state.mutex);
+	const auto      found = state.records.find(id);
+	if (found == state.records.end()) {
+		return 0;
+	}
+	uint64_t written = 0;
+	DeferForEachPart(found->second, vaddr, size, [&](uint64_t at, uint64_t phys, uint64_t count) {
+		std::memcpy(DeferAlias() + phys, bytes + (at - vaddr), count);
+		written += count;
+	});
+	DeferCount(state, [&](DeferSums& sums) { sums.published_bytes += written; });
+	Common::DebugCounters::Add(Common::DebugCounters::Counter::UnmapDeferPublishedBytes, written);
+	return written;
+}
+
+uint64_t UnmapDeferCompare(uint64_t id, uint64_t vaddr, const uint8_t* bytes, uint64_t size,
+                           UnmapDeferReason reason) noexcept {
+	auto&           state = GetDeferState();
+	std::lock_guard lock(state.mutex);
+	const auto      found = state.records.find(id);
+	if (found == state.records.end()) {
+		return 0;
+	}
+	uint64_t    compared = 0;
+	const auto& record   = found->second;
+	DeferForEachPart(record, vaddr, size, [&](uint64_t at, uint64_t phys, uint64_t count) {
+		const auto* backing = DeferAlias() + phys;
+		const auto* buffer  = bytes + (at - vaddr);
+		if (std::memcmp(backing, buffer, count) != 0) [[unlikely]] {
+			uint64_t first = 0;
+			while (backing[first] == buffer[first]) {
+				first++;
+			}
+			uint64_t different = 0;
+			for (uint64_t i = first; i < count; i++) {
+				different += backing[i] != buffer[i] ? 1 : 0;
+			}
+			const auto line       = first & ~uint64_t {3};
+			uint32_t   in_buffer  = 0;
+			uint32_t   in_backing = 0;
+			const auto shown      = std::min<uint64_t>(sizeof(uint32_t), count - line);
+			std::memcpy(&in_buffer, buffer + line, shown);
+			std::memcpy(&in_backing, backing + line, shown);
+			static constexpr const char* Reasons[] = {"a mapping of the direct memory",
+			                                          "a new mapping of the guest addresses",
+			                                          "a use of the guest addresses",
+			                                          "the record's age", "the release"};
+			EXIT("unmap-defer-verify: UNSAFE: the bytes that would be published later differ from "
+			     "the bytes the unmap published. Unmap of 0x%016" PRIx64 "+0x%" PRIx64
+			     ", record %" PRIu64 ", compared ahead of %s: guest address 0x%016" PRIx64
+			     ", physical offset 0x%016" PRIx64 " (%" PRIu64 " of %" PRIu64
+			     " bytes of this piece differ): buffer %08x, backing %08x; %" PRIu64
+			     " records compared before\n",
+			     record.vaddr, record.size, id, Reasons[static_cast<size_t>(reason)], at + first,
+			     phys + first, different, count, in_buffer, in_backing, state.total.verified);
+		}
+		compared += count;
+	});
+	DeferCount(state, [&](DeferSums& sums) { sums.verified_bytes += compared; });
+	Common::DebugCounters::Add(Common::DebugCounters::Counter::UnmapDeferVerifiedBytes, compared);
+	return compared;
+}
+
+void UnmapDeferFinish(uint64_t id, UnmapDeferReason reason, bool read) noexcept {
+	using Common::DebugCounters::Counter;
+	auto&           state = GetDeferState();
+	std::lock_guard lock(state.mutex);
+	const auto      found = state.records.find(id);
+	if (found == state.records.end()) {
+		return;
+	}
+	auto& record = found->second;
+	if (read && record.verify && !record.compared) {
+		DeferCount(state, [](DeferSums& sums) { sums.verified++; });
+		Common::DebugCounters::Add(Counter::UnmapDeferVerified);
+	}
+	if (reason == UnmapDeferReason::Release) {
+		// The release that follows drops the record; its pages stay accessible until then.
+		record.compared = record.compared || read;
+		return;
+	}
+	if (!read && !(record.verify && record.compared)) {
+		// Bytes that no buffer record holds cannot be published any more.
+		EXIT("unmap-defer%s: UNSAFE: record %" PRIu64 " of the unmap 0x%016" PRIx64 "+0x%" PRIx64
+		     " has %" PRIu64 " pending bytes and no buffer record\n",
+		     record.verify ? "-verify" : "", id, record.vaddr, record.size, record.pending);
+	}
+	DeferCount(state, [&](DeferSums& sums) { sums.resolved[static_cast<size_t>(reason)]++; });
+	Common::DebugCounters::Add(Counter::UnmapDeferPublished);
+	const auto parts = record.parts; // DeferTake changes the record and ends it.
+	for (const auto& [begin, part]: parts) {
+		DeferTake(state, begin - part.second, part.first - part.second, DeferEnd::Resolved);
+	}
+	if (state.records.erase(id) != 0) { // A record without pending bytes.
+		g_unmap_defer_generation.fetch_add(1, std::memory_order_relaxed);
+	}
+}
+
+void UnmapDeferAbandon(uint64_t id) noexcept {
+	auto&           state = GetDeferState();
+	std::lock_guard lock(state.mutex);
+	const auto      found = state.records.find(id);
+	if (found == state.records.end()) {
+		return;
+	}
+	found->second.opened = true;
+	DeferCount(state, [](DeferSums& sums) { sums.abandoned++; });
+	const auto parts = found->second.parts;
+	for (const auto& [begin, part]: parts) {
+		DeferTake(state, begin - part.second, part.first - part.second, DeferEnd::Abandoned);
+	}
+	if (state.records.erase(id) != 0) {
+		g_unmap_defer_generation.fetch_add(1, std::memory_order_relaxed);
+	}
+}
+
+static void UnmapDeferAfterUnmap(const UnmapDeferOffer& offer) {
+	if (!offer.verify || g_unmap_defer_pending.load(std::memory_order_relaxed) == 0) {
+		return;
+	}
+	{
+		auto&           state = GetDeferState();
+		std::lock_guard lock(state.mutex);
+		const auto      found = state.records.find(offer.id);
+		if (found == state.records.end()) {
+			return;
+		}
+		// The alias test once more, from the record and the mappings as they are: the only
+		// mapping of a pending page is the one this unmap is removing.
+		for (const auto& [begin, part]: found->second.parts) {
+			const auto phys = begin - part.second;
+			const auto end  = part.first - part.second;
+			for (const auto& [other_va, other]: g_physical_memory->GetMappings()) {
+				const auto low  = std::max(phys, other.start_addr);
+				const auto high = std::min(end, other.start_addr + other.size);
+				if (low >= high) {
+					continue;
+				}
+				const auto va = other_va + (low - other.start_addr);
+				if (va != low + part.second) {
+					EXIT("unmap-defer-verify: UNSAFE: the bytes of 0x%016" PRIx64 "+0x%" PRIx64
+					     " (direct memory 0x%016" PRIx64 ") would be deferred although the pages "
+					     "are mapped at 0x%016" PRIx64 " as well\n",
+					     begin, part.first - begin, phys, va);
+				}
+			}
+		}
+	}
+	if (t_unmap_defer_releasing) {
+		const uint64_t ids[] = {offer.id};
+		DeferResolveOnGpu(ids, UnmapDeferReason::Release);
+	}
+}
+
+static void UnmapDeferRelease(uint64_t phys, uint64_t len) noexcept {
+	if (g_unmap_defer_pending.load(std::memory_order_relaxed) == 0) {
+		return;
+	}
+	auto&           state = GetDeferState();
+	std::lock_guard lock(state.mutex);
+	DeferTake(state, phys, phys + len, DeferEnd::Release);
+}
+
+static void UnmapDeferMapped(uint64_t vaddr, uint64_t phys, uint64_t len) noexcept {
+	if (g_unmap_defer_pending.load(std::memory_order_relaxed) == 0) {
+		return;
+	}
+	auto&           state     = GetDeferState();
+	std::lock_guard lock(state.mutex);
+	const auto      following = state.pending.upper_bound(phys);
+	const bool      before =
+	    following != state.pending.begin() && std::prev(following)->second.first > phys;
+	if (before || (following != state.pending.end() && following->first < phys + len)) {
+		const auto& range  = before ? *std::prev(following) : *following;
+		const auto  record = state.records.find(range.second.second.id);
+		EXIT("unmap-defer%s: UNSAFE: direct memory 0x%016" PRIx64 "+0x%" PRIx64
+		     " was mapped at 0x%016" PRIx64 " while 0x%016" PRIx64 "-0x%016" PRIx64
+		     " of it is pending (record %" PRIu64 "): its bytes are in a GPU buffer only\n",
+		     record != state.records.end() && record->second.verify ? "-verify" : "", phys, len,
+		     vaddr, range.first, range.second.first, range.second.second.id);
+	}
+}
+
+static void UnmapDeferBeforeMap(uint64_t phys, uint64_t len) {
+	if (g_unmap_defer_pending.load(std::memory_order_relaxed) == 0 ||
+	    (g_unmap_defer_faults.load(std::memory_order_relaxed) & UnmapDeferFaultMap) != 0) {
+		return;
+	}
+	std::vector<uint64_t> ids;
+	{
+		auto&           state = GetDeferState();
+		std::lock_guard lock(state.mutex);
+		ids = DeferRecordsIn(state, phys, len, false);
+	}
+	DeferResolveOnGpu(ids, UnmapDeferReason::Map);
+}
+
+static void UnmapDeferBeforeGuestMap(uint64_t vaddr, uint64_t size) {
+	if (g_unmap_defer_pending.load(std::memory_order_relaxed) == 0) {
+		return;
+	}
+	std::vector<uint64_t> ids;
+	{
+		auto&           state = GetDeferState();
+		std::lock_guard lock(state.mutex);
+		for (const auto& [id, record]: state.records) {
+			bool inside = false;
+			DeferForEachPart(record, vaddr, size,
+			                 [&](uint64_t, uint64_t, uint64_t) { inside = true; });
+			if (inside) {
+				ids.push_back(id);
+			}
+		}
+	}
+	DeferResolveOnGpu(ids, UnmapDeferReason::Remap);
+}
+
+static void UnmapDeferBeforeRelease(uint64_t phys, uint64_t len) {
+	if (g_unmap_defer_pending.load(std::memory_order_relaxed) == 0 ||
+	    GetUnmapDeferMode() != UnmapDeferMode::Verify) {
+		return;
+	}
+	std::vector<uint64_t> ids;
+	{
+		auto&           state = GetDeferState();
+		std::lock_guard lock(state.mutex);
+		ids = DeferRecordsIn(state, phys, len, true);
+	}
+	DeferResolveOnGpu(ids, UnmapDeferReason::Release);
+}
+
+void SetUnmapDeferForTest(UnmapDeferMode mode, bool fill, bool protect, uint32_t faults) noexcept {
+	{
+		// What is pending is forgotten, with the protection it had.
+		auto&           state = GetDeferState();
+		std::lock_guard lock(state.mutex);
+		for (auto& [id, record]: state.records) {
+			record.opened = true;
+		}
+		for (const auto& [begin, range]: state.pending) {
+			DeferReprotect(state, begin, range.first);
+		}
+		state.pending.clear();
+		state.records.clear();
+		state.pending_bytes = 0;
+		DeferStorePending(state);
+		g_unmap_defer_generation.fetch_add(1, std::memory_order_relaxed);
+	}
+	g_unmap_defer_mode.store(static_cast<int8_t>(mode), std::memory_order_relaxed);
+	g_unmap_defer_fill.store(fill && mode == UnmapDeferMode::Verify, std::memory_order_relaxed);
+	g_unmap_defer_protect.store(protect && mode == UnmapDeferMode::Verify,
+	                            std::memory_order_relaxed);
+	g_unmap_defer_faults.store(faults, std::memory_order_relaxed);
+}
+
+void UnmapDeferFromEnvironmentForTest() noexcept {
+	SetUnmapDeferForTest(UnmapDeferMode::Off, false, false, 0);
+	g_unmap_defer_mode.store(-1, std::memory_order_relaxed);
+}
+
+UnmapDeferTotals GetUnmapDeferTotals() noexcept {
+	auto&            state = GetDeferState();
+	std::lock_guard  lock(state.mutex);
+	const auto&      total = state.total;
+	UnmapDeferTotals totals;
+	totals.offers        = total.offers;
+	totals.aliased       = total.aliased;
+	totals.not_direct    = total.not_direct;
+	totals.records       = total.records;
+	totals.bytes         = total.bytes;
+	totals.dropped       = total.dropped;
+	totals.dropped_bytes = total.dropped_bytes;
+	totals.partial       = total.partial;
+	totals.unverified    = total.unverified;
+	totals.abandoned     = total.abandoned;
+	for (size_t i = 0; i < DeferReasons; i++) {
+		totals.resolved[i] = total.resolved[i];
+	}
+	totals.published_bytes    = total.published_bytes;
+	totals.verified           = total.verified;
+	totals.verified_bytes     = total.verified_bytes;
+	totals.fills              = total.fills;
+	totals.fill_bytes         = total.fill_bytes;
+	totals.pending            = state.records.size();
+	totals.pending_bytes      = state.pending_bytes;
+	totals.peak_pending_bytes = state.peak_pending_bytes;
+	totals.protect_calls      = state.protect_calls;
+	return totals;
+}
+
+void DrainUnmapDefer(bool force) noexcept {
+	const auto mode = GetUnmapDeferMode();
+	if (mode == UnmapDeferMode::Off) {
+		return;
+	}
+	auto&     state = GetDeferState();
+	DeferSums window, total;
+	uint64_t  pending = 0, pending_bytes = 0, peak = 0, protect_calls = 0;
+	{
+		std::lock_guard lock(state.mutex);
+		const auto      now = std::chrono::steady_clock::now();
+		if (!state.events || (!force && now - state.printed < std::chrono::seconds(5))) {
+			return;
+		}
+		state.printed = now;
+		state.events  = false;
+		window        = std::exchange(state.window, {});
+		total         = state.total;
+		pending       = state.records.size();
+		pending_bytes = state.pending_bytes;
+		peak          = state.peak_pending_bytes;
+		protect_calls = state.protect_calls;
+	}
+	static constexpr const char* Modes[] = {"off", "1", "verify", "ab"};
+	const double time =
+	    std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count();
+	const auto print = [&](const char* what, const DeferSums& sums) {
+		std::printf("unmap-defer: t=%.3f %s records=%" PRIu64 " kib=%" PRIu64 " | dropped=%" PRIu64
+		            " kib=%" PRIu64 " partial=%" PRIu64 " | resolved map=%" PRIu64
+		            " remap=%" PRIu64 " use=%" PRIu64 " age=%" PRIu64 " published_kib=%" PRIu64
+		            " | verified=%" PRIu64 " kib=%" PRIu64 " unverified=%" PRIu64
+		            " fills=%" PRIu64 " kib=%" PRIu64 " | drop_us lt100=%" PRIu64 " lt1k=%" PRIu64
+		            " lt10k=%" PRIu64 " lt100k=%" PRIu64 " more=%" PRIu64 " | offers=%" PRIu64
+		            " aliased=%" PRIu64 " not_direct=%" PRIu64 " abandoned=%" PRIu64 "\n",
+		            time, what, sums.records, sums.bytes / 1024, sums.dropped,
+		            sums.dropped_bytes / 1024, sums.partial,
+		            sums.resolved[static_cast<size_t>(UnmapDeferReason::Map)],
+		            sums.resolved[static_cast<size_t>(UnmapDeferReason::Remap)],
+		            sums.resolved[static_cast<size_t>(UnmapDeferReason::Bind)],
+		            sums.resolved[static_cast<size_t>(UnmapDeferReason::Age)],
+		            sums.published_bytes / 1024, sums.verified, sums.verified_bytes / 1024,
+		            sums.unverified, sums.fills, sums.fill_bytes / 1024, sums.drop_delay[0],
+		            sums.drop_delay[1], sums.drop_delay[2], sums.drop_delay[3], sums.drop_delay[4],
+		            sums.offers, sums.aliased, sums.not_direct, sums.abandoned);
+	};
+	print("window", window);
+	print("total", total);
+	std::printf("unmap-defer: t=%.3f state mode=%s fill=%s protect=%s pending=%" PRIu64
+	            " kib=%" PRIu64 " peak_kib=%" PRIu64 " protect_calls=%" PRIu64 "%s\n",
+	            time, Modes[static_cast<size_t>(mode)],
+	            g_unmap_defer_fill.load(std::memory_order_relaxed) ? "on" : "off",
+	            g_unmap_defer_protect.load(std::memory_order_relaxed) ? "on" : "off", pending,
+	            pending_bytes / 1024, peak / 1024, protect_calls,
+	            mode == UnmapDeferMode::Verify ? " mismatches=0" : "");
+	std::fflush(stdout);
+}
+
+uint8_t TestReadBackingByOffset(uint64_t offset) noexcept {
+	const volatile uint8_t* alias = DeferAlias();
+	return alias[offset];
+}
+
+// KYTY_UNMAP_DEAD_CENSUS: the unmap command of [vaddr, vaddr + size) held `dirty` GPU-written
+// buffer bytes. Runs before the range's owners are released, inside the memory operation, so the
+// direct mappings read here are still the ones that are being unmapped.
+static void DeadCensusUnmap(uint64_t vaddr, uint64_t size, uint8_t backing, int type,
+                            uint64_t dirty) {
+	struct Piece {
+		uint64_t phys, size;
+	};
+	std::vector<Piece> pieces;
+	uint64_t           alias_vaddr = 0, alias_phys = 0, alias_size = 0;
+	const auto         end = vaddr + size;
+	if (g_physical_memory != nullptr) {
+		const auto& mappings = g_physical_memory->GetMappings();
+		auto        it       = mappings.upper_bound(vaddr);
+		if (it != mappings.begin()) {
+			--it;
+		}
+		for (; it != mappings.end() && it->first < end; ++it) {
+			const auto first = std::max(it->first, vaddr);
+			const auto last  = std::min(it->first + it->second.size, end);
+			if (first < last) {
+				pieces.push_back({it->second.start_addr + (first - it->first), last - first});
+			}
+		}
+		// Pages that the range maps twice count once.
+		std::sort(pieces.begin(), pieces.end(),
+		          [](const Piece& a, const Piece& b) { return a.phys < b.phys; });
+		size_t merged = 0;
+		for (size_t i = 1; i < pieces.size(); i++) {
+			auto& last = pieces[merged];
+			if (pieces[i].phys <= last.phys + last.size) {
+				last.size = std::max(last.phys + last.size, pieces[i].phys + pieces[i].size) - last.phys;
+			} else {
+				pieces[++merged] = pieces[i];
+			}
+		}
+		if (!pieces.empty()) {
+			pieces.resize(merged + 1);
+		}
+		// Another mapping of the same pages that the unmap leaves alive.
+		for (size_t i = 0; i < pieces.size() && alias_size == 0; i++) {
+			for (const auto& [other_va, other]: mappings) {
+				const auto first = std::max(pieces[i].phys, other.start_addr);
+				const auto last =
+				    std::min(pieces[i].phys + pieces[i].size, other.start_addr + other.size);
+				if (first >= last) {
+					continue;
+				}
+				const auto va = other_va + (first - other.start_addr);
+				if (va >= vaddr && va + (last - first) <= end) {
+					continue; // Inside the unmapped range: it goes with it.
+				}
+				alias_vaddr = va;
+				alias_phys  = first;
+				alias_size  = last - first;
+				break;
+			}
+		}
+	}
+	DeadCensusRecord record;
+	record.vaddr   = vaddr;
+	record.size    = size;
+	record.phys    = pieces.empty() ? 0 : pieces.front().phys;
+	record.dirty   = dirty;
+	record.pieces  = static_cast<uint32_t>(pieces.size());
+	record.type    = static_cast<int8_t>(type);
+	record.backing = backing;
+	record.unmap_ns = DeadCensusNowNs();
+	record.unmap_time =
+	    std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count();
+	record.frames = CaptureKernelCallFrames();
+
+	using Common::DebugCounters::Counter;
+	Common::DebugCounters::Add(Counter::UnmapRbCommands);
+	Common::DebugCounters::Add(Counter::UnmapRbBytes, dirty);
+	auto&           census = GetDeadCensus();
+	std::lock_guard lock(census.mutex);
+	record.id = census.next_id++;
+	for (auto* sums: {&census.window, &census.total}) {
+		sums->commands++;
+		sums->bytes += dirty;
+	}
+	census.events = true;
+	{
+		auto& caller = DeadCensusCaller(census, record);
+		caller.commands++;
+		caller.bytes += dirty;
+	}
+	if (pieces.empty() || alias_size != 0) {
+		const uint8_t cls = pieces.empty() ? CensusOther : CensusAlias;
+		DeadCensusCount(census, cls, record);
+		if (census.example_count[cls] < DeadCensusExamples) {
+			census.example_count[cls]++;
+			census.examples.push_back({record, cls, alias_vaddr, alias_phys, alias_size, 0, {}});
+		}
+		return;
+	}
+	for (const auto& piece: pieces) {
+		// Memory of a record that is still open cannot be mapped here without the map hook having
+		// seen it: counted, and that record's part taken as mapped again.
+		const auto following = census.pending.upper_bound(piece.phys);
+		if ((following != census.pending.begin() &&
+		     std::prev(following)->second.first > piece.phys) ||
+		    (following != census.pending.end() && following->first < piece.phys + piece.size)) {
+			census.anomalies++;
+			DeadCensusTouch(census, vaddr, piece.phys, piece.size, false);
+		}
+		record.open += piece.size;
+	}
+	for (const auto& piece: pieces) {
+		census.pending.emplace(piece.phys, std::pair {piece.phys + piece.size, record.id});
+	}
+	census.open.emplace(record.id, record);
+	g_dead_census_followed.store(census.pending.size() + census.released.size(),
+	                             std::memory_order_relaxed);
 }
 
 std::vector<FlexibleMemory::Mapping> FlexibleMemory::PrepareMap(uint64_t vaddr, size_t len) {
@@ -2002,16 +3722,38 @@ static void FreeCallbacks(const std::vector<VirtualRanges::Range>& ranges) {
 
 // Reserved fragments and holes hold nothing the GPU can cache, so each run of adjacent committed
 // fragments is unmapped from the GPU with one call.
+//
+// Both callers release the owner of every fragment right after (UnmapMemoryOwner), so the run
+// carries what that does to its memory (combat-60 package "unmap", KYTY_UNMAP_DISCARD): flexible
+// backing goes to the free list and is zero-filled before it is mapped again
+// (FlexibleMemory::Unmap, PrepareMap); pooled pages go back to the pool as they are
+// (PooledMemory::Release); direct memory stays allocated and everything else counts as kept. A
+// run of mixed fragments takes the weakest promise.
 static void UnmapGpuRanges(const std::vector<VirtualRanges::Range>& ranges) {
+	using Graphics::RenderContext;
+	const auto backing_of = [](VirtualRangeType type) -> uint8_t {
+		return type == VirtualRangeType::Flexible ? RenderContext::UNMAP_BACKING_ZEROED
+		       : type == VirtualRangeType::Pooled ? RenderContext::UNMAP_BACKING_RELEASED
+		                                          : RenderContext::UNMAP_BACKING_KEPT;
+	};
+	const auto weakest = [](uint8_t a, uint8_t b) -> uint8_t {
+		return a == b                                                                     ? a
+		       : a == RenderContext::UNMAP_BACKING_KEPT || b == RenderContext::UNMAP_BACKING_KEPT
+		             ? RenderContext::UNMAP_BACKING_KEPT
+		             : RenderContext::UNMAP_BACKING_RELEASED;
+	};
 	for (size_t i = 0; i < ranges.size(); i++) {
 		if (IsReservedRangeType(ranges[i].type)) continue;
-		const auto start = ranges[i].start;
-		auto       end   = start + ranges[i].size;
+		const auto start   = ranges[i].start;
+		const auto type    = static_cast<int>(ranges[i].type);
+		auto       end     = start + ranges[i].size;
+		auto       backing = backing_of(ranges[i].type);
 		while (i + 1 < ranges.size() && ranges[i + 1].start == end &&
 		       !IsReservedRangeType(ranges[i + 1].type)) {
 			end += ranges[++i].size;
+			backing = weakest(backing, backing_of(ranges[i].type));
 		}
-		UnmapGpuRange(start, end - start);
+		UnmapGpuRange(start, end - start, backing, type);
 	}
 }
 
@@ -2325,12 +4067,17 @@ static int ReleaseDirectMemoryInternal(int64_t start, size_t len, bool skip_gaps
 		return KERNEL_ERROR_EACCES;
 	}
 
+	// KYTY_UNMAP_DEFER=verify: what this release would drop is compared with the backing first,
+	// here for the records there are and after its unmap command for what is still mapped.
+	UnmapDeferBeforeRelease(static_cast<uint64_t>(start), len);
+	const bool releasing = std::exchange(t_unmap_defer_releasing, true);
 	// Validation precedes the first unmap; failing after it is an emulator fault.
 	UnmapMemoryOwners(g_physical_memory->FindMappings(start, len), [&] {
 		for (const auto& block: allocated_span) {
 			EXIT_IF(!g_physical_memory->Release(block.start_addr, block.size));
 		}
 	});
+	t_unmap_defer_releasing = releasing;
 	return OK;
 }
 
@@ -2458,6 +4205,9 @@ static int MapDirectMemory(void** addr, size_t len, int prot, int flags,
 	uint64_t out_addr = 0;
 	if (target != 0) {
 		UnmapGpuRange(target, len);
+		// KYTY_UNMAP_DEFER: bytes of this direct memory that are still only in GPU buffers are
+		// published before a view of it exists (the clean-up of the target above defers nothing).
+		UnmapDeferBeforeMap(static_cast<uint64_t>(direct_memory_start), len);
 		std::lock_guard state(g_memory_state_mutex);
 		if (replaced_type == VirtualRangeType::Direct) {
 			for (const auto& old: replaced) {
@@ -3122,6 +4872,10 @@ bool ProtectGuestHostMemory(uint64_t vaddr, uint64_t size, VirtualMemory::Mode m
 	return g_guest_address_space->ProtectTransient(vaddr, size, mode);
 }
 
+uint32_t CountGuestHostMappings(uint64_t vaddr, uint64_t size) {
+	return g_guest_address_space->CountMappedTransient(vaddr, size);
+}
+
 bool FreeGuestMemory(uint64_t vaddr, uint64_t size) {
 	std::lock_guard<std::recursive_mutex> memory_operation_lock(g_memory_operation_mutex);
 
@@ -3432,6 +5186,7 @@ int KYTY_SYSV_ABI KernelMemoryPoolCommit(void* addr, size_t len, int type, int p
 				EXIT("failed to map pooled memory: %s\n",
 				     GuestBackingStore::GetFailureReasonName(failure_reason));
 			}
+			DeadCensusMap(mapping.vaddr, mapping.phys_addr, mapping.size); // KYTY_UNMAP_DEAD_CENSUS.
 		}
 		for (const auto& range: ranges) {
 			EXIT_IF(!g_virtual_ranges->ReplaceSpan(range.start, range.size,

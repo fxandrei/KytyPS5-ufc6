@@ -1,14 +1,22 @@
 #define SPV_ENABLE_UTILITY_CODE
 
 #include "common/abSwitch.h"
+#include "common/abTrial.h"
+#include "common/threadSampler.h"
+#include "common/vblankGrid.h"
 #include "common/assert.h"
 #include "common/debugCounters.h"
+#include "common/dispatchDims.h"
 #include "common/emulatorConfig.h"
 #include "common/file.h"
+#include "common/flipStats.h"
+#include "common/frameTrace.h"
 #include "common/hostException.h"
 #include "common/logging/log.h"
+#include "common/metaClearDiag.h"
 #include "common/subsystems.h"
 #include "common/threads.h"
+#include "common/shadowRate.h"
 #include "gpu_blit_shaders/gpu_blit_fs_triangle_spv.h"
 #include "gpu_blit_shaders/gpu_video_out_overlay_spv.h"
 #include "gpu_test_shaders/gpu_test_ms_depth_spv.h"
@@ -18,6 +26,7 @@
 #include "gpu_tiler_shaders/gpu_tiler_prt_spv.h"
 #include "graphics/guest_gpu/command_processor/commandProcessor.h"
 #include "graphics/guest_gpu/command_processor/pm4Dispatch.h"
+#include "graphics/guest_gpu/command_processor/uconfigReadbackProbe.h"
 #include "graphics/guest_gpu/gpu_defs.h"
 #include "graphics/guest_gpu/gpu_format.h"
 #include "graphics/guest_gpu/graphicsRun.h"
@@ -25,7 +34,9 @@
 #include "graphics/guest_gpu/pm4.h"
 #include "graphics/guest_gpu/pssr.h"
 #include "graphics/guest_gpu/tile.h"
+#include "graphics/host_gpu/faultAhead.h"
 #include "graphics/host_gpu/hostMemory.h"
+#include "graphics/host_gpu/protectProbe.h"
 #include "graphics/host_gpu/memoryTracker.h"
 #include "graphics/host_gpu/pageManager.h"
 #include "graphics/host_gpu/renderer/cache/bufferCache.h"
@@ -46,7 +57,9 @@
 #include "graphics/host_gpu/renderer/pipeline/shaderResourceBarrier.h"
 #include "graphics/host_gpu/renderer/renderDraw.h"
 #include "graphics/host_gpu/renderer/renderTarget.h"
+#include "graphics/host_gpu/renderer/shadowRate.h"
 #include "graphics/host_gpu/renderer/sync.h"
+#include "graphics/host_gpu/renderer/emitRepeat.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 #include <vulkan/vulkan_format_traits.hpp>
 #include "graphics/presentation/presenter.h"
@@ -61,6 +74,7 @@
 #include "graphics/shader/recompiler/ir/ShaderIR.h"
 #include "graphics/shader/recompiler/ir/passes/DeadCodeElimination.h"
 #include "graphics/shader/recompiler/ir/passes/ShaderInfoCollection.h"
+#include "graphics/shader/recompiler/ir/passes/SrtWalker.h"
 #include "graphics/shader/rectListShader.h"
 #include "graphics/shader/shader.h"
 #include "graphics/shader/shaderCompiler.h"
@@ -98,8 +112,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <immintrin.h>
 #include <initializer_list>
 #include <limits>
+#include <fstream>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -112,6 +128,7 @@
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <tuple>
 #include <vector>
 #include <xxhash.h>
@@ -137,6 +154,9 @@ void InitHmd2_1(Loader::SymbolDatabase *symbols);
 }
 
 namespace Libs::Graphics {
+
+// pageManager.cpp: every protection call of the page tracker.
+extern std::atomic<uint64_t> g_page_protect_calls;
 
 template <typename Cache>
 concept HasGetDownloadBuffer =
@@ -187,6 +207,15 @@ struct BufferCacheTestAccess {
 
   static uint64_t GcTick(const BufferCache &cache) { return cache.m_gc_tick; }
 
+  // KYTY_REFRESH_CENSUS: the per-slot write notes are allocated / RecordGpuWrite looks at them.
+  static bool WriteNotesOn(const BufferCache &cache) { return !cache.m_write_notes.empty(); }
+  static bool WriteExtrasOn(const BufferCache &cache) { return cache.m_write_extras; }
+
+  // KYTY_IMAGE_RECLAIM: the device usage the collector's last tick planned with.
+  static uint64_t CollectorUsage(const BufferCache &cache) {
+    return cache.m_total_used_memory;
+  }
+
   static void SetGarbageCollectionThresholds(BufferCache &cache,
                                              uint64_t trigger,
                                              uint64_t critical) {
@@ -212,6 +241,28 @@ struct BufferCacheTestAccess {
 
   static std::mutex &BdaSyncMutex(BufferCache &cache) { return cache.m_bda_sync_mutex; }
 
+  // Whether any page of the range waits in the BDA sync queue.
+  static bool BdaSyncQueued(BufferCache &cache, uint64_t address, uint64_t size) {
+    std::lock_guard lock(cache.m_bda_sync_mutex);
+    return cache.m_bda_sync.Intersects(address, size);
+  }
+
+  // KYTY_BDA_PROTECT_BATCH: mode is BufferCache::BDA_BATCH_* (0 off, 1 on, 2 verify, 3 ab).
+  static void SetBdaBatch(BufferCache &cache, uint8_t mode, uint32_t gap) {
+    cache.m_bda_batch_mode = mode;
+    cache.m_bda_batch_gap = gap;
+    cache.m_fault_stats = false; // KYTY_FAULT_STATS=1 would replay the per-range walk.
+    cache.m_bda_batch_inject = 0;
+  }
+  // KYTY_FAULT_STATS=1 (with the mode off: the dry run of the batched walk) and
+  // KYTY_BDA_PROTECT_INJECT.
+  static void SetBdaStats(BufferCache &cache, bool fault_stats, uint8_t inject) {
+    cache.m_fault_stats = fault_stats;
+    cache.m_bda_batch_inject = inject;
+  }
+
+  static auto BdaTotals(const BufferCache &cache) { return cache.m_bda_totals; }
+
   static BufferId PageOwner(const BufferCache &cache, uint64_t address) {
     const auto *owner = cache.m_page_table.Find(
         address >> BufferCache::PageTable::kPageBits);
@@ -220,6 +271,169 @@ struct BufferCacheTestAccess {
 
   static bool IsBufferAllocated(const BufferCache &cache, BufferId id) {
     return cache.m_slot_buffers.is_allocated(id);
+  }
+
+  // KYTY_BUFFER_REGROW: the parser the constructor runs on the environment, and its result.
+  static BufferCache::RegrowConfig ParseRegrow(const char *bits, const char *leap_kib,
+                                               const char *min_mib, const char *log) {
+    return BufferCache::ParseRegrowConfig(bits, leap_kib, min_mib, log);
+  }
+
+  static void ApplyRegrow(BufferCache &cache, const BufferCache::RegrowConfig &config) {
+    cache.m_regrow_bits = config.bits;
+    cache.m_regrow_leap = config.leap;
+    cache.m_regrow_min = config.minimum;
+    cache.m_regrow_log_bytes = config.log_bytes;
+  }
+
+  // Sizes below the parser's clamps, for small fixtures. The leap is still rounded up to the
+  // caching page, as the parser rounds it: CreateBuffer exits on unaligned extents.
+  static void SetRegrow(BufferCache &cache, uint32_t bits, uint64_t leap, uint64_t minimum) {
+    constexpr uint64_t page = BufferCache::CACHING_PAGESIZE;
+    cache.m_regrow_bits = bits;
+    cache.m_regrow_leap = (leap + page - 1) & ~(page - 1);
+    cache.m_regrow_min = minimum;
+  }
+
+  static uint64_t RegrowLeap(const BufferCache &cache) { return cache.m_regrow_leap; }
+
+  // The smallest created buffer that prints a "buffer-regrow: create" line; 0: none.
+  static void SetRegrowLog(BufferCache &cache, uint64_t bytes) {
+    cache.m_regrow_log_bytes = bytes;
+  }
+
+  // KYTY_STAGE_LARGE_INVALIDATION_READBACKS as the constructor copied it from the environment.
+  // Tests set it, so that an exported variable cannot change what they assert.
+  static void SetStageLargeInvalidations(BufferCache &cache, bool on) {
+    cache.m_stage_invalidations =
+        on ? BufferCache::StageInvalidations::On : BufferCache::StageInvalidations::Off;
+  }
+
+  // pkg-unmap build 2: the mode and the threshold of that switch, its injected fault (the
+  // staged copy reads its source one cache line off), and its own ring. A new ring may only be
+  // set while no recorded command uses the old one.
+  static void SetStageInvalidations(BufferCache &cache, BufferCache::StageInvalidations mode,
+                                    uint64_t threshold_bytes) {
+    cache.m_stage_invalidations = mode;
+    cache.m_stage_invalidation_bytes = threshold_bytes;
+  }
+
+  static void SetStageFault(BufferCache &cache, bool on) { cache.m_stage_fault = on; }
+
+  // KYTY_UNMAP_DEFER: a binding or a fill over a record's guest addresses resolves nothing.
+  static void SetDeferSkipUse(BufferCache &cache, bool on) { cache.m_defer_skip_use = on; }
+
+  // KYTY_STAGE_INVALIDATION_RACE: on or off, and the number of 64 KiB pieces a raced readback
+  // reads in place whatever the copy's tick does (-1: until that tick has completed).
+  static void SetStageRace(BufferCache &cache, bool on, int64_t pieces) {
+    cache.m_stage_race = on;
+    cache.m_stage_race_pieces = pieces;
+  }
+
+  static bool HasStageRing(const BufferCache &cache) {
+    return cache.m_invalidation_stage != nullptr;
+  }
+
+  static void SetStageRing(BufferCache &cache, uint64_t bytes) {
+    cache.m_invalidation_stage = std::make_unique<StreamBuffer>(
+        cache.m_graphics, cache.m_scheduler, MemoryUsage::Download, bytes);
+  }
+
+  // KYTY_BUFFER_REGROW bit 0 as the readbacks apply it.
+  static bool WalkReadbacks(const BufferCache &cache) { return cache.WalkReadbacks(); }
+
+  // KYTY_UPLOAD_CHUNK_MIB, in bytes; 0: off.
+  static void SetUploadChunkBytes(BufferCache &cache, uint64_t bytes) {
+    cache.m_upload_chunk_bytes = bytes;
+  }
+
+  // The parser the constructor runs on KYTY_UPLOAD_CHUNK_MIB.
+  static uint64_t ParseUploadChunk(const char *text) {
+    return BufferCache::ParseUploadChunk(text);
+  }
+
+  // Uploads that made a temporary upload buffer, and staging batches of chunked uploads.
+  static uint64_t TemporaryUploads(const BufferCache &cache) {
+    return cache.m_temporary_uploads;
+  }
+
+  static uint64_t ChunkedUploadBatches(const BufferCache &cache) {
+    return cache.m_chunked_batches;
+  }
+
+  // KYTY_READ_WAIT_STATS: the parser the constructor runs on the environment, the switch as
+  // the constructor sets it (with the origins of the ring slots), and what the reads recorded.
+  static uint32_t ParseReadWaitStats(const char *text) {
+    return BufferCache::ParseReadWaitStats(text);
+  }
+
+  static void SetReadWaitStats(BufferCache &cache, uint32_t top) {
+    cache.m_read_wait_top = top;
+    if (top != 0 && cache.m_write_origins.empty()) {
+      cache.m_write_origins.resize(BufferCache::GPU_WRITE_RING);
+    }
+  }
+
+  static const BufferCache::ReadWaitSample &LastReadWait(const BufferCache &cache) {
+    return cache.m_read_wait_last;
+  }
+
+  static uint64_t ReadWaitClassCount(const BufferCache &cache,
+                                     BufferCache::ReadWaitSample::Class read_class) {
+    return cache.m_read_wait_classes[static_cast<size_t>(read_class)];
+  }
+
+  static uint64_t ReadWaitMisses(const BufferCache &cache) { return cache.m_read_wait_misses; }
+
+  // Prints the interval collected so far, as the report of a passed second does.
+  static void FlushReadWaitStats(const BufferCache &cache) {
+    BufferCache::FlushReadWaitStats(cache.m_read_wait_top);
+  }
+
+  // KYTY_GUEST_READ_EXACT: the attempts by result, the reads the verify mode compared, a wrong
+  // byte for its comparison to notice, and whether the buffer of an address is host-mapped.
+  static uint64_t ExactResults(const BufferCache &cache, BufferCache::ExactRead result) {
+    return cache.m_exact_results[static_cast<size_t>(result)].load();
+  }
+
+  static uint64_t ExactVerified(const BufferCache &cache) { return cache.m_exact_verified; }
+
+  static void SetExactVerifyFault(BufferCache &cache, bool on) {
+    cache.m_exact_verify_fault = on;
+  }
+
+  // The same for exact stores, the serve limit, the submit by a first serve, and the bytes of
+  // the cached buffer as the host sees them.
+  static uint64_t ExactStoreResults(const BufferCache &cache, BufferCache::ExactRead result) {
+    return cache.m_exact_store_results[static_cast<size_t>(result)].load();
+  }
+
+  static uint64_t ExactStoreVerified(const BufferCache &cache) {
+    return cache.m_exact_store_verified;
+  }
+
+  static void SetExactServeLimit(BufferCache &cache, uint32_t limit) {
+    cache.m_exact_serve_limit = limit;
+  }
+
+  static void SetExactFlush(BufferCache &cache, bool on) { cache.m_exact_flush = on; }
+
+  static bool ReadMapped(BufferCache &cache, uint64_t address, void *out, uint64_t size) {
+    const auto owner = PageOwner(cache, address);
+    if (!owner) {
+      return false;
+    }
+    auto &buffer = cache.m_slot_buffers[owner];
+    if (buffer.Mapped().empty() || !buffer.IsInBounds(address, size)) {
+      return false;
+    }
+    std::memcpy(out, buffer.Mapped().data() + (address - buffer.CpuAddress()), size);
+    return true;
+  }
+
+  static bool IsHostMapped(BufferCache &cache, uint64_t address) {
+    const auto owner = PageOwner(cache, address);
+    return owner && !cache.m_slot_buffers[owner].Mapped().empty();
   }
 };
 
@@ -355,6 +569,15 @@ struct TextureCacheTestAccess {
   static_assert(TextureCache::ImagePageTable::kFirstLevelBits == 14);
 
   static uint64_t GcTick(const TextureCache &cache) { return cache.m_gc_tick; }
+
+  // KYTY_IMAGE_RECLAIM: the device usage the collector's last tick planned with.
+  static uint64_t CollectorUsage(const TextureCache &cache) {
+    return cache.m_total_used_memory;
+  }
+  // With the maximum, a collector tick returns right after it has read the usage.
+  static void SetCollectorTrigger(TextureCache &cache, uint64_t trigger) {
+    cache.m_trigger_gc_memory = trigger;
+  }
   // Suspend points that collect nothing.
   static void SkipFrames(TextureCache &cache, uint64_t frames) {
     cache.m_gc_tick += frames;
@@ -481,6 +704,199 @@ struct TextureCacheTestAccess {
     cache.m_readback_storage_images = enabled;
   }
 
+  // KYTY_STALE_REFRESH=census on a test cache, as the constructor sets it up with the variable:
+  // the mode, the census and the buffer cache's write history. Call it right after the cache is
+  // constructed, before the first GPU buffer write. `examples`: example lines per outcome.
+  static void EnableStaleCensus(TextureCache &cache, uint32_t examples) {
+    std::lock_guard lock(cache.m_lock);
+    cache.EnableStaleCensus(examples);
+  }
+  // The mode off, also when the test process has the variable set.
+  static void DisableStaleCensus(TextureCache &cache) {
+    std::lock_guard lock(cache.m_lock);
+    cache.m_stale_refresh = TextureCache::StaleRefresh::Off;
+    cache.m_stale_census.reset();
+    cache.m_path_scopes = cache.m_refresh_census != nullptr;
+  }
+
+  // KYTY_REFRESH_CENSUS=1 on a test cache, as the constructor sets it up with the variable. The
+  // window never ends by itself (PrintRefreshCensus prints it). `examples`: example lines per row.
+  static void EnableRefreshCensus(TextureCache &cache, uint32_t examples) {
+    std::lock_guard lock(cache.m_lock);
+    cache.EnableRefreshCensus(3600, examples);
+  }
+  // The census off, also when the test process has the variable set.
+  static void DisableRefreshCensus(TextureCache &cache) {
+    std::lock_guard lock(cache.m_lock);
+    cache.m_refresh_census.reset();
+    cache.m_path_scopes = cache.m_stale_refresh != TextureCache::StaleRefresh::Off;
+    TextureCache::refresh_census_on = false;
+    TextureCache::refresh_user = {};
+  }
+  using RefreshEvent = TextureCache::RefreshEvent;
+  static constexpr int RefreshCpu = static_cast<int>(TextureCache::RefreshKind::Cpu);
+  static constexpr int RefreshFirst = static_cast<int>(TextureCache::RefreshKind::First);
+  static constexpr int RefreshLost = static_cast<int>(TextureCache::RefreshKind::Lost);
+  static constexpr int RefreshFill1 = static_cast<int>(TextureCache::RefreshKind::Fill1);
+  static constexpr int RefreshFill = static_cast<int>(TextureCache::RefreshKind::Fill);
+  static constexpr int RefreshBind1 = static_cast<int>(TextureCache::RefreshKind::Bind1);
+  static constexpr int RefreshMixed = static_cast<int>(TextureCache::RefreshKind::Mixed);
+  static constexpr int RefreshPathTarget =
+      static_cast<int>(TextureCache::StalePath::ColorTarget);
+  static constexpr int RefreshPathTexture = static_cast<int>(TextureCache::StalePath::Texture);
+  struct RefreshCensusState {
+    bool on = false;
+    uint64_t events = 0;
+    uint64_t gpu_bytes = 0;
+    uint64_t cpu_bytes = 0;
+    uint64_t flips = 0;
+    uint64_t lines = 0;
+    size_t window_rows = 0;
+    size_t total_rows = 0;
+    size_t images = 0;
+    RefreshEvent last;
+  };
+  static RefreshCensusState RefreshCensus(TextureCache &cache) {
+    std::lock_guard lock(cache.m_lock);
+    RefreshCensusState state;
+    if (cache.m_refresh_census == nullptr) {
+      return state;
+    }
+    const auto &census = *cache.m_refresh_census;
+    state.on = true;
+    state.events = census.events;
+    state.gpu_bytes = census.gpu_bytes;
+    state.cpu_bytes = census.cpu_bytes;
+    state.flips = census.flips;
+    state.lines = census.lines;
+    state.window_rows = census.rows.size();
+    state.total_rows = census.total.size();
+    state.images = census.images.size();
+    state.last = census.last;
+    return state;
+  }
+  // Events and guest bytes of the rows (since the census began) of one image address and kind.
+  static std::pair<uint64_t, uint64_t> RefreshRowTotal(TextureCache &cache, uint64_t address,
+                                                       int kind) {
+    std::lock_guard lock(cache.m_lock);
+    std::pair<uint64_t, uint64_t> result{};
+    if (cache.m_refresh_census != nullptr) {
+      for (const auto &[key, row] : cache.m_refresh_census->total) {
+        if (key.address == address && key.kind == kind) {
+          result.first += row.n;
+          result.second += row.bytes;
+        }
+      }
+    }
+    return result;
+  }
+  // KYTY_REFRESH_SKIP on a test cache, as the constructor sets it up with the variable (mode 0:
+  // off, also when the test process has the variable set).
+  static constexpr int RefreshSkipOff = static_cast<int>(TextureCache::RefreshSkipMode::Off);
+  static constexpr int RefreshSkipOn = static_cast<int>(TextureCache::RefreshSkipMode::On);
+  static constexpr int RefreshSkipVerify = static_cast<int>(TextureCache::RefreshSkipMode::Verify);
+  static constexpr int RefreshSkipAb = static_cast<int>(TextureCache::RefreshSkipMode::Ab);
+  static void SetRefreshSkip(TextureCache &cache, int mode, bool alias) {
+    std::lock_guard lock(cache.m_lock);
+    cache.m_path_scopes = cache.m_stale_refresh != TextureCache::StaleRefresh::Off ||
+                          cache.m_refresh_census != nullptr;
+    cache.EnableRefreshSkip(static_cast<TextureCache::RefreshSkipMode>(mode), alias, 64, 64);
+  }
+  // The hint RenderExecutor::RebindImages gives for the one lookup of a cover dispatch's image.
+  static void SetCoverHint(TextureCache &cache, ImageId id, uint32_t width, uint32_t height) {
+    cache.m_cover_hint = {id, width, height, true};
+  }
+  static void ClearCoverHint(TextureCache &cache) { cache.m_cover_hint = {}; }
+  static bool PathScopes(const TextureCache &cache) { return cache.m_path_scopes; }
+  // The "refresh-census" lines of the window so far, whatever its length.
+  static void PrintRefreshCensus(TextureCache &cache) {
+    std::lock_guard lock(cache.m_lock);
+    if (cache.m_refresh_census != nullptr) {
+      cache.PrintRefreshCensus(true);
+    }
+  }
+  // The outcomes of the skip predicate and the owner flaws, as StaleCensusState holds them.
+  static constexpr int StaleHit = static_cast<int>(TextureCache::StaleRule::Hit);
+  static constexpr int StaleReadback = static_cast<int>(TextureCache::StaleRule::Readback);
+  static constexpr int StaleNoOwner = static_cast<int>(TextureCache::StaleRule::NoOwner);
+  static constexpr int StaleUncovered = static_cast<int>(TextureCache::StaleRule::Uncovered);
+  static constexpr int StaleExportNewer =
+      static_cast<int>(TextureCache::StaleRule::ExportNewer);
+  static constexpr int StaleWriteNewer = static_cast<int>(TextureCache::StaleRule::WriteNewer);
+  static constexpr int StaleWriteUnknown =
+      static_cast<int>(TextureCache::StaleRule::WriteUnknown);
+  static constexpr int StaleFlawCpuDirty = static_cast<int>(TextureCache::StaleFlaw::CpuDirty);
+  static constexpr int StaleFlawExported = static_cast<int>(TextureCache::StaleFlaw::Exported);
+  struct StaleCensusState {
+    uint64_t first_uses = 0;   // First refreshes of new images since the start, every path.
+    uint64_t texture_uses = 0; // Those on the sampled-texture path.
+    uint64_t evaluated = 0;    // Those on a colour-target path: the predicate was evaluated.
+    uint64_t hits = 0;
+    // The last evaluated image and its verdict.
+    uint64_t serial = 0;
+    int rule = -1;
+    int twin_flaw = 0;
+    bool twin_found = false;
+    bool same_pitch = false;
+    bool write_at_base = false;
+    bool write_covers = false;
+    bool write_exact = false;
+    uint32_t owners = 0;
+    uint32_t cover_owners = 0;
+    const char *write_site = "";
+  };
+  static StaleCensusState StaleCensus(TextureCache &cache) {
+    std::lock_guard lock(cache.m_lock);
+    StaleCensusState state;
+    if (cache.m_stale_census == nullptr) {
+      return state;
+    }
+    const auto &census = *cache.m_stale_census;
+    for (const auto &count : census.total.path) {
+      state.first_uses += count.n;
+    }
+    state.texture_uses =
+        census.total.path[static_cast<size_t>(TextureCache::StalePath::Texture)].n;
+    for (const auto &rules : census.total.rule) {
+      for (const auto &count : rules) {
+        state.evaluated += count.n;
+      }
+      state.hits += rules[static_cast<size_t>(TextureCache::StaleRule::Hit)].n;
+    }
+    if (state.evaluated != 0) {
+      const auto &last = census.last;
+      state.serial = census.last_serial;
+      state.rule = static_cast<int>(last.rule);
+      state.twin_flaw = static_cast<int>(last.twin_flaw);
+      state.twin_found = last.twin_found;
+      state.same_pitch = last.same_pitch;
+      state.write_at_base = last.write_at_base;
+      state.write_covers = last.write_covers;
+      state.write_exact = last.write_exact;
+      state.owners = last.owners;
+      state.cover_owners = last.cover_owners;
+      state.write_site = last.write_site;
+    }
+    return state;
+  }
+  // The "stale-refresh:" line of the window so far, whatever its length.
+  static void PrintStaleCensus(TextureCache &cache) {
+    std::lock_guard lock(cache.m_lock);
+    if (cache.m_stale_census != nullptr) {
+      cache.PrintStaleCensus(true);
+    }
+  }
+
+  // An image publication into guest memory that is still pending, as the cache counts
+  // one (HasPendingBackingPublish), without an image. Every true needs its false.
+  static void SetPendingPublish(TextureCache &cache, bool pending) {
+    if (pending) {
+      cache.m_pending_publishes.fetch_add(1, std::memory_order_acq_rel);
+    } else {
+      cache.m_pending_publishes.fetch_sub(1, std::memory_order_acq_rel);
+    }
+  }
+
   static std::pair<uint8_t *, uint64_t>
   MapDownload(TextureCache &cache, uint64_t size, uint64_t alignment) {
     auto &download =
@@ -496,10 +912,18 @@ struct TextureCacheTestAccess {
     return cache.DownloadImageMemory(id);
   }
 
-  static void RegisterHtileMeta(TextureCache &cache, uint64_t address) {
+  // size: the registered HTile range (0: unknown, as before KYTY_META_CLEAR_GUARD); slice and
+  // layers: one array slice's share of it and the depth image's layer count (0: unknown).
+  static void RegisterHtileMeta(TextureCache &cache, uint64_t address,
+                                uint64_t size = 0, uint64_t slice = 0,
+                                uint32_t layers = 0) {
     std::lock_guard lock(cache.m_lock);
     auto &metadata = cache.m_surface_metas[address];
     metadata.clear_mask.reset();
+    metadata.size = size;
+    metadata.slice = slice;
+    metadata.layers = layers;
+    metadata.kind = ImageMetadataKind::Htile;
   }
 
   static TileManager &Tiler(TextureCache &cache) { return cache.m_tiler; }
@@ -1192,6 +1616,18 @@ void Require(const char *shader_name, const char *stage, bool value,
              const std::string &message);
 
 bool IsTargetedUnmapEnabled() {
+  // KYTY_UNMAP_RANGED (combat-60 package "unmap") takes the targeted path and replaces the
+  // other switch while it is on; its verify mode drains like the base.
+  if (const char *ranged = std::getenv("KYTY_UNMAP_RANGED"); ranged != nullptr) {
+    if (std::strcmp(ranged, "verify") == 0) {
+      return false;
+    }
+    if (std::strcmp(ranged, "1") == 0 ||
+        (std::strcmp(ranged, "ab") == 0 &&
+         Common::AbSwitch::Enabled(Common::AbSwitch::BARRIER_LITE))) {
+      return true;
+    }
+  }
   const char *verify = std::getenv("KYTY_VERIFY_UNMAP_TARGETED");
   const char *mode = std::getenv("KYTY_UNMAP_TARGETED");
   if ((verify != nullptr && *verify == '1') || mode == nullptr) {
@@ -1542,7 +1978,26 @@ using ShaderProfile = ShaderRecompiler::Spirv::Profile;
 constexpr ShaderProfile Maintenance8Profile{.maintenance8 = true};
 constexpr ShaderProfile SrgbViewProfile{
     .maintenance8 = true, .r8_srgb_views = true, .r8g8_srgb_views = true};
-constexpr ShaderProfile RelaxedFloatProfile{.maintenance8 = true, .relaxed_float = true};
+constexpr ShaderProfile RelaxedFloatProfile{.maintenance8 = true, .relaxed_float = 1};
+// KYTY_RELAXED_FLOAT=2: relaxed, but compare operands are flushed as in the exact mode.
+constexpr ShaderProfile ExactCompareFloatProfile{.maintenance8 = true, .relaxed_float = 2};
+// KYTY_RELAXED_FLOAT=3: relaxed, and the module declares DenormFlushToZero for 32-bit floats.
+constexpr ShaderProfile HostFlushFloatProfile{.maintenance8 = true, .relaxed_float = 3};
+// The float modes of KYTY_RELAXED_FLOAT, for --float-spirv-hash-only.
+struct FloatSpirvMode {
+  const char *name;
+  ShaderProfile profile;
+};
+constexpr FloatSpirvMode FloatSpirvModes[] = {{"exact", Maintenance8Profile},
+                                              {"relaxed", RelaxedFloatProfile},
+                                              {"cmpexact", ExactCompareFloatProfile},
+                                              {"flush", HostFlushFloatProfile}};
+// --float-mode-observe-only: the readback of a case is kept instead of compared.
+struct FloatObserve {
+  bool active = false;
+  std::vector<u32> actual;
+};
+FloatObserve g_float_observe;
 
 struct TestCase {
   const char *name = "";
@@ -1604,6 +2059,7 @@ struct TestCase {
   u32 expected_mip_descriptors = 0;
   std::optional<std::vector<u32>> expected_buffer_resources;
   size_t max_spirv_words = 0;
+  uint64_t shader_hash = 0; // CompileOptions::shader_hash (KYTY_LOOP_GUARD_HASH filters by it).
 };
 
 struct GraphicsCase {
@@ -1948,6 +2404,7 @@ CompiledShader CompileCase(const TestCase &test, u32 host_subgroup_size = 64) {
   }
   ShaderRecompiler::CompileOptions options;
   options.stage = ShaderType::Compute;
+  options.shader_hash = test.shader_hash;
   options.profile = test.profile;
   options.dump_ir = true;
   options.emit_debug_info = true; // Checks find variables and functions by OpName.
@@ -2309,6 +2766,12 @@ class VulkanHarness {
 public:
   VulkanHarness() { Init(); }
   ~VulkanHarness() { Destroy(); }
+  // KYTY_RELAXED_FLOAT=2 needs the host's 32-bit denormal flush mode.
+  [[nodiscard]] bool SupportsDenormFlushFloat32() const {
+    return m_runtime_context.denorm_flush_float32;
+  }
+  [[nodiscard]] bool DenormPreserveFloat32() const { return m_denorm_preserve_float32; }
+  [[nodiscard]] u32 DenormIndependence() const { return m_denorm_independence; }
   // Host float min/max is used on AMD GPUs, as in Kyty.
   [[nodiscard]] bool SupportsNativeFloatMinMax() const {
     vk::PhysicalDeviceProperties properties;
@@ -2432,6 +2895,798 @@ public:
                      vk::ImageUsageFlagBits::eTransferDst;
     }
     std::printf("[host]    %-32s ok\n", name);
+  }
+
+  // KYTY_FRAME_TRACE (2026-12-23): GraphicContext::CreateAllocator (the emulator's allocator; the
+  // harness builds its own) routes VMA's vkAllocateMemory / vkFreeMemory through forwarding
+  // wrappers and a pfnFree callback, installed whether or not a trace runs. A second allocator on
+  // the harness device makes and frees dedicated and pooled buffers with the trace window closed
+  // and with its detail bits set, then frees its blocks. Without KYTY_FRAME_TRACE the records are
+  // dropped (no FrameTrace::Initialize) but the traced branches run; with it (and an open
+  // KYTY_SAMPLE_CONTROL file) the second pass is recorded and the window written at the end.
+  void CheckVmaTracedFunctions() {
+    constexpr const char *name = "VmaTracedFunctions";
+    namespace FT = Common::FrameTrace;
+    const char *trace = std::getenv("KYTY_FRAME_TRACE");
+    const bool recorded = trace != nullptr && *trace != '\0';
+    uint32_t open_value = FT::DetailBase | FT::DetailAll;
+    if (recorded) {
+      FT::Initialize();
+      for (int i = 0; i < 400 && !FT::Open(); ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+      }
+      Require(name, "trace window", FT::Open(), "the trace window did not open");
+      open_value = FT::g_open.load(std::memory_order_relaxed);
+    }
+    const auto &harness = RuntimeContext();
+    GraphicContext graphics;
+    graphics.instance = harness.instance;
+    graphics.physical_device = harness.physical_device;
+    graphics.physical_device_memory_properties = harness.physical_device_memory_properties;
+    graphics.device = harness.device;
+    Require(name, "allocator", graphics.CreateAllocator(),
+            "GraphicContext::CreateAllocator failed");
+    for (uint32_t pass = 0; pass < 2; ++pass) {
+      FT::g_open.store(pass == 0 ? 0u : open_value, std::memory_order_relaxed);
+      for (const bool dedicated : {true, false}) {
+        VkBufferCreateInfo buffer_info{};
+        buffer_info.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+        buffer_info.size = uint64_t{4} << 20u;
+        buffer_info.usage =
+            VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+        VmaAllocationCreateInfo allocation_info{};
+        allocation_info.usage = VMA_MEMORY_USAGE_AUTO;
+        allocation_info.flags =
+            dedicated ? VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT : 0u;
+        VkBuffer buffer = VK_NULL_HANDLE;
+        VmaAllocation allocation = nullptr;
+        Require(name, "create",
+                vmaCreateBuffer(graphics.allocator, &buffer_info, &allocation_info,
+                                &buffer, &allocation, nullptr) == VK_SUCCESS,
+                "vmaCreateBuffer failed through the traced vkAllocateMemory");
+        VmaAllocationInfo2 info{};
+        vmaGetAllocationInfo2(graphics.allocator, allocation, &info);
+        Require(name, "dedicated", (info.dedicatedMemory != VK_FALSE) == dedicated,
+                "the allocation's dedicated state did not follow its request");
+        vmaDestroyBuffer(graphics.allocator, buffer, allocation);
+      }
+    }
+    if (!recorded) {
+      FT::g_open.store(0, std::memory_order_relaxed);
+    }
+    graphics.DestroyAllocator();
+    if (recorded) {
+      FT::WriteOpenWindowForExit(FT::FlushExit);
+    }
+    std::printf("[gpu]     %-32s ok\n", name);
+  }
+
+  // KYTY_IMAGE_RECLAIM (2026-12-23): GraphicContext::DeleteImage hands images with a dedicated
+  // allocation to a worker thread. A second GraphicContext on the harness device, with the
+  // emulator's allocator (64 MiB blocks: VMA gives a 36 MiB image its own memory) and IMAGE_POOL
+  // masked off, runs: switch off (the caller destroys, no counter moves); a held queue takes
+  // exactly the dedicated allocations and leaves sub-allocated regions free for the next small
+  // images; the byte limit; the live usage ceiling and the drain before an allocation that does
+  // not fit; a running worker; a delete after the stop; a stop beside another thread's deletes
+  // (128 rounds of a race); DestroyAllocator with a non-empty queue.
+  // The allocator has no budget extension, so once the context reports usage that usage is
+  // exactly this allocator's device memory.
+  void CheckImageReclaim() {
+    constexpr const char *name = "ImageReclaim";
+    const struct UnpooledImages {
+      uint64_t previous = Common::AbSwitch::Mask();
+      UnpooledImages() {
+        using namespace Common::AbSwitch;
+        g_mask.store(previous & ~Bit(IMAGE_POOL), std::memory_order_relaxed);
+      }
+      ~UnpooledImages() {
+        Common::AbSwitch::g_mask.store(previous, std::memory_order_relaxed);
+      }
+    } unpooled_images;
+    const auto &harness = RuntimeContext();
+    GraphicContext graphics;
+    graphics.instance = harness.instance;
+    graphics.physical_device = harness.physical_device;
+    graphics.physical_device_properties = harness.physical_device_properties;
+    graphics.physical_device_memory_properties = harness.physical_device_memory_properties;
+    graphics.device = harness.device;
+    // A new allocator, as the emulator builds it. KYTY_IMAGE_RECLAIM in the environment must
+    // not choose the arms below: a reclaim it started is stopped again.
+    const auto restart = [&] {
+      graphics.DestroyAllocator();
+      graphics.memory_budget_ext_enabled = false;
+      Require(name, "allocator", graphics.CreateAllocator(),
+              "GraphicContext::CreateAllocator failed");
+      graphics.StopImageReclaim();
+      graphics.memory_budget_ext_enabled = true;
+    };
+
+    using Images = std::vector<std::unique_ptr<VulkanImage>>;
+    const vk::Extent3D large_extent{3072, 3072, 1};  // 36 MiB
+    const vk::Extent3D target_extent{1024, 1024, 1}; // 4 MiB
+    const vk::Extent3D small_extent{1024, 512, 1};   // 2 MiB
+    const vk::ImageUsageFlags target_usage =
+        vk::ImageUsageFlagBits::eColorAttachment | vk::ImageUsageFlagBits::eSampled |
+        vk::ImageUsageFlagBits::eTransferSrc | vk::ImageUsageFlagBits::eTransferDst;
+    const vk::ImageUsageFlags texture_usage =
+        vk::ImageUsageFlagBits::eSampled | vk::ImageUsageFlagBits::eTransferSrc |
+        vk::ImageUsageFlagBits::eTransferDst;
+    const auto create = [&](Images &images, uint32_t count, vk::Extent3D extent,
+                            vk::ImageUsageFlags usage) {
+      vk::ImageCreateInfo info{};
+      info.imageType = vk::ImageType::e2D;
+      info.format = vk::Format::eR8G8B8A8Unorm;
+      info.extent = extent;
+      info.mipLevels = 1;
+      info.arrayLayers = 1;
+      info.samples = vk::SampleCountFlagBits::e1;
+      info.tiling = vk::ImageTiling::eOptimal;
+      info.usage = usage;
+      info.initialLayout = vk::ImageLayout::eUndefined;
+      for (uint32_t i = 0; i < count; ++i) {
+        images.push_back(std::make_unique<VulkanImage>());
+        Require(name, "create", graphics.CreateImage(info, *images.back()),
+                "could not allocate a native image");
+      }
+    };
+    const auto release = [&](Images &images) {
+      for (auto &image : images) {
+        graphics.DeleteImage(*image);
+      }
+      images.clear();
+    };
+    struct DedicatedImages {
+      uint64_t count = 0;
+      uint64_t bytes = 0;
+    };
+    // The images VMA gave their own device memory, and their bytes.
+    const auto dedicated = [&](const Images &images) {
+      DedicatedImages result;
+      for (const auto &image : images) {
+        VmaAllocationInfo2 info{};
+        vmaGetAllocationInfo2(graphics.allocator, image->allocation, &info);
+        if (info.dedicatedMemory != VK_FALSE) {
+          result.count++;
+          result.bytes += info.allocationInfo.size;
+        }
+      }
+      return result;
+    };
+    struct AllocatorTotals {
+      uint64_t allocations = 0;
+      uint64_t blocks = 0;
+    };
+    // Live VMA allocations and VkDeviceMemory objects of this allocator.
+    const auto totals = [&] {
+      VmaBudget budgets[VK_MAX_MEMORY_HEAPS]{};
+      vmaGetHeapBudgets(graphics.allocator, budgets);
+      AllocatorTotals result;
+      const auto heaps = graphics.physical_device_memory_properties.memoryHeapCount;
+      for (uint32_t heap = 0; heap < heaps; ++heap) {
+        result.allocations += budgets[heap].statistics.allocationCount;
+        result.blocks += budgets[heap].statistics.blockCount;
+      }
+      return result;
+    };
+    constexpr uint64_t limit = uint64_t{1} << 30u;
+    Images textures;
+    Images surfaces;
+
+    // Off: the caller destroys every image itself and no counter moves. The same steps follow
+    // with the switch on, from a new allocator, so VMA takes the same block decisions.
+    restart();
+    Require(name, "off",
+            !graphics.ImageReclaimEnabled() && graphics.ImageReclaimQueuedBytes() == 0,
+            "a context without the switch has a reclaim limit");
+    create(textures, 40, small_extent, texture_usage);
+    create(surfaces, 8, large_extent, target_usage);
+    const auto off_dedicated = dedicated(surfaces);
+    Require(name, "dedicated fixture", off_dedicated.count == 8,
+            "a 36 MiB image has no dedicated allocation (KYTY_VMA_BLOCK_MIB must be unset or 64)");
+    const uint64_t large_bytes = off_dedicated.bytes / 8;
+    release(textures);
+    release(surfaces);
+    Require(name, "off destroy", totals().allocations == 0,
+            "an image outlived DeleteImage with the switch off");
+    auto stats = graphics.GetImageReclaimStats();
+    Require(name, "off counters",
+            stats.queued == 0 && stats.freed == 0 && stats.inline_small == 0 &&
+                stats.inline_overflow == 0 && stats.inline_ceiling == 0 && stats.drains == 0 &&
+                stats.pending == 0 && stats.pending_bytes == 0 && stats.peak_bytes == 0,
+            "a reclaim counter moved with the switch off");
+    create(textures, 40, small_extent, texture_usage);
+    const uint64_t blocks_off = totals().blocks;
+    release(textures);
+
+    // On, worker held: the queue takes exactly the dedicated allocations. A sub-allocated image
+    // is destroyed by the caller, so the next small images find its region and VMA allocates no
+    // device memory that the switch-off run did not need.
+    restart();
+    graphics.EnableImageReclaim(limit);
+    graphics.HoldImageReclaim(true);
+    Require(name, "on", graphics.ImageReclaimEnabled(), "EnableImageReclaim left the limit at 0");
+    create(textures, 40, small_extent, texture_usage);
+    create(surfaces, 8, large_extent, target_usage);
+    const auto small_dedicated = dedicated(textures);
+    const auto held_dedicated = dedicated(surfaces);
+    const uint64_t expected = small_dedicated.count + held_dedicated.count;
+    const uint64_t expected_bytes = small_dedicated.bytes + held_dedicated.bytes;
+    release(textures);
+    release(surfaces);
+    stats = graphics.GetImageReclaimStats();
+    Require(name, "dedicated only",
+            held_dedicated.count == 8 && stats.queued == expected &&
+                stats.inline_small == 48 - expected && stats.inline_overflow == 0 &&
+                stats.inline_ceiling == 0 && stats.freed == 0 && stats.pending == expected &&
+                stats.pending_bytes == expected_bytes && stats.queued_bytes == expected_bytes &&
+                stats.peak_bytes == expected_bytes &&
+                graphics.ImageReclaimQueuedBytes() == expected_bytes,
+            "the held queue did not take exactly the dedicated allocations");
+    Require(name, "sub-allocated destroy", totals().allocations == expected,
+            "a sub-allocated image waited in the queue");
+    create(textures, 40, small_extent, texture_usage);
+    Require(name, "block reuse", totals().blocks == blocks_off + expected,
+            "re-created small images needed device memory the switch-off run did not");
+    release(textures);
+    graphics.HoldImageReclaim(false);
+    graphics.DrainImageReclaim();
+    stats = graphics.GetImageReclaimStats();
+    Require(name, "drain",
+            stats.pending == 0 && stats.pending_bytes == 0 && stats.freed == stats.queued &&
+                graphics.ImageReclaimQueuedBytes() == 0 && totals().allocations == 0,
+            "a drained queue left an image allocated");
+
+    // The byte limit: with room for one image and a half, the queue takes one and the caller
+    // destroys the other three.
+    graphics.StopImageReclaim();
+    graphics.EnableImageReclaim(large_bytes + large_bytes / 2);
+    graphics.HoldImageReclaim(true);
+    auto before = graphics.GetImageReclaimStats();
+    create(surfaces, 4, large_extent, target_usage);
+    release(surfaces);
+    stats = graphics.GetImageReclaimStats();
+    Require(name, "limit",
+            stats.queued - before.queued == 1 &&
+                stats.inline_overflow - before.inline_overflow == 3 && stats.pending == 1 &&
+                totals().allocations == 1,
+            "the queue did not stop at its byte limit");
+
+    // The usage ceiling. At 0 every delete is the caller's.
+    graphics.StopImageReclaim();
+    graphics.EnableImageReclaim(limit);
+    graphics.HoldImageReclaim(true);
+    graphics.SetImageReclaimCeiling(0);
+    before = graphics.GetImageReclaimStats();
+    create(surfaces, 8, large_extent, target_usage);
+    release(surfaces);
+    stats = graphics.GetImageReclaimStats();
+    Require(name, "ceiling 0",
+            stats.inline_ceiling - before.inline_ceiling == 8 && stats.queued == before.queued &&
+                stats.pending == 0 && totals().allocations == 0,
+            "a delete at the usage ceiling went to the queue");
+    // It is read at every delete: two and a half images below the current usage, three deletes
+    // are the caller's (each lowers usage) and the next five wait (usage no longer falls).
+    create(surfaces, 8, large_extent, target_usage);
+    graphics.SetImageReclaimCeiling(graphics.GetDeviceMemoryUsage() - 2 * large_bytes -
+                                    large_bytes / 2);
+    before = stats;
+    release(surfaces);
+    stats = graphics.GetImageReclaimStats();
+    Require(name, "live ceiling",
+            stats.inline_ceiling - before.inline_ceiling == 3 &&
+                stats.queued - before.queued == 5 && stats.pending == 5,
+            "the usage ceiling was not read at every delete");
+    // An allocation that fits the budget leaves the queue alone. One that cannot fit waits for
+    // the queue first; the wait overrides the hold.
+    const uint64_t drains = stats.drains;
+    graphics.DrainImageReclaimIfTight(1);
+    stats = graphics.GetImageReclaimStats();
+    Require(name, "roomy allocation", stats.pending == 5 && stats.drains == drains,
+            "an allocation that fits the budget drained the queue");
+    graphics.DrainImageReclaimIfTight(std::numeric_limits<uint64_t>::max());
+    stats = graphics.GetImageReclaimStats();
+    Require(name, "tight allocation",
+            stats.pending == 0 && stats.drains == drains + 1 &&
+                graphics.ImageReclaimQueuedBytes() == 0 && totals().allocations == 0,
+            "an allocation over the budget did not wait for the queue");
+    graphics.SetImageReclaimCeiling(std::numeric_limits<uint64_t>::max());
+
+    // A running worker: 32 attachment images created, deleted and drained leave nothing
+    // allocated, whichever of them the driver wanted dedicated.
+    graphics.StopImageReclaim();
+    graphics.EnableImageReclaim(limit);
+    before = graphics.GetImageReclaimStats();
+    Images targets;
+    create(targets, 32, target_extent, target_usage);
+    const auto target_dedicated = dedicated(targets);
+    release(targets);
+    graphics.DrainImageReclaim();
+    stats = graphics.GetImageReclaimStats();
+    Require(name, "attachment images",
+            stats.queued - before.queued == target_dedicated.count &&
+                stats.inline_small - before.inline_small == 32 - target_dedicated.count &&
+                stats.pending == 0 && stats.freed == stats.queued && totals().allocations == 0,
+            "32 deleted attachment images were not all destroyed after a drain");
+    // Creates and deletes beside the worker's frees: 96 images in 48 rounds.
+    before = stats;
+    for (uint32_t round = 0; round < 48; ++round) {
+      create(surfaces, 1 + round % 3, large_extent, target_usage);
+      release(surfaces);
+    }
+    graphics.DrainImageReclaim();
+    stats = graphics.GetImageReclaimStats();
+    Require(name, "concurrent frees",
+            (stats.queued - before.queued) + (stats.inline_overflow - before.inline_overflow) ==
+                    96 &&
+                stats.pending == 0 && stats.freed == stats.queued && totals().allocations == 0,
+            "creates and deletes beside the worker lost or kept an image");
+
+    // A delete after the stop is the caller's: nothing may wait in a queue without a worker,
+    // and a later drain returns.
+    create(surfaces, 2, large_extent, target_usage);
+    graphics.DeleteImage(*surfaces[0]);
+    graphics.StopImageReclaim();
+    stats = graphics.GetImageReclaimStats();
+    Require(name, "stop",
+            !graphics.ImageReclaimEnabled() && stats.pending == 0 &&
+                stats.freed == stats.queued && totals().allocations == 1,
+            "the stop left an image with the worker");
+    before = stats;
+    graphics.DeleteImage(*surfaces[1]);
+    surfaces.clear();
+    graphics.DrainImageReclaim();
+    stats = graphics.GetImageReclaimStats();
+    Require(name, "delete after stop",
+            stats.queued == before.queued && stats.pending == 0 && totals().allocations == 0,
+            "a delete after the stop was queued");
+
+    // A stop beside the deletes of another thread. Whichever side takes the queue's mutex
+    // first, nothing may stay in a queue without a worker: an image queued before the stop is
+    // freed by the worker's last pass, one deleted after it by its caller. This is a race: a
+    // round can catch a fault only when the stop lands inside the burst of deletes, so the
+    // stop is moved across the burst from round to round, and the rounds in which it landed
+    // inside are reported (a number, not a requirement). Every stop prints its final line.
+    constexpr uint32_t stop_rounds = 128;
+    uint32_t stops_inside = 0;
+    {
+      constexpr uint32_t burst = 8;
+      std::atomic<uint64_t> spins{0};
+      for (uint32_t round = 0; round < stop_rounds; ++round) {
+        graphics.EnableImageReclaim(limit);
+        before = graphics.GetImageReclaimStats();
+        create(surfaces, burst, large_extent, target_usage);
+        std::atomic<bool> ready{false};
+        std::atomic<bool> go{false};
+        // No Require on this thread: it only deletes.
+        std::thread deleter([&] {
+          ready.store(true, std::memory_order_release);
+          while (!go.load(std::memory_order_acquire)) {
+          }
+          for (auto &image : surfaces) {
+            graphics.DeleteImage(*image);
+          }
+        });
+        while (!ready.load(std::memory_order_acquire)) {
+          std::this_thread::yield();
+        }
+        go.store(true, std::memory_order_release);
+        // From no delay to a few microseconds: about the time the burst takes to be queued.
+        for (uint32_t spin = 0; spin < (round % 32) * 8; ++spin) {
+          spins.fetch_add(1, std::memory_order_relaxed);
+        }
+        graphics.StopImageReclaim();
+        deleter.join();
+        surfaces.clear();
+        // Before anything could wait for the queue: an image left in it would never be freed.
+        stats = graphics.GetImageReclaimStats();
+        const uint64_t queued = stats.queued - before.queued;
+        Require(name, "stop beside deletes",
+                !graphics.ImageReclaimEnabled() && queued <= burst && stats.pending == 0 &&
+                    stats.pending_bytes == 0 && stats.freed == stats.queued &&
+                    graphics.ImageReclaimQueuedBytes() == 0 && totals().allocations == 0,
+                "a delete that raced the stop stayed in the queue, or an image was lost");
+        stops_inside += queued != 0 && queued != burst ? 1 : 0;
+      }
+    }
+
+    // DestroyAllocator with images queued and the worker held: the stop frees them first.
+    graphics.EnableImageReclaim(limit);
+    graphics.HoldImageReclaim(true);
+    create(surfaces, 4, large_extent, target_usage);
+    release(surfaces);
+    stats = graphics.GetImageReclaimStats();
+    Require(name, "queued at shutdown", stats.pending == 4, "the held queue lost an image");
+    graphics.DestroyAllocator();
+    stats = graphics.GetImageReclaimStats();
+    Require(name, "shutdown",
+            graphics.allocator == nullptr && stats.pending == 0 && stats.freed == stats.queued,
+            "DestroyAllocator left an image in the reclaim queue");
+    std::printf("[gpu]     %-32s ok (dedicated: %llu/40 textures, %llu/32 targets; "
+                "%u/%u stops inside a burst of deletes)\n",
+                name, static_cast<unsigned long long>(small_dedicated.count),
+                static_cast<unsigned long long>(target_dedicated.count), stops_inside,
+                stop_rounds);
+  }
+
+  // KYTY_IMAGE_RECLAIM: both collectors plan with device usage minus the bytes that wait for the
+  // reclaim worker. On the harness context (its allocator has no budget extension, so reported
+  // usage is the allocator's device memory) two dedicated images are deleted, first with the
+  // switch off, then with it on and the worker held. A tick of each collector must read the same
+  // usage in both arms: what was allocated before the two images existed.
+  void CheckImageReclaimCollectors() {
+    constexpr const char *name = "ImageReclaimCollectors";
+    const struct CollectorPolicy {
+      uint64_t previous = Common::AbSwitch::Mask();
+      CollectorPolicy() {
+        using namespace Common::AbSwitch;
+        g_mask.store(previous & ~(Bit(IMAGE_POOL) | Bit(BUFFER_IDLE_GC)),
+                     std::memory_order_relaxed);
+      }
+      ~CollectorPolicy() {
+        Common::AbSwitch::g_mask.store(previous, std::memory_order_relaxed);
+      }
+    } collector_policy;
+    constexpr uint64_t never = std::numeric_limits<uint64_t>::max();
+    auto &graphics = RuntimeContext();
+    RenderContext context(graphics);
+    auto &scheduler = context.GetCommandScheduler();
+    HW::Context registers{};
+    HW::UserConfig user_config{};
+    HW::Shader shaders{};
+    scheduler.Begin(registers, user_config, shaders);
+    auto &textures = context.GetTextureCache();
+    auto &buffers = context.GetBufferCache();
+    // Both ticks return right after the usage read (BUFFER_IDLE_GC is masked off).
+    TextureCacheTestAccess::SetCollectorTrigger(textures, never);
+    BufferCacheTestAccess::SetGarbageCollectionThresholds(buffers, never, never);
+    graphics.StopImageReclaim();
+    graphics.memory_budget_ext_enabled = true;
+
+    // 144 MiB: above half of this allocator's 256 MiB block, so VMA makes it dedicated.
+    vk::ImageCreateInfo info{};
+    info.imageType = vk::ImageType::e2D;
+    info.format = vk::Format::eR8G8B8A8Unorm;
+    info.extent = vk::Extent3D{8192, 4608, 1};
+    info.mipLevels = 1;
+    info.arrayLayers = 1;
+    info.samples = vk::SampleCountFlagBits::e1;
+    info.tiling = vk::ImageTiling::eOptimal;
+    info.usage = vk::ImageUsageFlagBits::eSampled | vk::ImageUsageFlagBits::eTransferSrc |
+                 vk::ImageUsageFlagBits::eTransferDst;
+    info.initialLayout = vk::ImageLayout::eUndefined;
+    uint64_t queued_bytes = 0;
+    for (const bool reclaim : {false, true}) {
+      if (reclaim) {
+        graphics.EnableImageReclaim(uint64_t{1} << 30u);
+        graphics.SetImageReclaimCeiling(never);
+        graphics.HoldImageReclaim(true);
+      }
+      const uint64_t before = graphics.GetDeviceMemoryUsage();
+      std::array<VulkanImage, 2> images;
+      uint64_t bytes = 0;
+      for (auto &image : images) {
+        Require(name, "create", graphics.CreateImage(info, image),
+                "could not allocate a native image");
+        VmaAllocationInfo2 allocation{};
+        vmaGetAllocationInfo2(graphics.allocator, image.allocation, &allocation);
+        Require(name, "dedicated fixture", allocation.dedicatedMemory != VK_FALSE,
+                "a 144 MiB image has no dedicated allocation");
+        bytes += allocation.allocationInfo.size;
+      }
+      Require(name, "usage", graphics.GetDeviceMemoryUsage() == before + bytes,
+              "device usage did not count the new images");
+      for (auto &image : images) {
+        graphics.DeleteImage(image);
+      }
+      const uint64_t queued = graphics.ImageReclaimQueuedBytes();
+      Require(name, "queued bytes", queued == (reclaim ? bytes : 0),
+              "the bytes waiting for the worker are not the deleted images");
+      Require(name, "raw usage", graphics.GetDeviceMemoryUsage() == before + queued,
+              "queued images are no longer counted as device usage");
+      textures.RunGarbageCollector();
+      buffers.RunGarbageCollector();
+      Require(name, reclaim ? "collector usage, on" : "collector usage, off",
+              TextureCacheTestAccess::CollectorUsage(textures) == before &&
+                  BufferCacheTestAccess::CollectorUsage(buffers) == before,
+              "a collector counted bytes that wait for the reclaim worker");
+      if (reclaim) {
+        queued_bytes = queued;
+        graphics.HoldImageReclaim(false);
+        graphics.DrainImageReclaim();
+        Require(name, "drained usage",
+                graphics.ImageReclaimQueuedBytes() == 0 &&
+                    graphics.GetDeviceMemoryUsage() == before,
+                "a drained queue left device memory allocated");
+        graphics.StopImageReclaim();
+      }
+    }
+    graphics.SetImageReclaimCeiling(never);
+    graphics.memory_budget_ext_enabled = false;
+    scheduler.Finish();
+    std::printf("[gpu]     %-32s ok (%llu MiB queued)\n", name,
+                static_cast<unsigned long long>(queued_bytes >> 20u));
+  }
+
+  // Image-memory REVIEW defect 6 (2026-12-23), report only: does the driver make vkAllocateMemory
+  // on one thread wait for vkFreeMemory on another? If it does, moving image frees to a worker
+  // cannot pay. For each churn size (6, 12 and 24 MiB colour targets with dedicated memory), in
+  // every round: thread A creates, allocates and binds `count` images alone; thread B destroys
+  // and frees them alone, after the GPU has cleared them (resident memory); then, with a queue
+  // of 2 * count images live, A allocates `count` on a thread of its own while nothing frees
+  // (the control arm), and once more while B frees the queue, both started together. The cost
+  // of the frees is "beside" against "control"; "alone" has neither the thread nor the queue.
+  // One more round runs first and is discarded (warm-up). Raw Vulkan calls on the harness
+  // device, each timed on its own. It prints numbers and never fails on a time.
+  // KYTY_FREE_PROBE_COUNT (default 48, at most 256) and KYTY_FREE_PROBE_ROUNDS (default 3) size
+  // it; the last two steps hold 3 * count images of 24 MiB. No game GPU load runs beside it, so
+  // a clean result is necessary, not sufficient.
+  void CheckVkFreeThreadProbe() {
+    constexpr const char *name = "VkFreeThreadProbe";
+    using Clock = std::chrono::steady_clock;
+    const auto setting = [](const char *variable, u32 fallback, u32 most) {
+      const char *value = std::getenv(variable);
+      const auto parsed = value != nullptr ? std::strtoul(value, nullptr, 10) : 0ul;
+      return parsed == 0 ? fallback : static_cast<u32>(std::min<unsigned long>(parsed, most));
+    };
+    const u32 count = setting("KYTY_FREE_PROBE_COUNT", 48, 256);
+    const u32 rounds = setting("KYTY_FREE_PROBE_ROUNDS", 3, 32);
+    struct Target {
+      vk::Image image = nullptr;
+      vk::DeviceMemory memory = nullptr;
+    };
+    struct Sample {
+      Clock::time_point begin;
+      Clock::time_point end;
+      double memory_us = 0.0; // vkAllocateMemory or vkFreeMemory alone.
+    };
+    const auto micros = [](Clock::duration duration) {
+      return std::chrono::duration<double, std::micro>(duration).count();
+    };
+    // vkCreateImage, vkAllocateMemory with the image as the memory's only owner, vkBindImageMemory.
+    const auto allocate = [&](const vk::ImageCreateInfo &info, Target &target) {
+      Sample sample;
+      sample.begin = Clock::now();
+      RequireVk(name, "allocate", m_device.createImage(&info, nullptr, &target.image),
+                "vkCreateImage");
+      vk::MemoryRequirements requirements{};
+      m_device.getImageMemoryRequirements(target.image, &requirements);
+      u32 memory_type = 0;
+      Require(name, "allocate",
+              FindMemoryType(requirements.memoryTypeBits,
+                             vk::MemoryPropertyFlagBits::eDeviceLocal, &memory_type),
+              "no device-local memory type for the image");
+      vk::MemoryDedicatedAllocateInfo owner{};
+      owner.image = target.image;
+      vk::MemoryAllocateInfo allocation{};
+      allocation.pNext = &owner;
+      allocation.allocationSize = requirements.size;
+      allocation.memoryTypeIndex = memory_type;
+      const auto before = Clock::now();
+      const auto result = m_device.allocateMemory(&allocation, nullptr, &target.memory);
+      sample.memory_us = micros(Clock::now() - before);
+      RequireVk(name, "allocate", result, "vkAllocateMemory");
+      RequireVk(name, "allocate", m_device.bindImageMemory(target.image, target.memory, 0),
+                "vkBindImageMemory");
+      sample.end = Clock::now();
+      return sample;
+    };
+    // vkDestroyImage, then vkFreeMemory, as vmaDestroyImage orders them.
+    const auto release = [&](Target &target) {
+      Sample sample;
+      sample.begin = Clock::now();
+      m_device.destroyImage(target.image, nullptr);
+      const auto before = Clock::now();
+      m_device.freeMemory(target.memory, nullptr);
+      sample.end = Clock::now();
+      sample.memory_us = micros(sample.end - before);
+      target = {};
+      return sample;
+    };
+    // One GPU clear of every image, so its memory is resident before it is freed.
+    const auto touch = [&](const std::vector<Target> &targets) {
+      vk::CommandBuffer cmd = BeginCommands(name, "touch");
+      vk::ClearColorValue color{};
+      const vk::ImageSubresourceRange range{vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1};
+      for (const auto &target : targets) {
+        AddImageBarrier(cmd, target.image, vk::ImageLayout::eUndefined,
+                        vk::ImageLayout::eTransferDstOptimal,
+                        vk::PipelineStageFlagBits::eTopOfPipe,
+                        vk::PipelineStageFlagBits::eTransfer, {},
+                        vk::AccessFlagBits::eTransferWrite);
+        cmd.clearColorImage(target.image, vk::ImageLayout::eTransferDstOptimal, color, range);
+      }
+      EndSubmitAndFree(name, "touch", cmd);
+    };
+    struct Series {
+      std::vector<double> memory; // The driver's memory call, microseconds.
+      std::vector<double> total;  // With the image calls around it.
+      void Add(const Sample &sample, double total_us) {
+        memory.push_back(sample.memory_us);
+        total.push_back(total_us);
+      }
+    };
+    const auto sum = [](const std::vector<double> &values) {
+      return std::accumulate(values.begin(), values.end(), 0.0);
+    };
+    const auto report = [&](u32 mib, const char *what, std::vector<double> values) {
+      if (values.empty()) {
+        std::printf("free-probe: size_mib=%u %-26s n=0\n", mib, what);
+        return;
+      }
+      std::sort(values.begin(), values.end());
+      const auto at = [&](size_t percent) {
+        return values[std::min(values.size() - 1, values.size() * percent / 100)];
+      };
+      std::printf("free-probe: size_mib=%u %-26s n=%zu p50_us=%.1f p90_us=%.1f p99_us=%.1f "
+                  "max_us=%.1f sum_ms=%.3f\n",
+                  mib, what, values.size(), at(50), at(90), at(99), values.back(),
+                  sum(values) / 1000.0);
+    };
+
+    vk::PhysicalDeviceProperties device_properties;
+    m_physical_device.getProperties(&device_properties);
+    std::printf("free-probe: device=\"%s\" count=%u rounds=%u warmup_rounds=1\n",
+                device_properties.deviceName.data(), count, rounds);
+    struct ChurnSize {
+      u32 mib = 0;
+      u32 width = 0;
+      u32 height = 0;
+    };
+    for (const auto &size : {ChurnSize{6, 1536, 1024}, ChurnSize{12, 2048, 1536},
+                             ChurnSize{24, 3072, 2048}}) {
+      vk::ImageCreateInfo info{};
+      info.imageType = vk::ImageType::e2D;
+      info.format = vk::Format::eR8G8B8A8Unorm;
+      info.extent = vk::Extent3D{size.width, size.height, 1};
+      info.mipLevels = 1;
+      info.arrayLayers = 1;
+      info.samples = vk::SampleCountFlagBits::e1;
+      info.tiling = vk::ImageTiling::eOptimal;
+      info.usage = vk::ImageUsageFlagBits::eColorAttachment | vk::ImageUsageFlagBits::eStorage |
+                   vk::ImageUsageFlagBits::eSampled | vk::ImageUsageFlagBits::eTransferSrc |
+                   vk::ImageUsageFlagBits::eTransferDst;
+      info.sharingMode = vk::SharingMode::eExclusive;
+      info.initialLayout = vk::ImageLayout::eUndefined;
+      Series allocate_alone;
+      Series free_alone;
+      Series allocate_control; // A on its own thread beside the live queue, while nothing frees.
+      Series allocate_beside;  // Began before thread B's last free ended.
+      Series free_beside;      // Began before thread A's last allocation ended.
+      size_t allocations_after = 0;
+      // Round 0 is the warm-up: the same work, its times discarded.
+      for (u32 round = 0; round <= rounds; ++round) {
+        const bool measured = round != 0;
+        // A alone, then B alone on the same images.
+        std::vector<Target> first(count);
+        for (auto &target : first) {
+          const auto sample = allocate(info, target);
+          if (measured) {
+            allocate_alone.Add(sample, micros(sample.end - sample.begin));
+          }
+        }
+        touch(first);
+        for (auto &target : first) {
+          const auto sample = release(target);
+          if (measured) {
+            free_alone.Add(sample, micros(sample.end - sample.begin));
+          }
+        }
+        // Together: B's queue is twice A's work, so every allocation has a free beside it.
+        std::vector<Target> queue(size_t{count} * 2);
+        for (auto &target : queue) {
+          (void)allocate(info, target);
+        }
+        touch(queue);
+        // The control arm: A as in the step after it (a thread of its own, the queue live and
+        // resident), but B does not run. "beside" differs from it by B's frees; "alone" differs
+        // from both by the thread and the 2 * count live images. Each of the two steps follows a
+        // release of `count` images that the GPU never touched, so neither is the first to find
+        // what such a release leaves behind.
+        {
+          std::vector<Target> control(count);
+          for (auto &target : control) {
+            (void)allocate(info, target);
+          }
+          for (auto &target : control) {
+            (void)release(target);
+          }
+          std::vector<Sample> samples(control.size());
+          std::atomic<bool> waiting{false};
+          std::atomic<bool> go{false};
+          std::jthread thread_a([&] {
+            waiting.store(true);
+            while (!go.load(std::memory_order_acquire)) {
+            }
+            for (size_t i = 0; i < control.size(); ++i) {
+              samples[i] = allocate(info, control[i]);
+            }
+          });
+          while (!waiting.load()) {
+            std::this_thread::yield();
+          }
+          go.store(true, std::memory_order_release);
+          thread_a.join();
+          if (measured) {
+            for (const auto &sample : samples) {
+              allocate_control.Add(sample, micros(sample.end - sample.begin));
+            }
+          }
+          for (auto &target : control) {
+            (void)release(target);
+          }
+        }
+        std::vector<Target> second(count);
+        std::vector<Sample> allocated(second.size());
+        std::vector<Sample> freed(queue.size());
+        std::atomic<u32> waiting{0};
+        std::atomic<bool> go{false};
+        std::jthread thread_a([&] {
+          waiting.fetch_add(1);
+          while (!go.load(std::memory_order_acquire)) {
+          }
+          for (size_t i = 0; i < second.size(); ++i) {
+            allocated[i] = allocate(info, second[i]);
+          }
+        });
+        std::jthread thread_b([&] {
+          waiting.fetch_add(1);
+          while (!go.load(std::memory_order_acquire)) {
+          }
+          for (size_t i = 0; i < queue.size(); ++i) {
+            freed[i] = release(queue[i]);
+          }
+        });
+        while (waiting.load() != 2) {
+          std::this_thread::yield();
+        }
+        go.store(true, std::memory_order_release);
+        thread_a.join();
+        thread_b.join();
+        const auto allocations_end = allocated.back().end;
+        const auto frees_end = freed.back().end;
+        for (const auto &sample : allocated) {
+          if (!measured) {
+            continue;
+          }
+          if (sample.begin < frees_end) {
+            allocate_beside.Add(sample, micros(sample.end - sample.begin));
+          } else {
+            ++allocations_after;
+          }
+        }
+        for (const auto &sample : freed) {
+          if (measured && sample.begin < allocations_end) {
+            free_beside.Add(sample, micros(sample.end - sample.begin));
+          }
+        }
+        for (auto &target : second) {
+          (void)release(target);
+        }
+      }
+      report(size.mib, "allocate alone", allocate_alone.memory);
+      report(size.mib, "allocate control", allocate_control.memory);
+      report(size.mib, "allocate beside frees", allocate_beside.memory);
+      report(size.mib, "create+bind alone", allocate_alone.total);
+      report(size.mib, "create+bind control", allocate_control.total);
+      report(size.mib, "create+bind beside frees", allocate_beside.total);
+      report(size.mib, "free alone", free_alone.memory);
+      report(size.mib, "free beside allocations", free_beside.memory);
+      report(size.mib, "destroy+free alone", free_alone.total);
+      report(size.mib, "destroy+free beside", free_beside.total);
+      // What the frees beside them cost the allocations is beside against control (alone has
+      // neither the thread nor the live queue). Per-call means, since the series differ in
+      // length when some allocations ran after B had finished.
+      const auto mean = [&](const std::vector<double> &values) {
+        return values.empty() ? 0.0 : sum(values) / static_cast<double>(values.size());
+      };
+      std::printf("free-probe: size_mib=%u summary allocate_mean_us alone=%.1f control=%.1f "
+                  "beside=%.1f free_mean_us alone=%.1f beside=%.1f "
+                  "allocations_after_frees=%zu\n",
+                  size.mib, mean(allocate_alone.memory), mean(allocate_control.memory),
+                  mean(allocate_beside.memory), mean(free_alone.memory),
+                  mean(free_beside.memory), allocations_after);
+    }
+    std::printf("[gpu]     %-32s ok (report only)\n", name);
   }
 
   // The video-out layer shader converts PQ and linear-nit main-bus frames for an SDR swapchain.
@@ -4759,6 +6014,7 @@ public:
              label == label_value;
     };
     LibKernel::Memory::InstallGpuResources(&resources);
+    const auto cp_labels_before = resources.GetCpWriteTotals();
     const bool label_beside_stored =
         release_label(label_beside_address) &&
         buffer_cache.HasGpuDirtyBytes(label_gpu_address,
@@ -4787,6 +6043,26 @@ public:
         buffer_cache.IsRegionCpuModified(label_clean_address,
                                          sizeof(label_value));
     LibKernel::Memory::InstallGpuResources(nullptr);
+    {
+      // KYTY_CP_WRITE_NOFAULT (package W3): the label on the clean cached page is stored
+      // through the guest mapping (the one over GPU-written bytes too when A/B bit
+      // LABEL_IN_ORDER is off; the one beside them never). Off: such a store takes its
+      // hardware write fault on the command processor's thread. On: none does, its page is
+      // invalidated ahead of the store. The checks below hold either way.
+      const auto cp_labels_after = resources.GetCpWriteTotals();
+      const auto cp_faults = cp_labels_after.hardware_writes - cp_labels_before.hardware_writes;
+      const auto cp_prepared = cp_labels_after.prepared - cp_labels_before.prepared;
+      const auto cp_mode = resources.CpWriteMode();
+      std::printf("[gpu]     GpuCommandLane label stores: KYTY_CP_WRITE_NOFAULT mode %u, "
+                  "hardware write faults %llu, pages prepared %llu\n",
+                  static_cast<unsigned>(cp_mode), static_cast<unsigned long long>(cp_faults),
+                  static_cast<unsigned long long>(cp_prepared));
+      Require("GpuCommandLane", "label stores and KYTY_CP_WRITE_NOFAULT",
+              cp_mode == RenderContext::CP_WRITE_OFF   ? cp_faults >= 1 && cp_prepared == 0
+              : cp_mode == RenderContext::CP_WRITE_ON ? cp_faults == 0 && cp_prepared >= 1
+                                                   : cp_faults + cp_prepared >= 1,
+              "the label stores did not fault (off) or were not prepared (on)");
+    }
     Require("GpuCommandLane", "RELEASE_MEM label beside GPU-written bytes",
             label_beside_stored,
             "a label downloaded the GPU-written bytes beside it");
@@ -5149,10 +6425,77 @@ public:
                     buffer_cache.IsRegionGpuModified(args_address, sizeof(written)) &&
                     !buffer_cache.HasGpuDirtyBytes(args_address, sizeof(written)),
                 "the pending image and neighboring buffer did not share a tracked page");
+        {
+          // KYTY_SRT_WAIT_FIX: the exact read refuses a DWORD, GPU-written or not, while an image
+          // write-back is pending in its page, as the download waits for that write-back first:
+          // neither the mapped bytes nor the backing's are final before it lands.
+          using Outcome = LibKernel::Memory::GpuExactRead;
+          u32 word = 0x12345678u;
+          const auto dirty = buffer_cache.ReadExactDword(args_address + 0xc00, word,
+                                                         LibKernel::Memory::GpuExactMode::Peek);
+          const auto clean = buffer_cache.ReadExactDword(args_address + 0x800, word,
+                                                         LibKernel::Memory::GpuExactMode::Peek);
+          const bool applies =
+              Common::AbSwitch::Enabled(Common::AbSwitch::DIRECT_READBACK) &&
+              Common::AbSwitch::Enabled(Common::AbSwitch::RANGE_WRITE_TICKS);
+          Require("GpuCommandLane", "exact read beside a pending image",
+                  word == 0x12345678u && buffer_cache.HasGpuDirtyBytes(args_address + 0xc00, 4) &&
+                      !buffer_cache.HasGpuDirtyBytes(args_address + 0x800, 4) &&
+                      (applies ? dirty == Outcome::PublishPending &&
+                                     clean == Outcome::PublishPending
+                               : dirty == Outcome::Unsupported && clean == Outcome::Unsupported),
+                  "the exact DWORD read did not refuse a page with a pending image write-back");
+        }
         std::array<uint32_t, 4> args{};
         LibKernel::Memory::ReadGuestMemory(args_address, args.data(), sizeof(args));
         Require("GpuCommandLane", "command data from a pending image",
                 args == written, "the command processor read stale image data");
+        {
+          // KYTY_CP_WRITE_NOFAULT (package W3): a command-processor store on a page that an
+          // image write-back and a GPU-written buffer hold. Before the store lands, the
+          // write-back does and the page becomes CPU-written: through the store's faults (off)
+          // or through the calls made ahead of it (on).
+          constexpr uint64_t under_address = fault_base + 0x3a000;
+          constexpr uint32_t under_value = 0x0badf00du;
+          (void)buffer_cache.ObtainBuffer(under_address + 0xc00, 4, true, false);
+          (void)shader_write(under_address, {8, 8, 1}, linear);
+          Require("GpuCommandLane", "pending image under a store",
+                  texture_cache.WriteBackImages() &&
+                      texture_cache.WriteBackTick(under_address, sizeof(written)) != 0 &&
+                      buffer_cache.IsRegionGpuModified(under_address, sizeof(written)),
+                  "the image write-back is not pending on a GPU-written page");
+          const auto under_before = resources.GetCpWriteTotals();
+          processor->WriteData(under_address + 0x800, &under_value, 1, 0);
+          const auto under_after = resources.GetCpWriteTotals();
+          std::array<uint32_t, 4> under_image{};
+          uint32_t under_stored = 0;
+          std::memcpy(under_image.data(), reinterpret_cast<const void *>(under_address),
+                      sizeof(under_image));
+          std::memcpy(&under_stored, reinterpret_cast<const void *>(under_address + 0x800),
+                      sizeof(under_stored));
+          const auto under_faults = under_after.hardware_writes - under_before.hardware_writes;
+          const auto under_prepared = under_after.prepared - under_before.prepared;
+          const auto under_mode = resources.CpWriteMode();
+          const auto under_tick = texture_cache.WriteBackTick(under_address, sizeof(written));
+          const bool gpu_owned = buffer_cache.IsRegionGpuModified(under_address + 0x800, 4);
+          const bool cpu_owned = buffer_cache.IsRegionCpuModified(under_address + 0x800, 4);
+          std::printf("[gpu]     GpuCommandLane store under an image write-back: "
+                      "KYTY_CP_WRITE_NOFAULT mode %u, hardware write faults %llu, pages "
+                      "prepared %llu, stored %d, image %d, write-back tick %llu, gpu-modified "
+                      "%d, cpu-modified %d\n",
+                      static_cast<unsigned>(under_mode), static_cast<unsigned long long>(under_faults),
+                      static_cast<unsigned long long>(under_prepared), under_stored == under_value ? 1 : 0,
+                      under_image == written ? 1 : 0, static_cast<unsigned long long>(under_tick),
+                      gpu_owned ? 1 : 0, cpu_owned ? 1 : 0);
+          Require("GpuCommandLane", "store under an image write-back",
+                  under_stored == under_value && under_image == written && !gpu_owned && cpu_owned,
+                  "the store, the image or the page's ownership was lost");
+          Require("GpuCommandLane", "store under an image write-back and KYTY_CP_WRITE_NOFAULT",
+                  under_mode == RenderContext::CP_WRITE_OFF   ? under_faults >= 1 && under_prepared == 0
+                  : under_mode == RenderContext::CP_WRITE_ON ? under_faults == 0 && under_prepared == 1
+                                                       : under_faults + under_prepared >= 1,
+                  "the store did not fault (off) or was not prepared (on)");
+        }
         (void)shader_write(shared_page, {8, 8, 1}, linear);
         (void)shader_write(shared_page + 0x800, {8, 4, 1}, linear);
         resources.GetCommandScheduler().DeferPriorityOperation(
@@ -7606,8 +8949,10 @@ public:
     const bool write_only_consumed =
         RenderExecutorTestAccess::TryConsumeComputeMetaClear(
             executor, write_only_input, command);
+    // KYTY_META_CLEAR_GUARD=2 records the clear and leaves the dispatch to run.
+    const bool never_consumed = Common::MetaClearDiag::GuardMode() == 2;
     Require(name, "write-only fill consumed",
-            write_only_consumed &&
+            write_only_consumed == !never_consumed &&
                 texture_cache.IsMetaCleared(write_only_meta, 0),
             "a metadata write-only fill was not consumed as a clear");
 
@@ -7649,6 +8994,271 @@ public:
             "a dispatch writing an image or address was replaced by a clear");
     scheduler.Finish();
     std::printf("[host]    %-32s ok\n", name);
+  }
+
+  // KYTY_META_CLEAR_GUARD (common/metaClearDiag.h). A stale HTile key over scratch memory, as
+  // upstream 01ce97388's fixture had it: by default the dispatch is swallowed and the memory
+  // keeps its old bytes; with the guard the stores (or the proven fill) land in the buffer.
+  void CheckComputeMetaClearGuard() {
+    constexpr const char *name = "ComputeMetaClearGuard";
+    namespace MCD = Common::MetaClearDiag;
+    constexpr uintptr_t base = 0x0000000204200000ull;
+    constexpr uint64_t slot_size = 0x10000;
+    constexpr uint32_t sentinel = 0xa5a5a5a5u;
+    constexpr uint32_t fill_bytes = 0x400;
+    // RanMismatch (guard 3 and 4): the dispatch ran, the key is kept and its clear state
+    // untouched.
+    enum class Outcome { Consumed, RanErased, RanRecorded, RanMismatch };
+    struct GuardCase {
+      uint32_t guard;
+      bool fill;          // the proven uniform fill instead of the two stores
+      uint64_t meta_size; // registered HTile size; 0: unknown
+      Outcome outcome;
+      uint64_t slice = 0;  // registered HTile size of one array slice; 0: unknown
+      uint32_t layers = 0; // layers of the registered depth image; 0: unknown
+    };
+    // The stores bind 16 bytes, the fill 0x400.
+    constexpr std::array cases{
+        GuardCase{0, false, 0x1000, Outcome::Consumed},
+        GuardCase{0, false, 8, Outcome::Consumed}, // the default swallows an oversized write
+        GuardCase{1, false, 8, Outcome::RanErased},
+        GuardCase{1, false, 16, Outcome::Consumed},
+        GuardCase{1, false, 0, Outcome::Consumed}, // unknown size: the default applies
+        GuardCase{2, false, 0x1000, Outcome::RanRecorded},
+        GuardCase{2, false, 8, Outcome::RanRecorded},
+        GuardCase{0, true, 0x100, Outcome::Consumed},
+        GuardCase{1, true, 0x100, Outcome::RanErased},
+        // A table no larger than the stale HTile is still swallowed by the size guard.
+        GuardCase{1, true, 0x1000, Outcome::Consumed},
+        GuardCase{2, true, 0x1000, Outcome::RanRecorded},
+        // Guard 3: only a write of exactly the registered size is a metadata clear.
+        GuardCase{3, false, 0x1000, Outcome::RanMismatch}, // smaller than the metadata
+        GuardCase{3, false, 8, Outcome::RanMismatch},      // larger
+        GuardCase{3, false, 16, Outcome::Consumed},        // exact
+        GuardCase{3, false, 0, Outcome::Consumed},         // unknown size: the default applies
+        // UFC 6's swallowed 2-dword-per-tile table (0x10800 bytes over a 0x30000 HTile) ...
+        GuardCase{3, true, 0x1000, Outcome::RanMismatch},
+        // ... and its strand-hair count table (0x2c2400 bytes over a 0x80000 HTile).
+        GuardCase{3, true, 0x100, Outcome::RanMismatch},
+        GuardCase{3, true, 0x400, Outcome::Consumed},
+        // Guard 4 is guard 3 for a single layer, where the slice is the whole metadata ...
+        GuardCase{4, false, 0x1000, Outcome::RanMismatch, 0x1000, 1},
+        GuardCase{4, false, 8, Outcome::RanMismatch, 8, 1},
+        GuardCase{4, false, 16, Outcome::Consumed, 16, 1},
+        GuardCase{4, false, 0, Outcome::Consumed},
+        GuardCase{4, true, 0x1000, Outcome::RanMismatch, 0x1000, 1},
+        GuardCase{4, true, 0x100, Outcome::RanMismatch, 0x100, 1},
+        GuardCase{4, true, 0x400, Outcome::Consumed, 0x400, 1},
+        // ... and takes whole slices of a layered target for a clear too. UFC 6's shadow array:
+        // one slice (0x40000) of three (0xc0000) at the base, which guard 3 runs.
+        GuardCase{4, true, 0xc00, Outcome::Consumed, 0x400, 3},
+        GuardCase{3, true, 0xc00, Outcome::RanMismatch, 0x400, 3},
+        GuardCase{4, false, 48, Outcome::Consumed, 16, 3},
+        GuardCase{3, false, 48, Outcome::RanMismatch, 16, 3},
+        GuardCase{4, true, 0x600, Outcome::Consumed, 0x200, 3},    // two slices of three
+        GuardCase{4, true, 0x900, Outcome::RanMismatch, 0x300, 3}, // not whole slices
+        GuardCase{4, true, 0x300, Outcome::RanMismatch, 0x100, 3}, // four slices of three
+        GuardCase{4, true, 0xc00, Outcome::RanMismatch, 0, 3},     // slice unknown: as guard 3
+        GuardCase{4, true, 0xc00, Outcome::Consumed, 0x400, 0},    // layers unknown: one layer
+    };
+    // Two slots a case, and one for the image the last fill is diverted to.
+    constexpr uint64_t allocation_size = (2 * cases.size() + 1) * slot_size;
+    // Two DWORD stores of zero, at offsets 0 and 8: the words between them must survive.
+    std::vector<u32> stores;
+    AppendVMovU32(&stores, 1, 0);
+    for (const auto offset : {0u, 8u}) {
+      stores.push_back(EncodeMubuf0(0x1cu, offset, false, false));
+      stores.push_back(EncodeMubuf1(1, 0, 0));
+    }
+    AppendEnd(&stores);
+    // Goat Simulator 3's immediate-zero fill (b0a34a6ed90ebace), a proven uniform fill like the
+    // strand-hair table clear.
+    static constexpr std::array<uint32_t, 6> zero_fill{
+        0xd7460000u, 0x04010c04u, 0x7e020280u,
+        0xe0102000u, 0x80000100u, 0xbf810000u};
+    ShaderMapUserData(reinterpret_cast<uint64_t>(stores.data()),
+        {.type = Prospero::ShaderBinaryType::kCs,
+         .code_size_bytes = static_cast<u32>(stores.size() * sizeof(u32))});
+    ShaderMapUserData(reinterpret_cast<uint64_t>(zero_fill.data()),
+        {.type = Prospero::ShaderBinaryType::kCs, .code_size_bytes = sizeof(zero_fill)});
+    EnsureRuntimeContext();
+    int64_t direct_offset = -1;
+    Require(name, "scratch allocation",
+            Libs::LibKernel::Memory::KernelAllocateDirectMemory(
+                0, Libs::LibKernel::Memory::KernelGetDirectMemorySize(),
+                allocation_size, slot_size, 0, &direct_offset) == 0,
+            "metadata scratch allocation failed");
+    void *mapped = reinterpret_cast<void *>(base);
+    Require(name, "scratch mapping",
+            Libs::LibKernel::Memory::KernelMapDirectMemory(
+                &mapped, allocation_size, 0x3, 0x10, direct_offset, slot_size) == 0 &&
+                mapped == reinterpret_cast<void *>(base),
+            "metadata scratch mapping failed");
+    std::memset(mapped, 0xa5, allocation_size);
+    const bool env_diag = MCD::Enabled();
+    const uint32_t env_guard = MCD::GuardMode();
+    RenderContext context(m_runtime_context);
+    context.InitializeGpu(nullptr);
+    LibKernel::Memory::InstallGpuResources(&context);
+    context.GetGpu().SendCommandSync([&] {
+      CommandProcessor processor(context, 0);
+      processor.BufferInit();
+      auto &scheduler = context.GetCommandScheduler();
+      auto &cache = context.GetBufferCache();
+      auto &textures = context.GetTextureCache();
+      auto &shaders = processor.GetShCtx();
+      context.MapMemory(base, allocation_size);
+      // Every case once without and once with the diagnostic lines.
+      for (size_t pass = 0; pass < 2; pass++) {
+        for (size_t index = 0; index < cases.size(); index++) {
+          const auto &test = cases[index];
+          const auto label = "pass " + std::to_string(pass) + " case " + std::to_string(index);
+          const uint64_t address = base + (pass * cases.size() + index) * slot_size + 0x100u;
+          const uint32_t bytes = test.fill ? fill_bytes : 16u;
+          MCD::SetForTest(pass == 1, test.guard);
+          TextureCacheTestAccess::RegisterHtileMeta(textures, address, test.meta_size,
+                                                    test.slice, test.layers);
+          ShaderBufferResource descriptor{};
+          descriptor.UpdateAddress48(address);
+          if (test.fill) {
+            descriptor.fields[1] |= 4u << 16u;
+            descriptor.fields[2] = bytes / 4u;
+            descriptor.fields[3] = 0x00014004u;
+            shaders.SetCsShader({.data_addr = reinterpret_cast<uint64_t>(zero_fill.data()),
+                                 .num_thread_x = 64, .num_thread_y = 1, .num_thread_z = 1,
+                                 .wave_size = 64, .user_sgpr = 4, .tgid_x_en = true});
+          } else {
+            descriptor.fields[2] = bytes;
+            descriptor.fields[3] = DstSel(4, 5, 6, 7) |
+                (static_cast<u32>(Prospero::BufferFormat::k32UInt) << 12u);
+            shaders.SetCsShader({.data_addr = reinterpret_cast<uint64_t>(stores.data()),
+                                 .num_thread_x = 1, .num_thread_y = 1, .num_thread_z = 1,
+                                 .wave_size = 64, .user_sgpr = 4});
+          }
+          Require(name, "bound size", descriptor.GetSize() == bytes,
+                  label + ": the descriptor does not bind the intended range");
+          for (u32 i = 0; i < 4; i++) {
+            shaders.SetCsUserSgpr(i, descriptor.fields[i]);
+          }
+          processor.DispatchDirect(test.fill ? bytes / 4u / 64u : 1u, 1, 1, 0x41u);
+          cache.ReadMemory(address, bytes + 4u);
+          std::vector<u32> actual(bytes / 4u + 1u);
+          Require(name, "scratch readback",
+                  LibKernel::Memory::TryReadBacking(address, actual.data(),
+                                                    actual.size() * sizeof(u32)),
+                  label + ": the scratch range could not be read back");
+          std::vector<u32> expected(actual.size(), sentinel);
+          if (test.outcome != Outcome::Consumed) {
+            if (test.fill) {
+              std::fill(expected.begin(), expected.end() - 1, 0u);
+            } else {
+              expected[0] = expected[2] = 0;
+            }
+          }
+          Require(name, "guest stores", actual == expected,
+                  label + ": expected " + Hex(expected[0]) + " " + Hex(expected[1]) + " " +
+                      Hex(expected[2]) + " .. " + Hex(expected.back()) + ", got " +
+                      Hex(actual[0]) + " " + Hex(actual[1]) + " " + Hex(actual[2]) + " .. " +
+                      Hex(actual.back()));
+          const bool erased = test.outcome == Outcome::RanErased;
+          const bool cleared = test.outcome == Outcome::Consumed ||
+                               test.outcome == Outcome::RanRecorded;
+          Require(name, "metadata key", textures.IsMeta(address) == !erased,
+                  label + (erased ? ": the stale key survived an oversized write"
+                                  : ": a key that fits the write was erased"));
+          Require(name, "clear state", textures.IsMetaCleared(address, 0) == cleared,
+                  label + ": the clear state does not match the outcome");
+          if (test.outcome != Outcome::RanMismatch) {
+            continue;
+          }
+          // The key outlives the mismatching write: a following clear of exactly the registered
+          // size is consumed again. The sentinel first goes back through the cache (without
+          // touching the metadata), so a clear that ran instead would show in memory.
+          cache.FillBuffer(address, bytes, sentinel, false, 0, "test", false);
+          Require(name, "clear state after the refill", !textures.IsMetaCleared(address, 0),
+                  label + ": a fill told to keep the metadata set its clear state");
+          const auto exact = static_cast<uint32_t>(test.meta_size);
+          ShaderBufferResource clear{};
+          clear.UpdateAddress48(address);
+          clear.fields[1] |= 4u << 16u;
+          clear.fields[2] = exact / 4u;
+          clear.fields[3] = 0x00014004u;
+          Require(name, "exact clear size", clear.GetSize() == exact,
+                  label + ": the clear descriptor does not bind the registered size");
+          shaders.SetCsShader({.data_addr = reinterpret_cast<uint64_t>(zero_fill.data()),
+                               .num_thread_x = 64, .num_thread_y = 1, .num_thread_z = 1,
+                               .wave_size = 64, .user_sgpr = 4, .tgid_x_en = true});
+          for (u32 i = 0; i < 4; i++) {
+            shaders.SetCsUserSgpr(i, clear.fields[i]);
+          }
+          processor.DispatchDirect(std::max(exact / 4u / 64u, 1u), 1, 1, 0x41u);
+          const uint32_t span = std::max(bytes, exact) + 4u;
+          cache.ReadMemory(address, span);
+          std::vector<u32> after(span / 4u);
+          Require(name, "scratch readback after the exact clear",
+                  LibKernel::Memory::TryReadBacking(address, after.data(),
+                                                    after.size() * sizeof(u32)),
+                  label + ": the scratch range could not be read back");
+          Require(name, "exact clear consumed",
+                  after == std::vector<u32>(after.size(), sentinel) &&
+                      textures.IsMeta(address) && textures.IsMetaCleared(address, 0),
+                  label + ": the clear of exactly the registered size was not consumed, got " +
+                      Hex(after[0]) + " " + Hex(after[1]) + " .. " + Hex(after.back()));
+        }
+      }
+      // A proven fill over the exact range of a registered image clears the image instead, and
+      // nothing writes the buffer at that address (KYTY_DIAG_META_CLEAR's "image-clear" line).
+      {
+        MCD::SetForTest(true, 0);
+        constexpr uint64_t image_address = base + 2 * cases.size() * slot_size;
+        constexpr uint32_t image_bytes = 64u * sizeof(u32);
+        auto image_desc = MakeLinearDesc(
+            image_address, image_bytes, vk::Format::eR32Uint,
+            Prospero::BufferFormat::k32UInt, Prospero::ImageType::kColor2D,
+            {64, 1, 1}, 1, 4, 1);
+        const auto image = textures.FindImage(image_desc);
+        vk::ClearValue painted{};
+        painted.color.uint32 = std::array{0x13579bdfu, 0u, 0u, 0u};
+        TextureCacheTestAccess::ClearImage(
+            textures, scheduler.Current(), image,
+            {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1}, painted);
+        ShaderBufferResource descriptor{};
+        descriptor.UpdateAddress48(image_address);
+        descriptor.fields[1] |= 4u << 16u;
+        descriptor.fields[2] = image_bytes / 4u;
+        descriptor.fields[3] = 0x00014004u;
+        shaders.SetCsShader({.data_addr = reinterpret_cast<uint64_t>(zero_fill.data()),
+                             .num_thread_x = 64, .num_thread_y = 1, .num_thread_z = 1,
+                             .wave_size = 64, .user_sgpr = 4, .tgid_x_en = true});
+        for (u32 i = 0; i < 4; i++) {
+          shaders.SetCsUserSgpr(i, descriptor.fields[i]);
+        }
+        processor.DispatchDirect(1, 1, 1, 0x41u);
+        u32 backing = 0;
+        Require(name, "fill diverted to the image",
+                !cache.HasGpuDirtyBytes(image_address, image_bytes) &&
+                    LibKernel::Memory::TryReadBacking(image_address, &backing, sizeof(backing)) &&
+                    backing == sentinel,
+                "the fill over a registered image wrote the buffer or guest memory");
+        Require(name, "image cleared by the fill",
+                ReadCachedTexel(name, context, image, {0, 0, 0}, {64, 1, 1}) ==
+                    std::vector<u32>(64, 0u),
+                "the fill over a registered image did not clear it");
+      }
+      MCD::SetForTest(env_diag, env_guard);
+      context.UnmapMemory(base, allocation_size);
+      scheduler.Finish();
+    });
+    context.ShutdownGpu();
+    LibKernel::Memory::InstallGpuResources(nullptr);
+    Require(name, "scratch unmap",
+            Libs::LibKernel::Memory::KernelMunmap(base, allocation_size) == 0,
+            "metadata scratch unmap failed");
+    Require(name, "scratch release",
+            Libs::LibKernel::Memory::KernelReleaseDirectMemory(
+                direct_offset, allocation_size) == 0,
+            "metadata scratch release failed");
+    std::printf("[gpu]     %-32s ok\n", name);
   }
 
   // The fault scan reports each set page once and leaves the pages past its records set.
@@ -7975,6 +9585,960 @@ public:
     std::printf("[gpu]     %-32s ok\n", name);
   }
 
+  // KYTY_FLIP_STATS, counting only: which push packets repeat the previous one (emitRepeat.h).
+  // Pure logic on made-up handles; no Vulkan call.
+  void CheckEmitRepeat() {
+    constexpr const char *name = "FlipStats";
+    const auto fake = []<typename Handle>(uint64_t value, Handle * = nullptr) {
+      Handle handle{};
+      std::memcpy(&handle, &value, sizeof(handle));
+      return handle;
+    };
+    EmitRepeat::Tracker tracker;
+    const auto cb = fake(0x1000, static_cast<VkCommandBuffer *>(nullptr));
+    const auto cb2 = fake(0x2000, static_cast<VkCommandBuffer *>(nullptr));
+    const auto layout = fake(0x10, static_cast<VkPipelineLayout *>(nullptr));
+    const auto layout2 = fake(0x20, static_cast<VkPipelineLayout *>(nullptr));
+    VkDescriptorBufferInfo buffers[2] = {
+        {fake(0x100, static_cast<VkBuffer *>(nullptr)), 0, 64},
+        {fake(0x200, static_cast<VkBuffer *>(nullptr)), 16, 32}};
+    VkDescriptorImageInfo image = {fake(0x300, static_cast<VkSampler *>(nullptr)),
+                                   fake(0x400, static_cast<VkImageView *>(nullptr)),
+                                   VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    VkWriteDescriptorSet writes[2] = {};
+    writes[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    writes[0].dstBinding = 0;
+    writes[0].descriptorCount = 2;
+    writes[0].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+    writes[0].pBufferInfo = buffers;
+    writes[1].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    writes[1].dstBinding = 3;
+    writes[1].descriptorCount = 1;
+    writes[1].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    writes[1].pImageInfo = &image;
+    constexpr auto graphics = VK_PIPELINE_BIND_POINT_GRAPHICS;
+    constexpr auto compute = VK_PIPELINE_BIND_POINT_COMPUTE;
+    const auto push = [&](VkCommandBuffer buffer, VkPipelineBindPoint point,
+                          VkPipelineLayout push_layout, uint32_t set) {
+      return tracker.PushDescriptors(buffer, point, push_layout, set, 2, writes);
+    };
+    Require(name, "emit first", !push(cb, graphics, layout, 0) && push(cb, graphics, layout, 0),
+            "an identical second push was not a repeat, or the first one was");
+    buffers[1].offset = 32;
+    Require(name, "emit payload", !push(cb, graphics, layout, 0) && push(cb, graphics, layout, 0),
+            "a changed buffer offset was taken as a repeat");
+    image.imageView = fake(0x500, static_cast<VkImageView *>(nullptr));
+    Require(name, "emit image", !push(cb, graphics, layout, 0) && push(cb, graphics, layout, 0),
+            "a changed image view was taken as a repeat");
+    writes[0].dstArrayElement = 1;
+    Require(name, "emit element", !push(cb, graphics, layout, 0),
+            "another first array element was taken as a repeat");
+    Require(name, "emit bind point", !push(cb, compute, layout, 0) && push(cb, graphics, layout, 0),
+            "the bind points do not keep separate state");
+    Require(name, "emit layout", !push(cb, graphics, layout2, 0) && !push(cb, graphics, layout, 0),
+            "a push with another layout did not replace the state");
+    Require(name, "emit set", !push(cb, graphics, layout, 1) && !push(cb2, graphics, layout, 1) &&
+                                  push(cb2, graphics, layout, 1),
+            "another set number or command buffer was taken as a repeat");
+    tracker.BindDescriptorSets(cb2, graphics);
+    Require(name, "emit bind sets", !push(cb2, graphics, layout, 1) && push(cb2, graphics, layout, 1),
+            "vkCmdBindDescriptorSets did not forget the pushed state");
+    tracker.Begin(cb2);
+    Require(name, "emit begin", !push(cb2, graphics, layout, 1),
+            "a new recording kept the pushed state");
+    uint32_t constants[4] = {1, 2, 3, 4};
+    const auto push_constants = [&](VkCommandBuffer buffer, uint32_t offset) {
+      return tracker.PushConstants(buffer, layout, VK_SHADER_STAGE_VERTEX_BIT, offset,
+                                   sizeof(constants), constants);
+    };
+    Require(name, "emit constants", !push_constants(cb, 0) && push_constants(cb, 0),
+            "identical push constants were not a repeat, or the first ones were");
+    constants[2] = 9;
+    Require(name, "emit constant bytes", !push_constants(cb, 0) && push_constants(cb, 0) &&
+                                             !push_constants(cb, 16) && !push_constants(cb, 0),
+            "changed bytes or another range were taken as a repeat");
+    Require(name, "emit constants repeat", push_constants(cb, 0), "push constants did not repeat");
+    tracker.Begin(cb);
+    Require(name, "emit constants begin", !push_constants(cb, 0),
+            "a new recording kept the push constants");
+    tracker.Forget();
+    Require(name, "emit forget", !push(cb2, graphics, layout, 1) && !push_constants(cb, 0),
+            "Forget kept state");
+  }
+
+  // KYTY_FLIP_STATS (measurement only): per-flip rows over real buffer syncs, page protection,
+  // handled write faults and register packets, on the command processor's own thread. With the
+  // switch unset the same work runs and nothing is collected. With =verify every row is
+  // cross-checked inside the emulator (a difference ends the process), and the rows are read
+  // back here in both modes.
+  // `inject` (verify mode only, the proof that the verifier exits on a fault of the kind this
+  // package can produce): 1 = one chain-bucket increment is dropped, 2 = the protection-call
+  // increments of 40 buffer syncs are dropped. The process must end inside the next flip.
+  void CheckFlipStats(int inject = 0) {
+    constexpr const char *name = "FlipStats";
+    namespace FS = Common::FlipStats;
+    constexpr auto page = BufferCache::CACHING_PAGESIZE;
+    constexpr int frames = 6;
+    CheckEmitRepeat();
+    EnsureRuntimeContext();
+    int64_t direct = -1;
+    void *mapped = nullptr;
+    Require(name, "allocation",
+            LibKernel::Memory::KernelAllocateDirectMemory(
+                0, LibKernel::Memory::KernelGetDirectMemorySize(), 3 * page, page, 0, &direct) ==
+                    0 &&
+                LibKernel::Memory::KernelMapDirectMemory(&mapped, 3 * page, 0x3, 0, direct, page) ==
+                    0,
+            "guest allocation failed");
+    const auto base = reinterpret_cast<uint64_t>(mapped);
+    auto *words = static_cast<u32 *>(mapped);
+    std::fill_n(words, 3 * page / sizeof(u32), 0x12345678u);
+    const auto mode = FS::GetMode();
+    const bool collects = mode == FS::Mode::On || mode == FS::Mode::Verify;
+    // ab: rows only while the carrier bit is set (here through KYTY_AB), from the first flip on.
+    const bool ab_on = mode == FS::Mode::Ab && Common::AbSwitch::Enabled(FS::AbCarrierBit);
+    const char *chain_env = std::getenv("KYTY_FLIP_STATS_CHAIN");
+    const bool chain = chain_env == nullptr || std::strcmp(chain_env, "0") != 0;
+    Require(name, "inject mode", inject == 0 || mode == FS::Mode::Verify,
+            "the injection cases need KYTY_FLIP_STATS=verify");
+    const bool counters_were_on = Common::DebugCounters::Enabled();
+    // GpuFaults, which =verify compares the handled faults with, counts only while enabled.
+    Common::DebugCounters::SetEnabled(true);
+    uint64_t handled_faults = 0, protect_calls = 0;
+    // With a frame-trace window requested (KYTY_FRAME_TRACE + KYTY_SAMPLE_CONTROL) the packets
+    // run inside it, so KYTY_FRAME_TRACE_TSC times each of them in the real packet loop.
+    const bool want_window = std::getenv("KYTY_FRAME_TRACE") != nullptr;
+    const char *tsc_env = std::getenv("KYTY_FRAME_TRACE_TSC");
+    const bool tsc_clock =
+        want_window && tsc_env != nullptr &&
+        (std::strcmp(tsc_env, "1") == 0 ||
+         (std::strcmp(tsc_env, "ab") == 0 &&
+          Common::AbSwitch::Enabled(Common::FrameTrace::TscAbCarrierBit)));
+    uint32_t tsc_steps = 0;
+    RenderContext context(m_runtime_context);
+    context.InitializeGpu(nullptr);
+    LibKernel::Memory::InstallGpuResources(&context);
+    context.GetGpu().SendCommandSync([&] {
+      CommandProcessor processor(context, 0);
+      processor.BufferInit();
+      auto &scheduler = context.GetCommandScheduler();
+      auto &cache = context.GetBufferCache();
+      context.MapMemory(base, 3 * page);
+      (void)cache.FindBuffer(base, 3 * page);
+      Require(name, "switch state",
+              FS::Active() == (mode != FS::Mode::Off) && FS::Collecting() == collects && FS::OnCp(),
+              "the collection state does not follow KYTY_FLIP_STATS on the command processor");
+      for (int i = 0; want_window && !Common::FrameTrace::Open() && i < 500; i++) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+      }
+      Require(name, "window", !want_window || Common::FrameTrace::Open(),
+              "the frame-trace window did not open");
+      const auto tsc_steps_start = Common::FrameTrace::t_tsc_steps;
+      const auto flip = [&] {
+        if (FS::Active()) {
+          FS::FlipContext flip_context;
+          flip_context.trace_open = Common::FrameTrace::Open();
+          flip_context.protect_calls = [] {
+            return g_page_protect_calls.load(std::memory_order_relaxed);
+          };
+          FS::OnFlip(flip_context);
+        }
+      };
+      flip(); // the first row does not start at a flip
+      const auto protect_start = g_page_protect_calls.load(std::memory_order_relaxed);
+      for (int frame = 0; frame < frames; frame++) {
+        if (inject == 1 && frame == 3) {
+          // A classified draw whose bucket increment is lost.
+          FS::Detail::g_cp_owned.field[FS::CbDraws]++;
+          std::printf("flip-stats inject: one chain-bucket increment dropped in frame %d\n", frame);
+          std::fflush(stdout);
+        }
+        if (inject == 2 && frame == 3) {
+          // 40 write + sync pairs whose hooks see the statistics off: at least 80 protection
+          // calls the page tracker counts and the rows do not (the check allows 64 in flight).
+          const auto before = g_page_protect_calls.load(std::memory_order_relaxed);
+          FS::Detail::g_gate.collect.store(0, std::memory_order_relaxed);
+          for (int i = 0; i < 40; i++) {
+            (void)LibKernel::Memory::HandleGpuFault(PageFaultAccess::Write, base + 16);
+            words[4] = 0x2000u + static_cast<u32>(i);
+            context.RequestBdaSync();
+            context.PrepareBda();
+          }
+          FS::Detail::g_gate.collect.store(1, std::memory_order_relaxed);
+          std::printf("flip-stats inject: %llu protection calls not counted in frame %d\n",
+                      static_cast<unsigned long long>(
+                          g_page_protect_calls.load(std::memory_order_relaxed) - before),
+                      frame);
+          std::fflush(stdout);
+        }
+        // The sync uploads the dirty pages and write-protects them again.
+        context.RequestBdaSync();
+        context.PrepareBda();
+        // A guest write to an uploaded page: handled as Loader's exception handler does it, which
+        // also counts GpuFaults.
+        if (LibKernel::Memory::HandleGpuFault(PageFaultAccess::Write, base + 16)) {
+          handled_faults++;
+          Common::DebugCounters::Add(Common::DebugCounters::Counter::GpuFaults);
+        }
+        words[4] = 0x1000u + static_cast<u32>(frame);
+        // The same register value in every frame, twice, and a NOP.
+        const std::array<uint32_t, 8> packets{
+            KYTY_PM4(3, Pm4::IT_SET_CONTEXT_REG, Pm4::R_ZERO), Pm4::PA_SU_LINE_CNTL, 8u,
+            KYTY_PM4(3, Pm4::IT_SET_CONTEXT_REG, Pm4::R_ZERO), Pm4::PA_SU_LINE_CNTL, 8u,
+            KYTY_PM4(2, Pm4::IT_NOP, Pm4::R_ZERO), 0u};
+        Pm4Execution execution;
+        Require(name, "packets",
+                processor.Process(execution, packets) == Pm4ProcessResult::Complete,
+                "the command processor did not finish the register packets");
+        flip();
+      }
+      protect_calls = g_page_protect_calls.load(std::memory_order_relaxed) - protect_start;
+      tsc_steps = Common::FrameTrace::t_tsc_steps - tsc_steps_start;
+      FS::Flush();
+      if (inject != 0) {
+        Fail(name, "inject", "the verifier accepted the injected fault");
+      }
+      context.UnmapMemory(base, 3 * page);
+      scheduler.Finish();
+    });
+    context.ShutdownGpu();
+    LibKernel::Memory::InstallGpuResources(nullptr);
+    Common::DebugCounters::SetEnabled(counters_were_on);
+    Require(name, "release",
+            LibKernel::Memory::KernelMunmap(base, 3 * page) == 0 &&
+                LibKernel::Memory::KernelReleaseDirectMemory(direct, 3 * page) == 0,
+            "guest allocation release failed");
+    Require(name, "work", handled_faults == frames && protect_calls >= 2 * frames,
+            "the case did not produce a handled fault and two protection calls a frame");
+    // The packets are timed with the TSC only where the switch (and its carrier) says so.
+    Require(name, "packet clock", tsc_clock ? tsc_steps >= frames : tsc_steps == 0,
+            "the packets were not timed with the clock KYTY_FRAME_TRACE_TSC selects");
+    uint64_t rows = 0;
+    if (collects || ab_on) {
+      // The rows as the analysis script reads them: header names, then one line a flip.
+      const char *out = std::getenv("KYTY_FLIP_STATS_OUT");
+      Require(name, "output path", out != nullptr && *out != '\0',
+              "KYTY_FLIP_STATS_OUT must name the row file for this case");
+      std::ifstream file(out);
+      std::string line;
+      std::vector<std::string> names;
+      std::map<std::string, uint64_t> sum;
+      const auto split = [](const std::string &text) {
+        std::vector<std::string> fields;
+        std::stringstream stream(text);
+        for (std::string field; std::getline(stream, field, ',');) {
+          fields.push_back(field);
+        }
+        return fields;
+      };
+      Require(name, "header", static_cast<bool>(std::getline(file, line)), "the row file is empty");
+      names = split(line);
+      while (std::getline(file, line)) {
+        const auto fields = split(line);
+        Require(name, "row width", fields.size() == names.size(),
+                "a row has another number of fields than the header");
+        const auto value = [&](const char *column) {
+          for (size_t i = 0; i < names.size(); i++) {
+            if (names[i] == column) {
+              return std::stoull(fields[i]);
+            }
+          }
+          Fail(name, "column", column);
+          return 0ull;
+        };
+        Require(name, "row index", value("row") == rows, "rows are not numbered from 0");
+        if (rows == 0 && collects) {
+          Require(name, "partial", value("partial") == 1, "the first row is not marked partial");
+        } else {
+          const uint64_t frame = rows - (collects ? 1u : 0u);
+          Require(name, "frame row",
+                  value("partial") == 0 && value("bda_calls") == 1 && value("cp_fault_w") == 1 &&
+                      value("cx_writes") == (chain ? 2u : 0u) &&
+                      value("packets") == (chain ? 3u : 0u) && value("wall_ns") > 0 &&
+                      value("cp_cycles") > 0 && value("dc") == 1 && value("gpu_faults") == 1 &&
+                      value("trace_open") == (want_window ? 1u : 0u),
+                  "a frame's row does not hold its sync, fault, register writes and packets");
+          // Only the first write of the register changes its value.
+          Require(name, "changed", value("cx_changed") == (chain && frame == 0 ? 1u : 0u),
+                  "the register shadow did not separate a new value from a repeated one");
+          for (const char *column :
+               {"cp_prot_tight", "cp_prot_loose", "bda_prot_calls", "bda_pages", "bda_merged_runs",
+                "guest_prot_tight", "guest_prot_loose", "rec_prot_tight", "rec_prot_loose",
+                "guest_fault_w", "rec_fault_w", "cp_fault_r"}) {
+            sum[column] += value(column);
+          }
+        }
+        rows++;
+      }
+      Require(name, "row count", rows == frames + (collects ? 1u : 0u),
+              "not one row for every flip");
+      Require(name, "protection calls",
+              sum["cp_prot_tight"] + sum["cp_prot_loose"] + sum["guest_prot_tight"] +
+                      sum["guest_prot_loose"] + sum["rec_prot_tight"] + sum["rec_prot_loose"] ==
+                  protect_calls &&
+                  sum["cp_prot_tight"] >= frames - 1u && sum["cp_prot_loose"] >= frames - 1u &&
+                  sum["bda_prot_calls"] >= frames - 1u && sum["bda_prot_calls"] <= sum["cp_prot_tight"],
+              "the rows' protection calls differ from the page tracker's own count");
+      Require(name, "threads",
+              sum["guest_fault_w"] == 0 && sum["rec_fault_w"] == 0 && sum["cp_fault_r"] == 0,
+              "a fault of the command processor was counted for another class or access");
+      Require(name, "sync pages", sum["bda_pages"] >= frames - 1u && sum["bda_merged_runs"] >= frames - 1u,
+              "the buffer syncs reported no upload pages");
+    } else {
+      Require(name, "off", !FS::Collecting(), "statistics were collected without the switch");
+    }
+    const char *mode_name = mode == FS::Mode::Off      ? "off"
+                            : mode == FS::Mode::Verify ? "verify"
+                            : mode == FS::Mode::Ab     ? (ab_on ? "ab, carrier set" : "ab, carrier clear")
+                                                       : "on";
+    std::printf("flip-stats: mode=%s frames=%d handled_faults=%llu protect_calls=%llu rows=%llu "
+                "window=%d tsc_steps=%u\n",
+                mode_name, frames, static_cast<unsigned long long>(handled_faults),
+                static_cast<unsigned long long>(protect_calls), static_cast<unsigned long long>(rows),
+                want_window ? 1 : 0, tsc_steps);
+    std::printf("[gpu]     %-32s ok\n", name);
+  }
+
+  // KYTY_AB_TRIAL (measurement only): the trial by flips on the command processor's own thread,
+  // over frames with real buffer syncs, handled write faults and register packets. The trial is
+  // the one the environment asks for (the GPU thread reads it when it starts: the emulator's own
+  // path) or, with KYTY_AB_TRIAL unset, one this case starts. Checked at every flip: the mask has
+  // the scheduled combination in the trial's bits and its other bits as before. Checked in the
+  // file: the header, one row per finished block, each with the scheduled combination, the mask
+  // in force and the counted flips.
+  void CheckAbTrial() {
+    constexpr const char *name = "AbTrial";
+    namespace AT = Common::AbTrial;
+    constexpr auto page = BufferCache::CACHING_PAGESIZE;
+    EnsureRuntimeContext();
+    int64_t direct = -1;
+    void *mapped = nullptr;
+    Require(name, "allocation",
+            LibKernel::Memory::KernelAllocateDirectMemory(
+                0, LibKernel::Memory::KernelGetDirectMemorySize(), 3 * page, page, 0, &direct) ==
+                    0 &&
+                LibKernel::Memory::KernelMapDirectMemory(&mapped, 3 * page, 0x3, 0, direct, page) ==
+                    0,
+            "guest allocation failed");
+    const auto base = reinterpret_cast<uint64_t>(mapped);
+    auto *words = static_cast<u32 *>(mapped);
+    std::fill_n(words, 3 * page / sizeof(u32), 0x12345678u);
+    const bool counters_were_on = Common::DebugCounters::Enabled();
+    Common::DebugCounters::SetEnabled(true);
+    const uint64_t initial = Common::AbSwitch::Mask();
+    AT::Config config;
+    bool from_environment = false;
+    uint32_t blocks = 0;
+    RenderContext context(m_runtime_context);
+    context.InitializeGpu(nullptr);
+    LibKernel::Memory::InstallGpuResources(&context);
+    context.GetGpu().SendCommandSync([&] {
+      CommandProcessor processor(context, 0);
+      processor.BufferInit();
+      auto &scheduler = context.GetCommandScheduler();
+      context.MapMemory(base, 3 * page);
+      (void)context.GetBufferCache().FindBuffer(base, 3 * page);
+      from_environment = AT::Active();
+      if (from_environment) {
+        config = AT::Current();
+      } else {
+        const auto bit = [](uint32_t index) { return uint64_t{1} << index; };
+        config.factors = {bit(35) | bit(56), bit(39), bit(40)};
+        config.flips = 4;
+        config.skip = 1;
+        config.seed = 7;
+        config.out =
+            (std::filesystem::temp_directory_path() / "kyty_ab_trial_gpu_test.csv").string();
+        std::string error;
+        const bool started = AT::Start(config, &error);
+        Require(name, "start", started, error);
+      }
+      Require(name, "fresh", AT::Active() && AT::Rows() == 0 && !config.factors.empty(),
+              "the trial is not at its first block");
+      AT::Schedule replay(config.factors, config.seed);
+      const uint64_t trial = replay.TrialBits();
+      // Two rounds and one block more: the border between two rounds is inside.
+      blocks = 2 * replay.Combinations() + 1;
+      uint32_t combo = 0;
+      for (uint32_t flip = 0; flip < blocks * config.flips + 1; flip++) {
+        // A frame: the sync uploads the dirty page and write-protects it again, the guest write
+        // faults and is handled, two register packets and a NOP run.
+        context.RequestBdaSync();
+        context.PrepareBda();
+        (void)LibKernel::Memory::HandleGpuFault(PageFaultAccess::Write, base + 16);
+        words[4] = 0x1000u + flip;
+        const std::array<uint32_t, 8> packets{
+            KYTY_PM4(3, Pm4::IT_SET_CONTEXT_REG, Pm4::R_ZERO), Pm4::PA_SU_LINE_CNTL, 8u,
+            KYTY_PM4(3, Pm4::IT_SET_CONTEXT_REG, Pm4::R_ZERO), Pm4::PA_SU_LINE_CNTL, 8u,
+            KYTY_PM4(2, Pm4::IT_NOP, Pm4::R_ZERO), 0u};
+        Pm4Execution execution;
+        Require(name, "packets",
+                processor.Process(execution, packets) == Pm4ProcessResult::Complete,
+                "the command processor did not finish the register packets");
+        // As CommandProcessor::Flip and PrepareCpuFlip call it.
+        if (AT::Active()) {
+          AT::OnFlip();
+        }
+        if (flip % config.flips == 0) {
+          combo = replay.Next();
+        }
+        const auto mask = Common::AbSwitch::Mask();
+        Require(name, "mask", mask == replay.Apply(initial, combo),
+                "the mask at a flip is not the scheduled combination over the mask before");
+        Require(name, "other bits", (mask & ~trial) == (initial & ~trial),
+                "a bit outside the trial changed");
+      }
+      Require(name, "rows", AT::Rows() == blocks, "not one row for every finished block");
+      AT::Stop();
+      Common::AbSwitch::g_mask.store(initial, std::memory_order_relaxed);
+      context.UnmapMemory(base, 3 * page);
+      scheduler.Finish();
+    });
+    context.ShutdownGpu();
+    LibKernel::Memory::InstallGpuResources(nullptr);
+    Common::DebugCounters::SetEnabled(counters_were_on);
+    Require(name, "release",
+            LibKernel::Memory::KernelMunmap(base, 3 * page) == 0 &&
+                LibKernel::Memory::KernelReleaseDirectMemory(direct, 3 * page) == 0,
+            "guest allocation release failed");
+    Require(name, "stopped", !AT::Active() && Common::AbSwitch::Mask() == initial,
+            "the trial did not stop or the mask was not put back");
+    // The rows as an analysis reads them.
+    std::ifstream file(config.out);
+    std::string line;
+    Require(name, "header",
+            static_cast<bool>(std::getline(file, line)) &&
+                line == "block,unix_ms,mask,combo,flips,wall_ns,cp_cycle_ns,draws,dispatches,"
+                        "gpu_waits,gpu_wait_ns,upload_bytes",
+            "the row file does not start with the column names");
+    AT::Schedule expected(config.factors, config.seed);
+    uint64_t rows = 0, wall_ns = 0, cycle_ns = 0, upload = 0;
+    std::vector<uint32_t> round_seen(2, 0);
+    while (std::getline(file, line)) {
+      std::vector<uint64_t> fields;
+      std::stringstream stream(line);
+      for (std::string field; std::getline(stream, field, ',');) {
+        fields.push_back(std::stoull(field));
+      }
+      Require(name, "row width", fields.size() == 12, "a row does not have the 12 columns");
+      const auto scheduled = expected.Next();
+      Require(name, "row",
+              fields[0] == rows && fields[2] == expected.Apply(initial, scheduled) &&
+                  fields[3] == scheduled && fields[4] == config.flips - config.skip &&
+                  fields[5] > 0 && fields[6] > 0 && fields[6] <= fields[5] * 2 + 1000000,
+              "a row does not hold its block number, the mask in force, the scheduled "
+              "combination, the counted flips and the two times");
+      if (rows / expected.Combinations() < 2) {
+        Require(name, "round",
+                (round_seen[rows / expected.Combinations()] >> scheduled & 1u) == 0,
+                "a combination came twice in one round");
+        round_seen[rows / expected.Combinations()] |= 1u << scheduled;
+      }
+      wall_ns += fields[5];
+      cycle_ns += fields[6];
+      upload += fields[11];
+      rows++;
+    }
+    const uint32_t all = expected.Combinations() == 32 ? ~uint32_t{0}
+                                                       : (1u << expected.Combinations()) - 1u;
+    Require(name, "row count", rows == blocks && round_seen[0] == all && round_seen[1] == all,
+            "the file does not hold one row per finished block, each round with every combination");
+    Require(name, "work", upload > 0, "the rows show no uploaded bytes for frames that upload a page");
+    std::printf("ab-trial: source=%s bits=%s flips=%u skip=%u seed=%llu blocks=%u rows=%llu "
+                "wall_ms=%.3f cp_ms=%.3f upload_bytes=%llu\n",
+                from_environment ? "environment" : "case", AT::FormatFactors(config.factors).c_str(),
+                config.flips, config.skip, static_cast<unsigned long long>(config.seed), blocks,
+                static_cast<unsigned long long>(rows), static_cast<double>(wall_ns) / 1e6,
+                static_cast<double>(cycle_ns) / 1e6, static_cast<unsigned long long>(upload));
+    std::printf("[gpu]     %-32s ok\n", name);
+  }
+
+  // Fault-ahead (KYTY_FAULT_AHEAD_KB) through RenderContext::HandleFault, with real page
+  // protection: one write fault makes its aligned window writable, the writes that follow into
+  // the window take no fault, and the next BDA synchronization uploads them. The window ends at
+  // the end of the GPU mapping. Off, and with KYTY_FAULT_AHEAD_AB=1 while the carrier bit is
+  // clear, a fault makes its own page writable only. With `verify_death` the case ends by
+  // writing a page behind the tracker's back: KYTY_FAULT_AHEAD_VERIFY must end the process.
+  void CheckFaultAhead(bool verify_death = false) {
+    constexpr const char *name = "FaultAhead";
+    constexpr uint64_t tpage = TRACKER_PAGE_SIZE;
+    constexpr uint32_t window = 4; // 16 KiB: the guest page size, so every mapping is aligned.
+    constexpr uint64_t pages = 64;
+    constexpr uint64_t size = pages * tpage;
+    constexpr uint64_t mapped_pages = 46; // The mapping ends inside the window of pages 44-47.
+    if (verify_death) {
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+      _putenv_s("KYTY_FAULT_AHEAD_VERIFY", "2");
+#else
+      setenv("KYTY_FAULT_AHEAD_VERIFY", "2", 1);
+#endif
+    }
+    EnsureRuntimeContext();
+    int64_t direct = -1;
+    void *mapped = nullptr;
+    Require(name, "allocation",
+            LibKernel::Memory::KernelAllocateDirectMemory(
+                0, LibKernel::Memory::KernelGetDirectMemorySize(), size, 0x10000, 0, &direct) ==
+                    0 &&
+                LibKernel::Memory::KernelMapDirectMemory(&mapped, size, 0x3, 0, direct, 0x10000) ==
+                    0,
+            "guest allocation failed");
+    const auto base = reinterpret_cast<uint64_t>(mapped);
+    Require(name, "alignment", base % (window * tpage) == 0, "guest mapping is not 16 KiB aligned");
+    auto *words = static_cast<u32 *>(mapped);
+    constexpr uint64_t words_per_page = tpage / sizeof(u32);
+    for (uint64_t i = 0; i < size / sizeof(u32); i++) {
+      words[i] = 0x10000000u + static_cast<u32>(i);
+    }
+    const auto writable = [&](uint64_t page) {
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+      MEMORY_BASIC_INFORMATION info{};
+      return VirtualQuery(reinterpret_cast<const void *>(base + page * tpage), &info,
+                          sizeof(info)) != 0 &&
+             info.Protect == PAGE_READWRITE;
+#else
+      (void)page;
+      return true;
+#endif
+    };
+    RenderContext context(m_runtime_context);
+    auto &scheduler = context.GetCommandScheduler();
+    auto &cache = context.GetBufferCache();
+    HW::Context registers{};
+    HW::UserConfig user_config{};
+    HW::Shader shaders{};
+    scheduler.Begin(registers, user_config, shaders);
+    context.InitializeGpu(nullptr);
+    context.MapMemory(base, mapped_pages * tpage);
+    const auto id = cache.FindBuffer(base, size);
+    auto &buffer = cache.GetBuffer(id);
+    context.RequestBdaSync();
+    context.PrepareBda();
+    // The pages behind the mapping become clean as a read binding makes them.
+    (void)cache.ObtainBuffer(base, size, false, false);
+    const auto dirty = [&](uint64_t first, uint64_t last) {
+      for (auto page = first; page < last; page++) {
+        if (!cache.IsRegionCpuModified(base + page * tpage, tpage) || !writable(page)) {
+          return false;
+        }
+      }
+      return true;
+    };
+    const auto clean = [&](uint64_t first, uint64_t last) {
+      for (auto page = first; page < last; page++) {
+        if (cache.IsRegionCpuModified(base + page * tpage, tpage) ||
+            (KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS && writable(page))) {
+          return false;
+        }
+      }
+      return true;
+    };
+    Require(name, "setup", clean(0, pages), "the buffer's pages were not uploaded and protected");
+    const auto sync = [&] {
+      context.RequestBdaSync();
+      context.PrepareBda();
+    };
+    const auto environment = FaultAhead::Verify();
+
+    // Off: a fault opens its own page only.
+    FaultAhead::Configure(0, FaultAheadPolicy::Shape::Window, false, environment);
+    Require(name, "off",
+            context.HandleFault(PageFaultAccess::Write, base + 17 * tpage + 3) && dirty(17, 18) &&
+                clean(16, 17) && clean(18, 20),
+            "without fault-ahead a write fault changed more than its page");
+    words[17 * words_per_page] = 0xa0000011u;
+
+    // On: the aligned window opens with one fault; its other pages are written without one.
+    FaultAhead::Configure(window, FaultAheadPolicy::Shape::Window, false, environment);
+    Require(name, "window",
+            context.HandleFault(PageFaultAccess::Write, base + 9 * tpage + 5) && dirty(8, 12) &&
+                clean(0, 8) && clean(12, 16),
+            "a write fault did not open exactly its aligned window");
+    for (uint64_t page = 8; page < 12; page++) {
+      words[page * words_per_page + 1] = 0xb0000000u + static_cast<u32>(page);
+    }
+    // The mapping ends inside the window: the pages behind it stay protected.
+    Require(name, "mapping end",
+            context.HandleFault(PageFaultAccess::Write, base + 45 * tpage) && dirty(44, 46) &&
+                clean(46, 48),
+            "a window crossed the end of the GPU mapping");
+    words[44 * words_per_page + 2] = 0xc000002cu;
+    words[45 * words_per_page + 2] = 0xc000002du;
+
+    // KYTY_FAULT_AHEAD_AB=1: the window follows the carrier bit.
+    FaultAhead::Configure(window, FaultAheadPolicy::Shape::Window, true, environment);
+    const auto mask = Common::AbSwitch::Mask();
+    Common::AbSwitch::g_mask.store(mask & ~(uint64_t{1} << FaultAhead::AB_BIT),
+                                   std::memory_order_relaxed);
+    Require(name, "carrier bit clear",
+            context.HandleFault(PageFaultAccess::Write, base + 21 * tpage) && dirty(21, 22) &&
+                clean(20, 21) && clean(22, 24),
+            "the window opened while its A/B bit was clear");
+    words[21 * words_per_page + 3] = 0xd0000015u;
+    Common::AbSwitch::g_mask.store(mask | uint64_t{1} << FaultAhead::AB_BIT,
+                                   std::memory_order_relaxed);
+    Require(name, "carrier bit set",
+            context.HandleFault(PageFaultAccess::Write, base + 25 * tpage) && dirty(24, 28) &&
+                clean(28, 32),
+            "the window did not open while its A/B bit was set");
+    words[27 * words_per_page + 3] = 0xd000001bu;
+    Common::AbSwitch::g_mask.store(mask, std::memory_order_relaxed);
+    FaultAhead::Configure(window, FaultAheadPolicy::Shape::Window, false, environment);
+
+    // One synchronization uploads every page written above and protects it again.
+    sync();
+    Require(name, "synchronized", clean(0, pages),
+            "the synchronization left a page of a window CPU-dirty or writable");
+    constexpr u32 samples = 10;
+    auto readback = CreateHostBuffer(name, samples * sizeof(u32),
+                                     vk::BufferUsageFlagBits::eTransferDst, {});
+    u32 sample = 0;
+    const auto snapshot = [&](uint64_t word) {
+      const vk::BufferCopy copy{word * sizeof(u32), sample++ * sizeof(u32), sizeof(u32)};
+      scheduler.Current().Handle().copyBuffer(buffer.Handle(), readback.buffer, 1, &copy);
+    };
+    snapshot(17 * words_per_page);
+    for (uint64_t page = 8; page < 12; page++) {
+      snapshot(page * words_per_page + 1);
+    }
+    snapshot(44 * words_per_page + 2);
+    snapshot(45 * words_per_page + 2);
+    snapshot(21 * words_per_page + 3);
+    snapshot(27 * words_per_page + 3);
+    snapshot(12 * words_per_page + 1);
+    vk::BufferMemoryBarrier barrier{};
+    barrier.srcAccessMask = vk::AccessFlagBits::eTransferWrite;
+    barrier.dstAccessMask = vk::AccessFlagBits::eHostRead;
+    barrier.srcQueueFamilyIndex = barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    barrier.buffer = readback.buffer;
+    barrier.size = readback.size;
+    scheduler.Current().Handle().pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
+        vk::PipelineStageFlagBits::eHost, {}, 0, nullptr, 1, &barrier, 0, nullptr);
+    scheduler.Finish();
+    Require(name, "GPU contents",
+            ReadBuffer(name, readback, samples) ==
+                std::vector<u32>{0xa0000011u, 0xb0000008u, 0xb0000009u, 0xb000000au,
+                                 0xb000000bu, 0xc000002cu, 0xc000002du, 0xd0000015u,
+                                 0xd000001bu,
+                                 0x10000000u + static_cast<u32>(12 * words_per_page + 1)},
+            "bytes written into a window without a fault were stale on the GPU");
+
+    // Repeated frames through the real exception route: the same fill of two windows takes one
+    // write fault per window (eight without fault-ahead), and the bytes are equal after every
+    // upload.
+    const bool counters_were_on = Common::DebugCounters::Enabled();
+    Common::DebugCounters::SetEnabled(true);
+    const auto write_faults = [] {
+      return Common::DebugCounters::Detail::g_counters[static_cast<int>(
+                 Common::DebugCounters::Counter::FaWriteFaults)]
+          .load(std::memory_order_relaxed);
+    };
+    const auto counter = [](Common::DebugCounters::Counter which) {
+      return Common::DebugCounters::Detail::g_counters[static_cast<int>(which)].load(
+          std::memory_order_relaxed);
+    };
+    const auto ahead_uploaded_before = counter(Common::DebugCounters::Counter::FaAheadUploaded);
+    const auto verified_before = counter(Common::DebugCounters::Counter::FaVerifiedPages);
+    LibKernel::Memory::InstallGpuResources(&context);
+    for (u32 frame = 0; frame < 6; frame++) {
+      const bool ahead = frame % 2 == 0;
+      FaultAhead::Configure(ahead ? window : 0, FaultAheadPolicy::Shape::Window, false,
+                            environment);
+      const auto faults_before = write_faults();
+      for (uint64_t page = 32; page < 40; page++) {
+        words[page * words_per_page + 7] = frame << 16u | static_cast<u32>(page);
+      }
+      const auto faults = write_faults() - faults_before;
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+      Require(name, "frame faults", faults == (ahead ? 2u : 8u),
+              "a fill of two windows took " + std::to_string(faults) + " write faults");
+#else
+      (void)faults;
+#endif
+      sync();
+      Require(name, "frame synchronized", clean(32, 40),
+              "a repeated fill left a page CPU-dirty or writable");
+    }
+    LibKernel::Memory::InstallGpuResources(nullptr);
+    {
+      // Three frames with fault-ahead, two windows each, three pages opened ahead per window: the
+      // uploads took all of them over, and with KYTY_FAULT_AHEAD_VERIFY the verifier compared
+      // pages after every synchronization.
+      const auto ahead_uploaded =
+          counter(Common::DebugCounters::Counter::FaAheadUploaded) - ahead_uploaded_before;
+      const auto verified =
+          counter(Common::DebugCounters::Counter::FaVerifiedPages) - verified_before;
+      std::printf("[gpu]     %-32s frames: ahead_uploaded=%llu verified=%llu verify_level=%u\n", name,
+                  static_cast<unsigned long long>(ahead_uploaded),
+                  static_cast<unsigned long long>(verified), environment);
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+      Require(name, "frame ahead uploads", ahead_uploaded == 18,
+              "the uploads took over " + std::to_string(ahead_uploaded) +
+                  " pages marked ahead instead of 18");
+      Require(name, "frame verify", environment == 0 ? verified == 0 : verified >= 18,
+              "KYTY_FAULT_AHEAD_VERIFY compared " + std::to_string(verified) + " pages");
+#endif
+    }
+    Common::DebugCounters::SetEnabled(counters_were_on);
+    FaultAhead::Configure(window, FaultAheadPolicy::Shape::Window, false, environment);
+    {
+      const vk::BufferCopy copies[2] = {
+          {(33 * words_per_page + 7) * sizeof(u32), 0, sizeof(u32)},
+          {(39 * words_per_page + 7) * sizeof(u32), sizeof(u32), sizeof(u32)}};
+      scheduler.Current().Handle().copyBuffer(buffer.Handle(), readback.buffer, 2, copies);
+      scheduler.Current().Handle().pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
+          vk::PipelineStageFlagBits::eHost, {}, 0, nullptr, 1, &barrier, 0, nullptr);
+      scheduler.Finish();
+      Require(name, "frame GPU contents",
+              ReadBuffer(name, readback, 2) == std::vector<u32>{5u << 16u | 33u, 5u << 16u | 39u},
+              "the last fill of a window was stale on the GPU");
+    }
+
+    if (verify_death) {
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+      // A write the tracker never hears of, into a clean page whose upload the verifier kept.
+      DWORD old_protection = 0;
+      Require(name, "death setup",
+              VirtualProtect(reinterpret_cast<void *>(base + 33 * tpage), tpage, PAGE_READWRITE,
+                             &old_protection) != 0,
+              "could not remove the protection behind the tracker's back");
+      words[33 * words_per_page + 9] = 0xdeadbeefu;
+      Require(name, "death setup",
+              VirtualProtect(reinterpret_cast<void *>(base + 33 * tpage), tpage, old_protection,
+                             &old_protection) != 0,
+              "could not restore the protection");
+      std::printf("[gpu]     %-32s a lost write follows: the verifier must end the process\n",
+                  name);
+      std::fflush(stdout);
+      for (u32 round = 0; round < 512; round++) {
+        Require(name, "death fault",
+                context.HandleFault(PageFaultAccess::Write, base + 2 * tpage) || round != 0,
+                "a write fault was not handled");
+        sync();
+      }
+      Fail(name, "verify", "KYTY_FAULT_AHEAD_VERIFY did not notice a lost write");
+#endif
+    }
+
+    FaultAhead::Initialize();
+    FaultRecord::Flush(); // KYTY_FAULT_RECORD: the case's faults, for fault_replay.py.
+    DestroyBuffer(&readback);
+    // The pages behind the mapping were made clean by the read binding above; the unmap does not
+    // reach them, and the page manager may not be destroyed with watched pages.
+    cache.InvalidateMemory(base + mapped_pages * tpage, (pages - mapped_pages) * tpage);
+    context.UnmapMemory(base, mapped_pages * tpage);
+    scheduler.Finish();
+    Require(name, "release",
+            LibKernel::Memory::KernelMunmap(base, size) == 0 &&
+                LibKernel::Memory::KernelReleaseDirectMemory(direct, size) == 0,
+            "guest allocation release failed");
+    std::printf("[gpu]     %-32s ok\n", name);
+  }
+
+  // KYTY_BDA_PROTECT_BATCH (package W3, 2026-12-24): the batched BDA walk uploads the bytes
+  // the per-range walk uploads, with one protection call per run of pages that become
+  // read-only instead of one per queued piece; its verify mode finds no difference; =ab follows
+  // AbSwitch bit 39.
+  void CheckBdaProtectBatch() {
+    constexpr const char *name = "BdaProtectBatch";
+    constexpr auto page = BufferCache::CACHING_PAGESIZE;
+    constexpr auto tracker_page = TRACKER_PAGE_SIZE;
+    constexpr uint64_t size = 8 * page;
+    EnsureRuntimeContext();
+    struct Outcome {
+      std::vector<u32> gpu;
+      std::vector<uint64_t> calls; // Protection calls of each synchronization.
+      uint64_t syncs = 0, batched = 0, passes = 0, piece_calls = 0, verified = 0;
+      uint64_t copies = 0, bytes = 0, simulated = 0, merged = 0;
+    };
+    // mode: BufferCache::BDA_BATCH_* (0 off, 1 on, 2 verify, 3 ab). fault_stats:
+    // KYTY_FAULT_STATS=1. inject: KYTY_BDA_PROTECT_INJECT (1 widen, 2 narrow).
+    const auto run = [&](uint8_t mode, uint32_t gap, bool fault_stats = false,
+                         uint8_t inject = 0) {
+      Outcome outcome;
+      int64_t direct = -1;
+      void *mapped = nullptr;
+      Require(name, "allocation",
+              LibKernel::Memory::KernelAllocateDirectMemory(
+                  0, LibKernel::Memory::KernelGetDirectMemorySize(), size, TRACKER_REGION_SIZE,
+                  0, &direct) == 0 &&
+                  LibKernel::Memory::KernelMapDirectMemory(&mapped, size, 0x3, 0, direct,
+                                                           TRACKER_REGION_SIZE) == 0,
+              "guest allocation failed");
+      const auto base = reinterpret_cast<uint64_t>(mapped);
+      Require(name, "alignment", base % TRACKER_REGION_SIZE == 0,
+              "the guest allocation does not start a tracker region");
+      auto *words = static_cast<u32 *>(mapped);
+      std::fill_n(words, size / sizeof(u32), 0x12345678u);
+      {
+        RenderContext context(m_runtime_context);
+        auto &scheduler = context.GetCommandScheduler();
+        auto &cache = context.GetBufferCache();
+        BufferCacheTestAccess::SetBdaBatch(cache, mode, gap);
+        BufferCacheTestAccess::SetBdaStats(cache, fault_stats, inject);
+        HW::Context registers{};
+        HW::UserConfig user_config{};
+        HW::Shader shaders{};
+        scheduler.Begin(registers, user_config, shaders);
+        context.InitializeGpu(nullptr);
+        // Two mapped ranges; three buffers, the first two adjacent (tracker pages 0-7, 8-15
+        // and 24-27). The second mapped range is twice its buffer: its queued range lies
+        // partly outside any cached buffer (tracker pages 28-31).
+        context.MapMemory(base, 4 * page);
+        context.MapMemory(base + 6 * page, 2 * page);
+        const auto low = cache.FindBuffer(base, 2 * page);
+        const auto high = cache.FindBuffer(base + 2 * page, 2 * page);
+        const auto apart = cache.FindBuffer(base + 6 * page, page);
+        auto readback = CreateHostBuffer(name, 8 * sizeof(u32),
+                                         vk::BufferUsageFlagBits::eTransferDst, {});
+        u32 slot = 0;
+        const auto snapshot = [&](BufferId id, uint64_t address) {
+          auto &buffer = cache.GetBuffer(id);
+          const vk::BufferCopy copy{buffer.Offset(address), slot++ * sizeof(u32), sizeof(u32)};
+          scheduler.Current().Handle().copyBuffer(buffer.Handle(), readback.buffer, 1, &copy);
+        };
+        const auto sync = [&] {
+          const auto before = BufferCacheTestAccess::BdaTotals(cache).protect_calls;
+          context.RequestBdaSync();
+          context.PrepareBda();
+          outcome.calls.push_back(BufferCacheTestAccess::BdaTotals(cache).protect_calls -
+                                  before);
+        };
+        // What a guest write does: its fault releases and queues the page, the store lands.
+        const auto write = [&](uint64_t index, u32 value) {
+          const auto address = base + index * tracker_page + 8;
+          cache.InvalidateMemory(address, 1);
+          words[(address - base) / sizeof(u32)] = value;
+        };
+        // 1. Everything the mappings queued.
+        sync();
+        Require(name, "first upload",
+                !cache.IsRegionCpuModified(base, 4 * page) &&
+                    cache.IsRegionCpuModified(base + 4 * page, 2 * page) &&
+                    !cache.IsRegionCpuModified(base + 6 * page, page) &&
+                    cache.IsRegionCpuModified(base + 7 * page, page),
+                "the first synchronization missed a buffer, or took pages that are unmapped "
+                "or in no buffer");
+        snapshot(low, base);
+        snapshot(high, base + 2 * page);
+        snapshot(apart, base + 6 * page);
+        // 2. One page of each buffer rewritten; seven read-only pages between the first two.
+        write(1, 0xaaaa0001u);
+        write(9, 0xaaaa0009u);
+        write(25, 0xaaaa0019u);
+        sync();
+        snapshot(low, base + tracker_page + 8);
+        snapshot(high, base + 9 * tracker_page + 8);
+        snapshot(apart, base + 25 * tracker_page + 8);
+        // 3. The last page of one buffer and the first page of the next.
+        write(7, 0xbbbb0007u);
+        write(8, 0xbbbb0008u);
+        sync();
+        snapshot(low, base + 7 * tracker_page + 8);
+        snapshot(high, base + 8 * tracker_page + 8);
+        Require(name, "clean",
+                !cache.IsRegionCpuModified(base, 4 * page) &&
+                    !cache.IsRegionCpuModified(base + 6 * page, page),
+                "a rewritten page was not uploaded");
+
+        vk::BufferMemoryBarrier barrier{};
+        barrier.srcAccessMask = vk::AccessFlagBits::eTransferWrite;
+        barrier.dstAccessMask = vk::AccessFlagBits::eHostRead;
+        barrier.srcQueueFamilyIndex = barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        barrier.buffer = readback.buffer;
+        barrier.size = readback.size;
+        scheduler.Current().Handle().pipelineBarrier(
+            vk::PipelineStageFlagBits::eTransfer, vk::PipelineStageFlagBits::eHost, {}, 0,
+            nullptr, 1, &barrier, 0, nullptr);
+        scheduler.Finish();
+        outcome.gpu = ReadBuffer(name, readback, 8);
+        const auto totals = BufferCacheTestAccess::BdaTotals(cache);
+        outcome.syncs = totals.syncs;
+        outcome.batched = totals.batched;
+        outcome.passes = totals.passes;
+        outcome.piece_calls = totals.piece_calls;
+        outcome.verified = totals.verified;
+        outcome.copies = totals.copies;
+        outcome.bytes = totals.bytes;
+        outcome.simulated = totals.simulated;
+        outcome.merged = totals.merged;
+        Require(name, "outside a buffer", cache.IsRegionCpuModified(base + 7 * page, page),
+                "mapped pages in no cached buffer were taken");
+        context.UnmapMemory(base, 4 * page);
+        context.UnmapMemory(base + 6 * page, 2 * page);
+        scheduler.Finish();
+        DestroyBuffer(&readback);
+      }
+      Require(name, "release",
+              LibKernel::Memory::KernelMunmap(base, size) == 0 &&
+                  LibKernel::Memory::KernelReleaseDirectMemory(direct, size) == 0,
+              "guest allocation release failed");
+      return outcome;
+    };
+    const std::vector<u32> expected{0x12345678u, 0x12345678u, 0x12345678u, 0xaaaa0001u,
+                                    0xaaaa0009u, 0xaaaa0019u, 0xbbbb0007u, 0xbbbb0008u};
+    const auto same_upload = [&](const Outcome &outcome, const Outcome &other) {
+      return outcome.gpu == expected && outcome.syncs == 3 && outcome.copies == other.copies &&
+             outcome.bytes == other.bytes;
+    };
+    const auto off = run(0, 16);
+    Require(name, "per-range",
+            off.gpu == expected && off.syncs == 3 && off.batched == 0 && off.passes == 0 &&
+                off.calls == std::vector<uint64_t>{3, 3, 2},
+            "the per-range walk did not make one protection call per piece");
+    const auto on = run(1, 16);
+    Require(name, "batched",
+            same_upload(on, off) && on.batched == 3 && on.passes == 3 &&
+                on.calls == std::vector<uint64_t>{2, 2, 1} && on.piece_calls == 0 &&
+                on.merged == 3,
+            "the batched walk uploaded other bytes or did not merge adjacent buffers and a "
+            "bridged gap");
+    // KYTY_FAULT_STATS=1 with the switch off: the per-range walk does the work, and the dry
+    // run before it counts the calls the batched walk makes for the same queues.
+    const auto dry = run(0, 16, true);
+    Require(name, "dry run",
+            same_upload(dry, off) && dry.calls == off.calls && dry.batched == 0 &&
+                dry.passes == 0 && dry.simulated == 5 && dry.merged == 3,
+            "the statistics run changed the per-range walk, or did not count the batched "
+            "walk's five calls");
+    const auto no_gap = run(1, 0);
+    Require(name, "gap limit",
+            same_upload(no_gap, off) && no_gap.calls == std::vector<uint64_t>{2, 3, 1},
+            "a gap limit of 0 still bridged read-only pages, or split adjacent buffers");
+    const auto verify = run(2, 16);
+    Require(name, "verify",
+            same_upload(verify, off) && verify.calls == on.calls && verify.verified == 3 &&
+                verify.piece_calls == 8,
+            "the verify mode did not replay the per-range walk beside each pass");
+    const auto previous = Common::AbSwitch::Mask();
+    const auto carrier = uint64_t{1} << Common::AbSwitch::RECORD_BINDINGS_PAYLOAD;
+    Common::AbSwitch::g_mask.store(previous & ~carrier, std::memory_order_relaxed);
+    const auto ab_off = run(3, 16);
+    Common::AbSwitch::g_mask.store(previous | carrier, std::memory_order_relaxed);
+    const auto ab_on = run(3, 16);
+    Common::AbSwitch::g_mask.store(previous, std::memory_order_relaxed);
+    Require(name, "ab",
+            same_upload(ab_off, off) && ab_off.calls == off.calls && ab_off.batched == 0 &&
+                same_upload(ab_on, off) && ab_on.calls == on.calls && ab_on.batched == 3,
+            "the ab mode did not follow AbSwitch bit 39");
+    std::printf("[gpu]     %-32s ok (protection calls per-range 8, batched 5, gap 0: 6)\n",
+                name);
+    if (m_bda_inject != 0) {
+      // The verify mode's negative control (--bda-protect-inject-widen-only, -narrow-only):
+      // the page manager gets a mask that is not the dirty bits cleared (one page too many:
+      // the page after a piece, every piece being dirty throughout; one too few: the first
+      // page), and the process must end in the first synchronization.
+      std::printf("[gpu]     %-32s injecting %s: the next line must be the verify mode's "
+                  "MISMATCH\n",
+                  name, m_bda_inject == 1 ? "one page too many" : "one page too few");
+      std::fflush(stdout);
+      (void)run(2, 16, false, m_bda_inject);
+      Require(name, "negative control", false,
+              "the verify mode did not end the process on an injected mask");
+    }
+  }
+  uint8_t m_bda_inject = 0;
+
   void CheckBdaPageTableUploads() {
     constexpr const char *name = "BdaPageTableUploads";
     constexpr uintptr_t base = 0x0000000207b00000ull;
@@ -8033,6 +10597,5016 @@ public:
               "staged BDA updates were stale, overwritten before their read, or incompletely flushed");
     }
     DestroyBuffer(&readback);
+    std::printf("[gpu]     %-32s ok\n", name);
+  }
+
+  // KYTY_READ_WAIT_STATS: a synchronous read of GPU-written memory is classified by the ticks the
+  // download asks for (ReadbackWriteTick over the GPU-dirty ranges of the window, and over their
+  // parts inside the read), on the FindBuffer path and on the walk of KYTY_BUFFER_REGROW bit 0.
+  // With the switch off a read records nothing and publishes the same bytes.
+  void CheckReadWaitStats() {
+    // The classes are ticks of the in-place path over a 4 KiB window: range write ticks and the
+    // window of the UFC defaults, and no staged copy in place of a flush. Where the device or the
+    // mask stages the download all the same, the classes hold and only the path differs.
+    const struct ReadWaitPolicy {
+      uint64_t previous = Common::AbSwitch::Mask();
+      ReadWaitPolicy() {
+        using namespace Common::AbSwitch;
+        // Without bit 39 KYTY_READBACK_GUEST_WAIT=ab is off, so only "=1" is left to allow for.
+        g_mask.store((previous | Bit(RANGE_WRITE_TICKS) | Bit(DOWNLOAD_WINDOW_4K)) &
+                         ~(Bit(READBACK_COPY_WHEN_FLUSHING) | Bit(RECORD_BINDINGS_PAYLOAD)),
+                     std::memory_order_relaxed);
+      }
+      ~ReadWaitPolicy() {
+        Common::AbSwitch::g_mask.store(previous, std::memory_order_relaxed);
+      }
+    } read_wait_policy;
+    constexpr const char *name = "ReadWaitStats";
+    constexpr uint64_t page = BufferCache::CACHING_PAGESIZE;
+    constexpr uint64_t pages = 64;
+    constexpr uint64_t window = 4096;
+    constexpr u32 stale = 0x57a1e000u;
+    using Access = BufferCacheTestAccess;
+    using Class = BufferCache::ReadWaitSample::Class;
+    // KYTY_READBACK_GUEST_WAIT=1 (CTest runs this case once without and once with it): a read
+    // from this thread first asks for the tick of its whole window, submits it when it is still
+    // recorded and waits for it here. The read's class is unchanged; the stats carry that wait
+    // beside it (ReadWaitSample::guest_tick).
+    const char *const guest_wait_text = std::getenv("KYTY_READBACK_GUEST_WAIT");
+    const bool guest_wait = guest_wait_text != nullptr && std::strcmp(guest_wait_text, "1") == 0;
+
+    // The parser. Off is unset, zero or no number; 1 reports the 8 longest waits of each list,
+    // a larger value that many, at most 64.
+    Require(name, "parser",
+            Access::ParseReadWaitStats(nullptr) == 0 && Access::ParseReadWaitStats("") == 0 &&
+                Access::ParseReadWaitStats("0") == 0 && Access::ParseReadWaitStats("on") == 0 &&
+                Access::ParseReadWaitStats("-1") == 0 && Access::ParseReadWaitStats("1") == 8 &&
+                Access::ParseReadWaitStats("2") == 2 && Access::ParseReadWaitStats("32") == 32 &&
+                Access::ParseReadWaitStats("64") == 64 &&
+                Access::ParseReadWaitStats("1000") == 64 &&
+                Access::ParseReadWaitStats("99999999999999999999999") == 64,
+            "an unset or zero switch is on, or a value gives another list length");
+
+    EnsureRuntimeContext();
+    // Direct memory, so readbacks can publish GPU-written bytes.
+    int64_t direct = -1;
+    void *mapped = nullptr;
+    Require(name, "allocation",
+            LibKernel::Memory::KernelAllocateDirectMemory(
+                0, LibKernel::Memory::KernelGetDirectMemorySize(), pages * page, page, 0,
+                &direct) == 0 &&
+                LibKernel::Memory::KernelMapDirectMemory(&mapped, pages * page, 0x3, 0, direct,
+                                                         page) == 0,
+            "guest allocation failed");
+    const auto base = reinterpret_cast<uint64_t>(mapped);
+    std::fill_n(static_cast<u32 *>(mapped), pages * page / sizeof(u32), stale);
+    RenderContext context(m_runtime_context);
+    auto &scheduler = context.GetCommandScheduler();
+    auto &cache = context.GetBufferCache();
+    HW::Context registers{};
+    HW::UserConfig user_config{};
+    HW::Shader shaders{};
+    scheduler.Begin(registers, user_config, shaders);
+    context.InitializeGpu(nullptr);
+    context.MapMemory(base, pages * page);
+    // An exported KYTY_STAGE_LARGE_INVALIDATION_READBACKS=1 would keep bit 0 from being applied
+    // (BufferCache::WalkReadbacks) and the second round below from walking.
+    Access::SetStageLargeInvalidations(cache, false);
+    // One buffer over the fixture; every stage takes a caching page of its own, and reads inside
+    // the first 4 KiB of it.
+    (void)cache.FindBuffer(base, pages * page);
+
+    // A written binding and a GPU fill: the tracker page is GPU-modified, guest memory stale.
+    const auto gpu_fill = [&](uint64_t address, u32 value) {
+      const auto bound = cache.ObtainBuffer(address, sizeof(u32), true, false);
+      Require(name, "written binding", bound.first != nullptr, "written binding failed");
+      cache.FillBuffer(address, sizeof(u32), value, false);
+    };
+    const auto backing = [&](uint64_t address) {
+      u32 value = 0;
+      Require(name, "backing",
+              LibKernel::Memory::TryReadBacking(address, &value, sizeof(value)),
+              "guest backing is unreadable");
+      return value;
+    };
+    const auto count = [&](Class read_class) {
+      return Access::ReadWaitClassCount(cache, read_class);
+    };
+    const auto recorded = [&] {
+      return count(Class::NoWait) + count(Class::Clean) + count(Class::Older) +
+             count(Class::Same);
+    };
+    // A read fault of the command processor itself: no wait on the reader's side comes first,
+    // whatever KYTY_READBACK_GUEST_WAIT holds.
+    const auto fault_on_gpu_thread = [&](uint64_t address, uint64_t rip) {
+      bool handled = false;
+      context.GetGpu().SendCommandSync(
+          [&] { handled = context.HandleFault(PageFaultAccess::Read, address, rip); });
+      return handled;
+    };
+    // The faulting instruction of the stages that pass one: sixteen readable bytes.
+    alignas(64) static const std::array<uint8_t, 16> code = {
+        0x48, 0x8b, 0x04, 0x25, 0x10, 0x20, 0x30, 0x40,
+        0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90};
+    const auto rip = reinterpret_cast<uint64_t>(code.data());
+
+    uint64_t next_page = 0;
+    for (const uint32_t regrow : {0u, 1u}) {
+      // 0: ReadMemory finds its buffer through FindBuffer. 1: it walks the cached buffers.
+      Access::SetRegrow(cache, regrow, 0, 0);
+      Access::SetReadWaitStats(cache, 8);
+
+      // No wait, the scenario the ring alone gets wrong: the read byte is GPU-dirty from a write
+      // that completed, and a binding in flight covers bytes of the window that an in-order
+      // label made clean again. The download asks only for its dirty copies and does not wait.
+      {
+        const auto first = base + next_page++ * page;
+        const auto a = first + 0x100;
+        const auto b = first + 0x200;
+        const u32 value = 0x11110000u + regrow;
+        gpu_fill(a, value);
+        scheduler.Finish();
+        const auto bound = cache.ObtainBuffer(b, sizeof(uint64_t), true, false);
+        const uint64_t label = 0x0123456789abcdefull;
+        Require(name, "label over a binding in flight",
+                bound.first != nullptr && cache.WriteLabelInOrder(b, &label, sizeof(label)),
+                "the in-order label over the written binding was refused");
+        const auto open = scheduler.CurrentTick();
+        const auto ring = cache.DiagInFlightTicks(a, 8, first, first + window);
+        Require(name, "ring ticks of the scenario",
+                ring.exact == 0 && ring.window == open && cache.HasGpuDirtyBytes(a, 4) &&
+                    !cache.HasGpuDirtyBytes(b, sizeof(label)) &&
+                    cache.IsRegionGpuModified(a, 1),
+                "the scenario did not arise: the ring must hold a write in flight over clean "
+                "bytes of the window, and none over the dirty byte that is read");
+        const auto before = count(Class::NoWait);
+        // From this thread, as a guest thread's fault arrives.
+        Require(name, "fault on a completed write",
+                context.HandleFault(PageFaultAccess::Read, a, rip),
+                "the read fault was refused");
+        const auto &sample = Access::LastReadWait(cache);
+        // The window's tick is the last completed one when no write in flight covers its dirty
+        // bytes: below `open`, or `open` itself once the reader's own wait has completed it.
+        Require(name, "no-wait class",
+                count(Class::NoWait) == before + 1 && sample.read_class == Class::NoWait &&
+                    sample.address == a && sample.size == 1 && sample.exact_end == a + 8 &&
+                    sample.window_begin == first && sample.window_end == first + window &&
+                    sample.dirty && sample.dirty_bytes == 4 && sample.exact_done &&
+                    (guest_wait ? sample.window_tick <= open : sample.window_tick < open) &&
+                    sample.window_cover.end == 0 && !sample.cp,
+                "a read whose window held no dirty byte of a write in flight was not "
+                "classified as no wait, or its read, window or dirty bytes are wrong");
+        // The reader's own wait (KYTY_READBACK_GUEST_WAIT=1) is for the tick of the whole window,
+        // the binding in flight: it submits that tick once. The download itself never submits.
+        Require(name, "no-wait download",
+                sample.path == 'B'
+                    ? scheduler.CurrentTick() == open + (guest_wait ? 1 : 0) &&
+                          !sample.mismatch && sample.waited_tick == sample.window_tick
+                    : sample.path == 'S',
+                "the in-place download submitted, or waited for another tick than the dry run "
+                "named");
+        Require(name, "reader's own wait",
+                guest_wait ? sample.guest_tick == open && sample.guest_wait_ns >= 0
+                           : sample.guest_tick == 0 && sample.guest_wait_ns == 0,
+                "the sample does not carry the tick the reader waited for on its own thread, "
+                "or carries one without KYTY_READBACK_GUEST_WAIT");
+        Require(name, "covering write",
+                sample.cover.begin == a && sample.cover.end == a + 4 &&
+                    sample.cover.tick < open && std::strcmp(sample.cover_site, "gpu-fill") == 0,
+                "the newest write over the read byte, or its site, is wrong");
+        Require(name, "value and instruction",
+                sample.value_known && sample.changed && sample.value_bytes == 8 &&
+                    sample.before == (uint64_t{stale} << 32 | stale) &&
+                    sample.after == (uint64_t{stale} << 32 | value) && sample.rip == rip &&
+                    sample.code_bytes == code.size() && sample.code == code,
+                "the bytes before and after the download, or the faulting instruction, are "
+                "wrong");
+        Require(name, "no-wait publication",
+                backing(a) == value && !cache.IsRegionGpuModified(first, window),
+                "the classified read did not publish its window");
+      }
+
+      // Clean: the read bytes hold nothing GPU-dirty; a write in flight elsewhere in their
+      // window makes them wait.
+      {
+        const auto first = base + next_page++ * page;
+        const auto a = first + 0x100;
+        const auto c = first + 0x800;
+        const u32 value = 0x22220000u + regrow;
+        gpu_fill(a, value);
+        const auto open = scheduler.CurrentTick();
+        const auto before = count(Class::Clean);
+        Require(name, "fault beside dirty bytes", fault_on_gpu_thread(c, 0),
+                "the read fault was refused");
+        const auto &sample = Access::LastReadWait(cache);
+        Require(name, "clean class",
+                count(Class::Clean) == before + 1 && sample.read_class == Class::Clean &&
+                    sample.address == c && sample.cp && !sample.dirty &&
+                    sample.dirty_bytes == 0 && sample.exact_tick == 0 && sample.exact_done &&
+                    sample.window_tick == open && sample.waited_tick == open &&
+                    !sample.mismatch && sample.cover.end == 0,
+                "a read of clean bytes beside a write in flight was not classified as clean");
+        Require(name, "write the window waits for",
+                sample.window_cover.begin == a && sample.window_cover.end == a + 4 &&
+                    sample.window_cover.tick == open &&
+                    std::strcmp(sample.window_site, "gpu-fill") == 0,
+                "the write in flight that set the window's tick, or its site, is wrong");
+        Require(name, "clean value",
+                sample.value_known && !sample.changed &&
+                    sample.before == (uint64_t{stale} << 32 | stale) && sample.rip == 0 &&
+                    sample.code_bytes == 0,
+                "clean bytes changed under the download, or an instruction was read without "
+                "one");
+        Require(name, "clean publication",
+                scheduler.CurrentTick() > open && backing(a) == value && backing(c) == stale &&
+                    !cache.IsRegionGpuModified(first, window),
+                "the classified read did not submit and publish its window");
+      }
+
+      // Older: the read bytes are dirty from a write of an earlier tick than the one their
+      // window waits for.
+      {
+        const auto first = base + next_page++ * page;
+        const auto a = first + 0x100;
+        const auto b = first + 0x200;
+        const u32 value = 0x33330000u + regrow;
+        gpu_fill(a, value);
+        const auto older = scheduler.CurrentTick();
+        scheduler.Flush();
+        gpu_fill(b, value + 0x100u);
+        const auto open = scheduler.CurrentTick();
+        const auto before = count(Class::Older);
+        Require(name, "fault on the older write", open > older && fault_on_gpu_thread(a, rip),
+                "the flush opened no tick, or the read fault was refused");
+        const auto &sample = Access::LastReadWait(cache);
+        Require(name, "older class",
+                count(Class::Older) == before + 1 && sample.read_class == Class::Older &&
+                    sample.dirty && sample.dirty_bytes == 4 && sample.exact_tick >= older &&
+                    sample.exact_tick < open && sample.window_tick == open &&
+                    sample.waited_tick == open && !sample.mismatch,
+                "a read of bytes written before the window's newest write was not classified "
+                "as older");
+        Require(name, "older writes",
+                sample.cover.begin == a && sample.cover.end == a + 4 &&
+                    sample.cover.tick == older && sample.window_cover.begin == b &&
+                    sample.window_cover.end == b + 4 && sample.window_cover.tick == open &&
+                    sample.rip == rip && sample.code == code,
+                "the write over the read bytes or the write the window waits for is wrong");
+        Require(name, "older publication",
+                sample.changed && backing(a) == value && backing(b) == value + 0x100u &&
+                    !cache.IsRegionGpuModified(first, window),
+                "the classified read did not publish both writes of its window");
+      }
+
+      // Same: the read bytes are the ones the window waits for. A read of the command processor
+      // that is not a fault: four bytes, no instruction.
+      {
+        const auto first = base + next_page++ * page;
+        const auto a = first + 0x100;
+        const u32 value = 0x44440000u + regrow;
+        gpu_fill(a, value);
+        const auto open = scheduler.CurrentTick();
+        const auto before = count(Class::Same);
+        context.GetGpu().SendCommandSync([&] { cache.ReadMemory(a, sizeof(u32)); });
+        const auto &sample = Access::LastReadWait(cache);
+        Require(name, "same class",
+                count(Class::Same) == before + 1 && sample.read_class == Class::Same &&
+                    sample.address == a && sample.size == sizeof(u32) &&
+                    sample.exact_end == a + 8 && sample.cp && sample.dirty &&
+                    sample.dirty_bytes == 4 && sample.exact_tick == open &&
+                    sample.window_tick == open && !sample.exact_done &&
+                    sample.waited_tick == open && !sample.mismatch &&
+                    sample.window_cover.begin == a && sample.rip == 0 && sample.code_bytes == 0,
+                "a read of the bytes its window waits for was not classified as same");
+        Require(name, "same publication",
+                sample.changed && backing(a) == value &&
+                    !cache.IsRegionGpuModified(first, window),
+                "the classified read did not publish its window");
+      }
+
+      // A read of a range that holds nothing GPU-modified is counted and not classified.
+      {
+        const auto first = base + next_page++ * page;
+        const auto misses = Access::ReadWaitMisses(cache);
+        const auto reads = recorded();
+        cache.ReadMemory(first + 0x100, 8);
+        Require(name, "read of unmodified memory",
+                Access::ReadWaitMisses(cache) == misses + 1 && recorded() == reads,
+                "a read that downloaded nothing was classified, or was not counted");
+      }
+
+      // Off: nothing is recorded, and the same bytes are published.
+      Access::SetReadWaitStats(cache, 0);
+      {
+        const auto first = base + next_page++ * page;
+        const auto a = first + 0x100;
+        const u32 value = 0x55550000u + regrow;
+        gpu_fill(a, value);
+        const auto last = Access::LastReadWait(cache).address;
+        const auto misses = Access::ReadWaitMisses(cache);
+        const auto reads = recorded();
+        Require(name, "fault with the switch off",
+                context.HandleFault(PageFaultAccess::Read, a, rip),
+                "the read fault was refused");
+        cache.ReadMemory(first + page / 2, 8);
+        Require(name, "switch off",
+                Access::LastReadWait(cache).address == last && recorded() == reads &&
+                    Access::ReadWaitMisses(cache) == misses && backing(a) == value &&
+                    !cache.IsRegionGpuModified(first, window),
+                "a read with the switch off was recorded, or did not publish its window");
+      }
+    }
+
+    // The report of the reads above: one summary line, then readers, pages and addresses.
+    Access::SetReadWaitStats(cache, 8);
+    Access::FlushReadWaitStats(cache);
+    Access::SetReadWaitStats(cache, 0);
+    Access::SetRegrow(cache, 0, 0, 0);
+    context.UnmapMemory(base, pages * page);
+    scheduler.Finish();
+    Require(name, "release",
+            LibKernel::Memory::KernelMunmap(base, pages * page) == 0 &&
+                LibKernel::Memory::KernelReleaseDirectMemory(direct, pages * page) == 0,
+            "guest allocation release failed");
+    std::printf("[gpu]     %-32s ok\n", name);
+  }
+
+  // KYTY_SRT_WAIT_FIX: a guarded SRT walker load of a GPU-written DWORD downloads that DWORD
+  // alone, once every recorded write over it has completed, instead of its 4 KiB window (which
+  // waits for writes to other bytes of the window). Dispatch 1 writes a count; the SRT walk of
+  // dispatch 2 loads it as the NUM_RECORDS of its output descriptor, so the number of words
+  // dispatch 2 stores is the count its walker saw. The result is the waiting path's in every
+  // mode; what differs is whether the walk submitted and waited for the neighbours, and whether
+  // the neighbours were published too. A DWORD whose writes the ring cannot prove complete falls
+  // back to the download.
+  // `detect`: only the last stage, a GPU write the ring does not hold; under
+  // KYTY_SRT_WAIT_FIX=verify the process has to exit there with a "difference" line.
+  // Under KYTY_SRT_WAIT_FIX=verify-inject (the negative control of a live verify run) the
+  // ordinary rounds have to exit in stage 2, where the walk reads before its writer has run.
+  void CheckSrtWaitFix(bool detect = false) {
+    constexpr const char *name = "SrtWaitFix";
+    constexpr uintptr_t base = 0x0000000206000000ull;
+    constexpr uint64_t page = BufferCache::CACHING_PAGESIZE;
+    constexpr uint64_t stage_size = 4 * page;
+    // The lower half is one buffer; the upper half has none until a join stage makes its own.
+    constexpr uint64_t allocation_size = 64 * stage_size;
+    constexpr u32 sentinel = 0xa5a5a5a5u;
+    using Outcome = LibKernel::Memory::GpuExactRead;
+    using Counter = Common::DebugCounters::Counter;
+    using Access = BufferCacheTestAccess;
+    enum class Mode { Off, On, Verify, Inject, Ab };
+    const char *const mode_text = std::getenv("KYTY_SRT_WAIT_FIX");
+    // The switch as the walker parsed it. It parses once, with the mask of that moment: main()
+    // asks first, so that is the exported mask (an `ab` on a live or shared carrier is refused).
+    const std::string_view state = ShaderRecompiler::IR::SrtWaitFixState();
+    const bool refused = state == "ab-refused";
+    const Mode mode = state == "on"              ? Mode::On
+                      : state == "verify"        ? Mode::Verify
+                      : state == "verify-inject" ? Mode::Inject
+                      : state == "ab" || refused ? Mode::Ab
+                                                 : Mode::Off;
+    // The ticks below are those of the in-place path over a 4 KiB window with the walker's
+    // guarded loads: the UFC defaults, whatever mask the run exported.
+    const struct WaitFixPolicy {
+      uint64_t previous = Common::AbSwitch::Mask();
+      WaitFixPolicy() {
+        using namespace Common::AbSwitch;
+        g_mask.store((previous | Bit(SRT_READ_BACKING) | Bit(DIRECT_READBACK) |
+                      Bit(SRT_LOAD_CHECK) | Bit(RANGE_WRITE_TICKS) | Bit(DOWNLOAD_WINDOW_4K)) &
+                         ~(Bit(READBACK_COPY_WHEN_FLUSHING) | Bit(DOWNLOAD_WINDOW_16K)),
+                     std::memory_order_relaxed);
+      }
+      ~WaitFixPolicy() {
+        Common::AbSwitch::g_mask.store(previous, std::memory_order_relaxed);
+      }
+    } wait_fix_policy;
+
+    // Dispatch 1: stores s4 to DWORD 0 of the buffer in s[0:3].
+    std::vector<u32> writer{EncodeVop1(0x01u, 1, 4), EncodeMubuf0(0x1cu, 0, false, false),
+                            EncodeMubuf1(1, 0, 0)};
+    AppendEnd(&writer);
+    // Dispatch 2: v3 = DWORD 0 of the buffer in s[4:7]; that count becomes the NUM_RECORDS (s2)
+    // of the output descriptor in s[0:3]; each thread stores count + index + 1 at its index.
+    std::vector<u32> consumer{EncodeMubuf0(0x0cu, 0, false, false), EncodeMubuf1(3, 1, 0),
+                              EncodeSopp(0x0c, 0), EncodeVop1(0x02, 2, Vgpr(3))};
+    AppendVop3(&consumer, 0x346u, 1, 8, InlineU32(2), Vgpr(0));
+    AppendVop3(&consumer, 0x36du, 2, Vgpr(1), Vgpr(3), InlineU32(1));
+    consumer.push_back(EncodeMubuf0(0x1cu, 0, true, false));
+    consumer.push_back(EncodeMubuf1(2, 0, 1));
+    AppendEnd(&consumer);
+    for (const auto *code : {&writer, &consumer}) {
+      ShaderMapUserData(reinterpret_cast<uint64_t>(code->data()),
+                        {.type = Prospero::ShaderBinaryType::kCs,
+                         .code_size_bytes = static_cast<uint32_t>(code->size() * sizeof(u32))});
+    }
+
+    EnsureRuntimeContext();
+    int64_t direct_offset = -1;
+    Require(name, "direct allocation",
+            LibKernel::Memory::KernelAllocateDirectMemory(
+                0, LibKernel::Memory::KernelGetDirectMemorySize(), allocation_size, stage_size,
+                0, &direct_offset) == 0,
+            "guest allocation failed");
+    void *mapped = reinterpret_cast<void *>(base);
+    Require(name, "direct mapping",
+            LibKernel::Memory::KernelMapDirectMemory(&mapped, allocation_size, 0x3, 0x10,
+                                                     direct_offset, stage_size) == 0 &&
+                mapped == reinterpret_cast<void *>(base),
+            "guest mapping failed");
+    std::memset(mapped, 0xa5, allocation_size);
+
+    RenderContext context(m_runtime_context);
+    context.InitializeGpu(nullptr);
+    LibKernel::Memory::InstallGpuResources(&context);
+    const bool counters_were_on = Common::DebugCounters::Enabled();
+    Common::DebugCounters::SetEnabled(true);
+    bool host_mapped = false;
+    context.GetGpu().SendCommandSync([&] {
+      CommandProcessor processor(context, 0);
+      processor.BufferInit();
+      auto &scheduler = context.GetCommandScheduler();
+      auto &cache = context.GetBufferCache();
+      auto &shaders = processor.GetShCtx();
+      context.MapMemory(base, allocation_size);
+      BufferCacheTestAccess::SetStageLargeInvalidations(cache, false);
+      // One buffer over the lower half: no stage there creates or joins one.
+      host_mapped =
+          !cache.GetBuffer(cache.FindBuffer(base, allocation_size / 2)).Mapped().empty();
+
+      struct Counts {
+        uint64_t dirty, served, waited, backing, fallbacks;
+      };
+      const auto counts = [] {
+        return Counts{Common::DebugCounters::Get(Counter::SrtDirtyLoads),
+                      Common::DebugCounters::Get(Counter::SrtExactServed),
+                      Common::DebugCounters::Get(Counter::SrtExactWaited),
+                      Common::DebugCounters::Get(Counter::SrtExactBacking),
+                      Common::DebugCounters::Get(Counter::SrtExactFallbacks)};
+      };
+      const auto backing = [&](uint64_t address) {
+        u32 value = 0;
+        Require(name, "backing",
+                LibKernel::Memory::TryReadBacking(address, &value, sizeof(value)),
+                "guest backing is unreadable");
+        return value;
+      };
+      // The host protection of the guest page: PAGE_NOACCESS while the tracker holds it
+      // GPU-modified.
+      const auto protection = [&](uint64_t address) {
+        MEMORY_BASIC_INFORMATION info{};
+        Require(name, "protection query",
+                VirtualQuery(reinterpret_cast<const void *>(address), &info, sizeof(info)) != 0,
+                "the guest page could not be queried");
+        return info.Protect;
+      };
+      // A written binding and a GPU fill: recorded in the ring at the open tick.
+      const auto gpu_fill = [&](uint64_t address, uint64_t size, u32 value) {
+        const auto bound = cache.ObtainBuffer(address, size, true, false);
+        Require(name, "written binding", bound.first != nullptr, "written binding failed");
+        cache.FillBuffer(address, size, value, false);
+      };
+      const auto set_buffer = [&](u32 sgpr, uint64_t address, u32 records, u32 stride = 0) {
+        ShaderBufferResource descriptor{};
+        descriptor.UpdateAddress48(address);
+        descriptor.fields[1] |= stride << 16u;
+        descriptor.fields[2] = records;
+        descriptor.fields[3] = DstSel(4, 5, 6, 7) |
+            (static_cast<u32>(Prospero::BufferFormat::k32UInt) << 12u);
+        for (u32 i = 0; i < 4; i++) {
+          shaders.SetCsUserSgpr(sgpr + i, descriptor.fields[i]);
+        }
+      };
+      // Dispatch 1: the compute shader writes `count` to the table word at `address`.
+      const auto write_count = [&](uint64_t address, u32 count) {
+        shaders.SetCsShader({.data_addr = reinterpret_cast<uint64_t>(writer.data()),
+                             .num_thread_x = 1, .num_thread_y = 1, .num_thread_z = 1,
+                             .wave_size = 64, .user_sgpr = 5});
+        set_buffer(0, address, 4);
+        shaders.SetCsUserSgpr(4, count);
+        processor.DispatchDirect(1, 1, 1, 0x41u);
+        Require(name, "GPU-owned table word", cache.HasGpuDirtyBytes(address, 4),
+                "dispatch 1 did not leave its table word GPU-written");
+      };
+      // Dispatch 2: its SRT walk loads the table word.
+      const auto consume = [&](uint64_t table, uint64_t output) {
+        shaders.SetCsShader({.data_addr = reinterpret_cast<uint64_t>(consumer.data()),
+                             .num_thread_x = 4, .num_thread_y = 1, .num_thread_z = 1,
+                             .wave_size = 64, .user_sgpr = 8, .tgid_x_en = true});
+        set_buffer(0, output, 0, 4);
+        set_buffer(4, table, 1, 4);
+        processor.DispatchDirect(4, 1, 1, 0x41u);
+      };
+      // The words dispatch 2 stored: the count its walker saw bounds them.
+      const auto check_output = [&](const char *stage, uint64_t output, u32 count) {
+        cache.ReadMemory(output, 16u * sizeof(u32));
+        std::array<u32, 16> actual{};
+        Require(name, stage,
+                LibKernel::Memory::TryReadBacking(output, actual.data(), sizeof(actual)),
+                "the output of dispatch 2 could not be read back");
+        for (u32 i = 0; i < actual.size(); i++) {
+          const auto expected = i < count ? count + i + 1u : sentinel;
+          Require(name, stage, actual[i] == expected,
+                  "count " + std::to_string(count) + " word " + std::to_string(i) +
+                      " expected " + Hex(expected) + ", got " + Hex(actual[i]));
+        }
+      };
+      // A walk of a plan whose only load is the DWORD at `address`.
+      const auto walk = [&](const char *stage, uint64_t address) {
+        ShaderRecompiler::IR::ResourceSnapshot snapshot;
+        ShaderRecompiler::IR::ResourceSpecialization specialization;
+        Require(name, stage,
+                ShaderRecompiler::IR::MaterializeResources(
+                    ShaderRecompiler::IR::ExtractResourcePlan(SrtProgram(address)), {},
+                    snapshot, specialization) &&
+                    snapshot.flattened_srt.size() == 1,
+                "the walk of the table word failed");
+        return snapshot.flattened_srt[0];
+      };
+      // The exact read without a wait and without a publication; a refusal leaves `*value` as
+      // it was.
+      const auto probe = [&](uint64_t address, u32 *value = nullptr) {
+        u32 word = value != nullptr ? *value : 0u;
+        const auto outcome =
+            cache.ReadExactDword(address, word, LibKernel::Memory::GpuExactMode::Peek);
+        if (value != nullptr) {
+          *value = word;
+        }
+        return outcome;
+      };
+
+      uint64_t next_stage = 0;
+      uint64_t join_stage = 0;
+      // `exact`: the walker asks the exact read (on, verify, ab with its bit). `downloads`: the
+      // download of the window runs and its value is the one used (off, verify).
+      const auto round = [&](bool exact, bool downloads, u32 seed) {
+        const bool served = exact && host_mapped;
+        // Stage 1, the UFC 6 case: the table word's writer has completed, and a write in flight
+        // covers other bytes of the same 4 KiB window. The exact read neither submits nor waits;
+        // it publishes the table word and leaves the neighbour GPU-written.
+        {
+          const auto first = base + next_stage++ * stage_size;
+          const auto table = first + 0x100;
+          const auto neighbour = first + 0x400;
+          const auto output = first + 2 * page;
+          const u32 count = 3 + seed;
+          cache.FillBuffer(output, 16u * sizeof(u32), sentinel, false);
+          write_count(table, count);
+          scheduler.Finish();
+          gpu_fill(neighbour, 0x100, 0x51510000u + seed);
+          const auto open = scheduler.CurrentTick();
+          const auto ring = cache.DiagInFlightTicks(table, 4, first, first + 0x1000);
+          u32 word = 0;
+          const auto outcome = probe(table, &word);
+          Require(name, "completed writer beside a write in flight",
+                  ring.exact == 0 && ring.window == open && backing(table) == sentinel &&
+                      cache.HasGpuDirtyBytes(table, 4) &&
+                      (host_mapped ? outcome == Outcome::Served && word == count
+                                   : outcome == Outcome::NoBuffer),
+                  "the scenario did not arise, the exact read did not return the completed "
+                  "write's DWORD, or a probe published");
+          const auto guarded = protection(table);
+          const auto before = counts();
+          consume(table, output);
+          const auto after = counts();
+          if (served && !downloads) {
+            // One load reaches the exact read: it publishes, so the walk's later loads of the
+            // same DWORD are clean, as after a download.
+            Require(name, "no submit, no wait, the DWORD alone published",
+                    scheduler.CurrentTick() == open && !cache.HasGpuDirtyBytes(table, 4) &&
+                        backing(table) == count && cache.HasGpuDirtyBytes(neighbour, 0x100) &&
+                        cache.IsRegionGpuModified(table, 4) && guarded == PAGE_NOACCESS &&
+                        protection(table) == PAGE_NOACCESS &&
+                        after.dirty == before.dirty + 1 && after.served == before.served + 1 &&
+                        after.waited == before.waited && after.backing == before.backing &&
+                        after.fallbacks == before.fallbacks,
+                    "the exact read submitted, waited for the neighbour, published the "
+                    "neighbour, did not publish its DWORD, released the page, or was not "
+                    "counted as one served load");
+          } else {
+            Require(name, "download of the window",
+                    scheduler.CurrentTick() > open && !cache.HasGpuDirtyBytes(table, 4) &&
+                        !cache.HasGpuDirtyBytes(neighbour, 0x100) &&
+                        backing(table) == count && after.dirty > before.dirty &&
+                        (served ? after.served > before.served && after.waited == before.waited &&
+                                      after.fallbacks == before.fallbacks
+                                : after.served == before.served &&
+                                      (exact ? after.fallbacks > before.fallbacks
+                                             : after.fallbacks == before.fallbacks)),
+                    "the waiting path did not submit and publish its window, or the counters "
+                    "are wrong");
+          }
+          check_output("result with a completed writer", output, count);
+        }
+
+        // Stage 2: the table word's own writer is still being recorded. The exact read submits
+        // it and waits for it; the walk sees the new count either way.
+        {
+          const auto first = base + next_stage++ * stage_size;
+          const auto table = first + 0x100;
+          const auto output = first + 2 * page;
+          const u32 count = 7 + seed;
+          cache.FillBuffer(output, 16u * sizeof(u32), sentinel, false);
+          scheduler.Finish();
+          write_count(table, count);
+          const auto open = scheduler.CurrentTick();
+          Require(name, "writer in flight",
+                  probe(table) == (host_mapped ? Outcome::InFlight : Outcome::NoBuffer) &&
+                      scheduler.CurrentTick() == open,
+                  "the exact read without a wait did not report the write in flight, or "
+                  "submitted");
+          std::fflush(stdout);
+          const auto before = counts();
+          consume(table, output);
+          const auto after = counts();
+          Require(name, "verify-inject detects a read before its writer",
+                  mode != Mode::Inject || !host_mapped,
+                  "KYTY_SRT_WAIT_FIX=verify-inject did not exit on the read it took before "
+                  "the DWORD's writer had run");
+          Require(name, "wait for the own writer",
+                  scheduler.CurrentTick() > open && after.dirty > before.dirty &&
+                      (served ? after.waited == before.waited + 1 &&
+                                    after.served > before.served &&
+                                    after.fallbacks == before.fallbacks
+                              : after.served == before.served && after.waited == before.waited),
+                  "the writer was not submitted, or the read was not counted as served after "
+                  "its own writer");
+          Require(name, "state after the own writer",
+                  !cache.HasGpuDirtyBytes(table, 4) && backing(table) == count,
+                  "neither the exact read nor the waiting path published the table word");
+          check_output("result with a writer in flight", output, count);
+        }
+
+        // Stage 3: the writer was submitted, and a newer write over other bytes of the window is
+        // still open. Whether the writer has completed or not, the exact read does not submit.
+        {
+          const auto first = base + next_stage++ * stage_size;
+          const auto table = first + 0x100;
+          const auto neighbour = first + 0x400;
+          const auto output = first + 2 * page;
+          const u32 count = 5 + seed;
+          cache.FillBuffer(output, 16u * sizeof(u32), sentinel, false);
+          scheduler.Finish();
+          write_count(table, count);
+          scheduler.Flush();
+          gpu_fill(neighbour, 0x100, 0x53530000u + seed);
+          const auto open = scheduler.CurrentTick();
+          const auto before = counts();
+          consume(table, output);
+          const auto after = counts();
+          if (served && !downloads) {
+            Require(name, "newer neighbour is not submitted",
+                    scheduler.CurrentTick() == open && !cache.HasGpuDirtyBytes(table, 4) &&
+                        backing(table) == count && cache.HasGpuDirtyBytes(neighbour, 0x100) &&
+                        after.served > before.served && after.fallbacks == before.fallbacks,
+                    "the exact read submitted the neighbour's tick, published the neighbour, "
+                    "or was not served");
+          } else {
+            Require(name, "newer neighbour is submitted by the download",
+                    scheduler.CurrentTick() > open && !cache.HasGpuDirtyBytes(table, 4) &&
+                        backing(table) == count,
+                    "the waiting path did not submit and publish its window");
+          }
+          check_output("result with a submitted writer", output, count);
+        }
+
+        // Stage 4, refusals: what the ring cannot prove complete goes to the download.
+        {
+          const auto first = base + next_stage++ * stage_size;
+          // Not GPU-written at all, and GPU-written only in part: the backing holds bytes.
+          const auto clean = first + 0x100;
+          const auto partial = first + 0x200;
+          const auto untracked = first + 2 * page + 0x100;
+          const u32 fill = 0x4a4b4c4du + seed;
+          const u32 label = 0x71727374u;
+          gpu_fill(partial, 8, fill);
+          Require(name, "label inside the GPU-written bytes",
+                  cache.WriteLabelInOrder(partial + 2, &label, sizeof(label)) &&
+                      cache.HasGpuDirtyBytes(partial, 2) &&
+                      !cache.HasGpuDirtyBytes(partial + 2, 4),
+                  "the in-order label over part of the DWORD was refused");
+          u32 untouched = 0x12345678u;
+          u32 from_backing = 0x12345678u;
+          Require(name, "refusals",
+                  probe(partial, &untouched) == Outcome::PartlyDirty &&
+                      probe(untracked, &untouched) == Outcome::NotTracked &&
+                      untouched == 0x12345678u &&
+                      probe(clean, &from_backing) == Outcome::ServedBacking &&
+                      from_backing == sentinel,
+                  "a DWORD the GPU wrote only in part or a page the cache does not hold was "
+                  "served, a refusal wrote a value, or a DWORD without GPU-written bytes on a "
+                  "GPU-written page was not read from the backing");
+          const auto before = counts();
+          const u32 expected = (fill & 0xffffu) | (label << 16u);
+          Require(name, "partly GPU-written DWORD", walk("partial walk", partial) == expected,
+                  "the walk of a partly GPU-written DWORD did not merge the GPU's bytes with "
+                  "the backing's");
+          const auto after = counts();
+          Require(name, "partly GPU-written fallback",
+                  after.dirty > before.dirty && after.served == before.served &&
+                      after.fallbacks - before.fallbacks ==
+                          (exact ? after.dirty - before.dirty : 0) &&
+                      !cache.HasGpuDirtyBytes(partial, 2),
+                  "the partly GPU-written DWORD was served by the exact read, or the "
+                  "download did not run");
+
+          // A write that left the ring while its tick is open: its range is unknown, so no
+          // DWORD is proven complete until that tick is.
+          const auto lost = first + page + 0x100;
+          const auto scratch = first + 3 * page;
+          const u32 lost_value = 0x6c6f7374u + seed;
+          gpu_fill(lost, 4, lost_value);
+          scheduler.Finish();
+          Require(name, "before the ring wraps",
+                  probe(lost) == (host_mapped ? Outcome::Served : Outcome::NoBuffer) &&
+                      cache.HasGpuDirtyBytes(lost, 4),
+                  "a completed write was not served before the ring wrapped, or the probe "
+                  "published");
+          bool ring_lost = false;
+          for (u32 i = 0; i < 8192 && !ring_lost; i++) {
+            (void)cache.ObtainBuffer(scratch, sizeof(u32), true, false);
+            ring_lost = probe(lost) == Outcome::RingLost;
+          }
+          Require(name, "ring wrapped in an open tick", ring_lost || !host_mapped,
+                  "writes that left the ring in an open tick did not refuse the exact read");
+          const auto open = scheduler.CurrentTick();
+          const auto ring_before = counts();
+          Require(name, "ring-lost value", walk("ring-lost walk", lost) == lost_value,
+                  "the walk after the ring wrapped read another value than the GPU wrote");
+          const auto ring_after = counts();
+          Require(name, "ring-lost fallback",
+                  scheduler.CurrentTick() > open && ring_after.dirty > ring_before.dirty &&
+                      ring_after.served == ring_before.served &&
+                      ring_after.fallbacks - ring_before.fallbacks ==
+                          (exact ? ring_after.dirty - ring_before.dirty : 0) &&
+                      backing(lost) == lost_value,
+                  "the exact read served a DWORD while a write that left the ring was in "
+                  "flight, or the download did not run");
+          scheduler.Finish();
+        }
+
+        // Stage 5: what a served read leaves behind, around a walk without a dispatch. While
+        // other GPU-written bytes remain in its tracker page, the page keeps its protection and
+        // is not queued for the BDA sync; the last GPU-written bytes of a page release it, as a
+        // download does.
+        {
+          const auto first = base + next_stage++ * stage_size;
+          const auto table = first + 0x100;
+          const auto neighbour = first + 0x400;
+          const auto alone = first + page + 0x100;
+          const u32 value = 0x57a7e000u + seed;
+          const u32 last = 0x1a570000u + seed;
+          gpu_fill(table, 4, value);
+          gpu_fill(alone, 4, last);
+          scheduler.Finish();
+          gpu_fill(neighbour, 0x100, 0x59590000u + seed);
+          const auto open = scheduler.CurrentTick();
+          const auto guarded = protection(table);
+          const bool queued = Access::BdaSyncQueued(cache, table, 4);
+          const auto before = counts();
+          const auto walked = walk("state walk", table);
+          const auto after = counts();
+          Require(name, "value of a walk beside a write in flight", walked == value,
+                  "the walk read " + Hex(walked) + ", the GPU wrote " + Hex(value));
+          if (served && !downloads) {
+            Require(name, "state after a served read",
+                    scheduler.CurrentTick() == open && !cache.HasGpuDirtyBytes(table, 4) &&
+                        backing(table) == value && cache.HasGpuDirtyBytes(neighbour, 0x100) &&
+                        cache.IsRegionGpuModified(table, 4) && guarded == PAGE_NOACCESS &&
+                        protection(table) == PAGE_NOACCESS &&
+                        Access::BdaSyncQueued(cache, table, 4) == queued &&
+                        after.dirty == before.dirty + 1 && after.served == before.served + 1 &&
+                        after.fallbacks == before.fallbacks,
+                    "a served read submitted, left its DWORD GPU-written, published the "
+                    "neighbour, changed the page's protection or queued it for the BDA sync");
+          } else {
+            Require(name, "state after the download",
+                    scheduler.CurrentTick() > open && !cache.HasGpuDirtyBytes(table, 4) &&
+                        !cache.HasGpuDirtyBytes(neighbour, 0x100) && backing(table) == value,
+                    "the waiting path did not submit and publish its window");
+          }
+          Require(name, "page held by one GPU-written DWORD",
+                  cache.HasGpuDirtyBytes(alone, 4) && cache.IsRegionGpuModified(alone, 4) &&
+                      protection(alone) == PAGE_NOACCESS,
+                  "the fixture's lone GPU-written DWORD does not hold its page");
+          const auto alone_before = counts();
+          const auto lone = walk("last DWORD walk", alone);
+          const auto alone_after = counts();
+          Require(name, "page released with its last GPU-written bytes",
+                  lone == last && !cache.HasGpuDirtyBytes(alone, 4) &&
+                      !cache.IsRegionGpuModified(alone, 4) && backing(alone) == last &&
+                      protection(alone) != PAGE_NOACCESS &&
+                      alone_after.served - alone_before.served == (served ? 1u : 0u),
+                  "the walk read " + Hex(lone) + " for " + Hex(last) +
+                      ", or the page stayed GPU-modified without GPU-written bytes");
+          scheduler.Finish();
+        }
+
+        // Stage 6: a DWORD without GPU-written bytes on a GPU-written page that AbSwitch
+        // SRT_READ_BACKING does not serve (here the bit is off; in a run, an image publication
+        // is pending somewhere). The fix reads the backing; the fault path downloads the window.
+        {
+          const auto first = base + next_stage++ * stage_size;
+          const auto clean = first + 0x100;
+          const auto neighbour = first + 0x400;
+          gpu_fill(neighbour, 0x100, 0x5b5b0000u + seed);
+          const auto open = scheduler.CurrentTick();
+          const auto read_backing = Common::AbSwitch::Bit(Common::AbSwitch::SRT_READ_BACKING);
+          Common::AbSwitch::g_mask.fetch_and(~read_backing, std::memory_order_relaxed);
+          const auto before = counts();
+          const auto walked = walk("clean walk", clean);
+          const auto after = counts();
+          Common::AbSwitch::g_mask.fetch_or(read_backing, std::memory_order_relaxed);
+          Require(name, "value of a DWORD without GPU-written bytes", walked == sentinel,
+                  "the walk read " + Hex(walked) + ", the backing holds " + Hex(sentinel));
+          if (exact && !downloads) {
+            Require(name, "clean DWORD from the backing",
+                    scheduler.CurrentTick() == open && cache.HasGpuDirtyBytes(neighbour, 0x100) &&
+                        after.dirty == before.dirty + 1 && after.served == before.served + 1 &&
+                        after.backing == before.backing + 1 && after.waited == before.waited &&
+                        after.fallbacks == before.fallbacks,
+                    "a DWORD without GPU-written bytes made the fix submit or download its "
+                    "window, or was not counted as served from the backing");
+          } else {
+            Require(name, "clean DWORD through the download",
+                    scheduler.CurrentTick() > open && !cache.HasGpuDirtyBytes(neighbour, 0x100) &&
+                        after.served - before.served == (exact ? 1u : 0u) &&
+                        after.backing - before.backing == (exact ? 1u : 0u),
+                    "the waiting path did not submit and publish the window of a DWORD "
+                    "without GPU-written bytes");
+          }
+          scheduler.Finish();
+        }
+
+        // Stage 7: the table word's buffer is joined into a wider one between its write and the
+        // walk. The join's copy is a recorded write over the old buffer's range in the open
+        // tick, and the old buffer is deleted: the exact read finds the new owner, waits for the
+        // copy and reads the new buffer.
+        {
+          const auto first = base + allocation_size / 2 + join_stage * stage_size;
+          join_stage += 2; // A free stage in between: the created buffers never touch.
+          const auto table = first + 0x100;
+          const auto output = first + 3 * page;
+          const u32 count = 9 + seed;
+          cache.FillBuffer(output, 16u * sizeof(u32), sentinel, false);
+          write_count(table, count);
+          scheduler.Finish();
+          const auto narrow = Access::PageOwner(cache, table);
+          (void)cache.ObtainBuffer(first + 0x200, page, false, false);
+          const auto joined = Access::PageOwner(cache, table);
+          const bool joined_mapped = joined && !cache.GetBuffer(joined).Mapped().empty();
+          const auto open = scheduler.CurrentTick();
+          Require(name, "join between the write and the walk",
+                  narrow && joined && joined != narrow &&
+                      cache.GetBuffer(joined).IsInBounds(first, 2 * page) &&
+                      cache.HasGpuDirtyBytes(table, 4) && backing(table) == sentinel &&
+                      probe(table) == (joined_mapped ? Outcome::InFlight : Outcome::NoBuffer),
+                  "the wider binding did not join the table word's buffer, or the join's copy "
+                  "is not a write in flight over the table word");
+          const auto before = counts();
+          consume(table, output);
+          const auto after = counts();
+          Require(name, "wait for the join's copy",
+                  scheduler.CurrentTick() > open && after.dirty > before.dirty &&
+                      !cache.HasGpuDirtyBytes(table, 4) && backing(table) == count &&
+                      (exact && joined_mapped
+                           ? after.served > before.served &&
+                                 after.waited == before.waited + 1 &&
+                                 after.fallbacks == before.fallbacks
+                           : after.served == before.served),
+                  "the join's copy was not submitted and waited for, or the table word was "
+                  "not published from the new buffer");
+          check_output("result after a join", output, count);
+        }
+      };
+
+      if (!detect) {
+        if (mode == Mode::Ab) {
+          using namespace Common::AbSwitch;
+          // The carrier bit clear and set in one process; then set while bit 57 is clear, where
+          // the carrier is live (it selects the 16 KiB window) and the fix has to stay off. A
+          // refused `ab` (carrier live at startup, or shared with KYTY_WALKER_PREFETCH=ab) is off
+          // in every round.
+          round(false, true, 0);
+          g_mask.fetch_or(Bit(DOWNLOAD_WINDOW_16K), std::memory_order_relaxed);
+          round(!refused, refused, 1);
+          g_mask.fetch_and(~Bit(DOWNLOAD_WINDOW_4K), std::memory_order_relaxed);
+          round(false, true, 2);
+          g_mask.fetch_or(Bit(DOWNLOAD_WINDOW_4K), std::memory_order_relaxed);
+          g_mask.fetch_and(~Bit(DOWNLOAD_WINDOW_16K), std::memory_order_relaxed);
+          round(false, true, 3);
+        } else {
+          round(mode != Mode::Off, mode != Mode::On, 0);
+          round(mode != Mode::Off, mode != Mode::On, 1);
+        }
+      } else {
+        // A GPU write of the table word that the ring does not hold (what a store through an
+        // address the cache never saw would be), recorded behind the completed write and in
+        // front of a neighbour in flight. The exact read returns the completed write's DWORD;
+        // the download waits for the neighbour's tick and sees the unrecorded one. Verify exits.
+        const auto first = base + next_stage++ * stage_size;
+        const auto table = first + 0x100;
+        const auto neighbour = first + 0x400;
+        gpu_fill(table, 4, 0x0000000du);
+        scheduler.Finish();
+        auto &buffer = cache.GetBuffer(cache.FindBuffer(table, 4));
+        buffer.Fill(buffer.Offset(table), 4, 0x0badf00du);
+        gpu_fill(neighbour, 0x100, 0x55550000u);
+        u32 word = 0;
+        Require(name, "unrecorded write behind a completed one",
+                !host_mapped || (probe(table, &word) == Outcome::Served && word == 0x0000000du),
+                "the scenario did not arise");
+        std::fflush(stdout);
+        const auto walked = walk("walk over an unrecorded write", table);
+        Require(name, "verify detects an unrecorded write",
+                (mode != Mode::Verify && mode != Mode::Inject) || !host_mapped,
+                "KYTY_SRT_WAIT_FIX=verify did not exit on a difference (walk read " +
+                    Hex(walked) + ")");
+        std::printf("srt-wait-fix: detect stage walked %s without verify\n", Hex(walked).c_str());
+      }
+      context.UnmapMemory(base, allocation_size);
+      scheduler.Finish();
+    });
+    Common::DebugCounters::SetEnabled(counters_were_on);
+    LibKernel::Memory::InstallGpuResources(nullptr);
+    context.ShutdownGpu();
+    Require(name, "unmap", LibKernel::Memory::KernelMunmap(base, allocation_size) == 0,
+            "guest unmap failed");
+    Require(name, "release",
+            LibKernel::Memory::KernelReleaseDirectMemory(direct_offset, allocation_size) == 0,
+            "guest allocation release failed");
+    if (!host_mapped) {
+      std::printf("srt-wait-fix: guest buffers are not host-mapped on this device; only the "
+                  "fallback was checked\n");
+    }
+    std::printf("srt-wait-fix: mode %s (parsed as %.*s)%s\n",
+                mode_text != nullptr ? mode_text : "unset", static_cast<int>(state.size()),
+                state.data(), detect ? " (detect stage)" : "");
+    std::printf("[gpu]     %-32s ok\n", name);
+  }
+
+  // KYTY_WALKER_BATCH on the real page table (integrated build 11). A plan of scalar reads at
+  // constant offsets of a user-data base pair, the reads the switch moves into tables, is walked
+  // over clean pages, over a page that holds GPU-written bytes (the routine's read helper with
+  // AbSwitch SRT_LOAD_CHECK, the fault completed by the production handler without it) and with
+  // a base above the 48-bit address space. Whatever the switch says the walks give the same
+  // values; with =verify every walk is compared with the reference walker inside the emulator.
+  // The case counts no guest reads, so it runs under the verify mode (the read-counting cases of
+  // the suite do not).
+  void CheckWalkerBatch() {
+    constexpr const char *name = "WalkerBatch";
+    constexpr uintptr_t base = 0x0000000207000000ull;
+    constexpr uint64_t page = BufferCache::CACHING_PAGESIZE;
+    constexpr uint64_t stage_size = 4 * page;
+    constexpr uint64_t allocation_size = 64 * stage_size;
+    namespace IR = ShaderRecompiler::IR;
+    // Flat slot i is the DWORD at offsets[i] of the base; slot 7 is the first read again.
+    constexpr std::array<u32, 7> offsets{0x10u,
+                                         0x14u,
+                                         static_cast<u32>(stage_size + 0x20u),
+                                         0x18u,
+                                         static_cast<u32>(2 * stage_size + 0x100u),
+                                         static_cast<u32>(3 * stage_size + 0x8u),
+                                         static_cast<u32>(2 * stage_size + 0x104u)};
+    constexpr uint64_t table = base + 2 * stage_size + 0x100;
+    constexpr uint64_t neighbour = base + 2 * stage_size + 0x400;
+    constexpr u32 gpu_value = 0x6a770b11u;
+    const auto pattern = [](uint64_t address) {
+      return 0xc0de0000u + static_cast<u32>((address - base) >> 2u);
+    };
+    const auto make_program = [&] {
+      using namespace IR;
+      Program program;
+      program.stage = ShaderType::Compute;
+      program.srt_plan_complete = true;
+      program.resource_tracking_complete = true;
+      auto &block = AddValueBlock(program);
+      MemoryInfo memory;
+      memory.kind = ResourceKind::ScalarAddress;
+      memory.planning_only = true;
+      program.memory_info.push_back(memory);
+      auto &low = block.AppendNewInst(ValueOpcode::GetUserData, {Value(static_cast<ScalarReg>(0))});
+      auto &high =
+          block.AppendNewInst(ValueOpcode::GetUserData, {Value(static_cast<ScalarReg>(1))});
+      std::vector<Value> reads;
+      for (const auto offset : offsets) {
+        auto &handle =
+            block.AppendNewInst(ValueOpcode::GetAddressResource, {Value(&low), Value(&high)});
+        auto &raw = block.AppendNewInst(ValueOpcode::LoadAddressU32,
+                                        {Value(&handle), Value(offset), Value(0u), Value(true)});
+        raw.SetFlags(MemoryFlags{.index = 0, .pc = 0x40});
+        reads.push_back(Value(&raw));
+        program.srt_reads.push_back({reads.back(), static_cast<uint32_t>(reads.size() - 1u)});
+      }
+      program.srt_reads.push_back({reads.front(), static_cast<uint32_t>(reads.size())});
+      auto &srt = block.AppendNewInst(ValueOpcode::GetSrtResource);
+      auto &flat = block.AppendNewInst(ValueOpcode::ReadConst, {Value(&srt), Value(0u)});
+      DescriptorSource source;
+      source.dwords[0] = Value(&flat);
+      source.dwords[1] = Value(0u);
+      source.dword_count = 2;
+      program.descriptor_sources.push_back(source);
+      return program;
+    };
+
+    EnsureRuntimeContext();
+    int64_t direct_offset = -1;
+    Require(name, "direct allocation",
+            LibKernel::Memory::KernelAllocateDirectMemory(
+                0, LibKernel::Memory::KernelGetDirectMemorySize(), allocation_size, stage_size,
+                0, &direct_offset) == 0,
+            "guest allocation failed");
+    void *mapped = reinterpret_cast<void *>(base);
+    Require(name, "direct mapping",
+            LibKernel::Memory::KernelMapDirectMemory(&mapped, allocation_size, 0x3, 0x10,
+                                                     direct_offset, stage_size) == 0 &&
+                mapped == reinterpret_cast<void *>(base),
+            "guest mapping failed");
+    for (uint64_t address = base; address < base + 4 * stage_size; address += 4) {
+      *reinterpret_cast<u32 *>(address) = pattern(address);
+    }
+
+    RenderContext context(m_runtime_context);
+    context.InitializeGpu(nullptr);
+    LibKernel::Memory::InstallGpuResources(&context);
+    const auto before = IR::SrtWalkerBatchStats();
+    const auto plan = IR::ExtractResourcePlan(make_program());
+    const auto compiled = IR::SrtWalkerBatchStats();
+    const bool tables = compiled.walkers != before.walkers;
+    const char *const mode_text = std::getenv("KYTY_WALKER_BATCH");
+    const std::string_view mode = mode_text != nullptr ? mode_text : "";
+    // The walk runs the variant with tables: always with 1 and verify, with ab while the carrier
+    // bit is set (bit 57 keeps the carrier's own reader off).
+    const bool running = tables && (mode != "ab" || (Common::AbSwitch::Enabled(56) &&
+                                                     Common::AbSwitch::Enabled(57)));
+    const bool load_check = Common::AbSwitch::Enabled(Common::AbSwitch::SRT_LOAD_CHECK);
+    // Every walk is verified (SrtWalker.cpp, VerifyWalkerEnabled): the reference walker runs
+    // beside the routine's.
+    const auto starts_with_1 = [](const char *value) { return value != nullptr && *value == '1'; };
+    const bool verifying = mode == "verify" || starts_with_1(std::getenv("KYTY_VERIFY_WALKER")) ||
+                           std::string_view(std::getenv("KYTY_WALKER_PREFETCH") != nullptr
+                                                ? std::getenv("KYTY_WALKER_PREFETCH")
+                                                : "") == "verify";
+    Require(name, "table reads",
+            !tables || (compiled.table_reads - before.table_reads == offsets.size() &&
+                        compiled.code_reads - before.code_reads == 1 &&
+                        compiled.runs - before.runs >= 1),
+            "the seven base reads are not table reads, or the repeated reference is not code: "
+            "table_reads=" + std::to_string(compiled.table_reads - before.table_reads) +
+                " code_reads=" + std::to_string(compiled.code_reads - before.code_reads) +
+                " runs=" + std::to_string(compiled.runs - before.runs));
+
+    std::array<IR::SrtWalkerBatchTotals, 5> ran{};
+    std::array<u32, 4> words{};
+    bool host_mapped = false;
+    context.GetGpu().SendCommandSync([&] {
+      CommandProcessor processor(context, 0);
+      processor.BufferInit();
+      auto &scheduler = context.GetCommandScheduler();
+      auto &cache = context.GetBufferCache();
+      context.MapMemory(base, allocation_size);
+      BufferCacheTestAccess::SetStageLargeInvalidations(cache, false);
+      host_mapped =
+          !cache.GetBuffer(cache.FindBuffer(base, allocation_size / 2)).Mapped().empty();
+      const auto gpu_fill = [&](uint64_t address, uint64_t size, u32 value) {
+        const auto bound = cache.ObtainBuffer(address, size, true, false);
+        Require(name, "written binding", bound.first != nullptr, "written binding failed");
+        cache.FillBuffer(address, size, value, false);
+      };
+      const std::array<u32, 2> user_data{static_cast<u32>(base), static_cast<u32>(base >> 32u)};
+      // One walk; returns what it read for the table word. Every other slot is CPU-written
+      // memory and must be exact.
+      const auto walk = [&](const char *stage) {
+        IR::ResourceSnapshot snapshot;
+        IR::ResourceSpecialization specialization;
+        Require(name, stage,
+                IR::MaterializeResources(plan, {.user_data = user_data}, snapshot,
+                                         specialization) &&
+                    snapshot.flattened_srt.size() == offsets.size() + 1u,
+                "the walk failed");
+        u32 word = 0;
+        for (size_t slot = 0; slot <= offsets.size(); slot++) {
+          const auto address = base + offsets[slot == offsets.size() ? 0 : slot];
+          if (address == table) {
+            word = snapshot.flattened_srt[slot];
+            continue;
+          }
+          Require(name, stage, snapshot.flattened_srt[slot] == pattern(address),
+                  "slot " + std::to_string(slot) + " expected " + Hex(pattern(address)) +
+                      ", got " + Hex(snapshot.flattened_srt[slot]));
+        }
+        return word;
+      };
+      ran[0] = IR::SrtWalkerBatchStats();
+      words[0] = walk("clean pages");
+      words[1] = walk("clean pages again");
+      ran[1] = IR::SrtWalkerBatchStats();
+      // The table word GPU-written and published in flight, a neighbour of its page written
+      // after it: the page faults on reads until its last GPU-written bytes are published.
+      gpu_fill(table, 4, gpu_value);
+      scheduler.Finish();
+      gpu_fill(neighbour, 0x100, 0x59590b11u);
+      Require(name, "GPU-written table word", cache.HasGpuDirtyBytes(table, 4),
+              "the fill did not leave the table word GPU-written");
+      words[2] = walk("GPU-written page");
+      ran[2] = IR::SrtWalkerBatchStats();
+      words[3] = walk("GPU-written page again");
+      ran[3] = IR::SrtWalkerBatchStats();
+      // A base whose top crosses bit 48: the first value has no result and the walk fails.
+      const std::array<u32, 2> top{0xfffffff0u, 0xffffu};
+      std::vector<uint32_t> flat;
+      Require(name, "address above 48 bits",
+              !IR::WalkSrt(plan, IR::SrtRuntime{.user_data = top}, flat, nullptr),
+              "a read above the 48-bit address space did not fail the walk");
+      ran[4] = IR::SrtWalkerBatchStats();
+      context.UnmapMemory(base, allocation_size);
+      scheduler.Finish();
+    });
+    LibKernel::Memory::InstallGpuResources(nullptr);
+    context.ShutdownGpu();
+    Require(name, "unmap", LibKernel::Memory::KernelMunmap(base, allocation_size) == 0,
+            "guest unmap failed");
+    Require(name, "release",
+            LibKernel::Memory::KernelReleaseDirectMemory(direct_offset, allocation_size) == 0,
+            "guest allocation release failed");
+
+    const auto delta = [&](size_t from, size_t to) {
+      return "evaluated=" + std::to_string(ran[to].evaluated - ran[from].evaluated) +
+             " page_misses=" + std::to_string(ran[to].page_misses - ran[from].page_misses) +
+             " helper_reads=" + std::to_string(ran[to].helper_reads - ran[from].helper_reads) +
+             " unknown=" + std::to_string(ran[to].unknown - ran[from].unknown);
+    };
+    std::printf("walker-batch-case: mode=%s tables=%d running=%d verifying=%d load_check=%d "
+                "host_mapped=%d\n",
+                mode_text != nullptr ? mode_text : "unset", tables ? 1 : 0, running ? 1 : 0,
+                verifying ? 1 : 0, load_check ? 1 : 0, host_mapped ? 1 : 0);
+    std::printf("walker-batch-case: two clean walks      %s\n", delta(0, 1).c_str());
+    std::printf("walker-batch-case: GPU-written page     %s\n", delta(1, 2).c_str());
+    std::printf("walker-batch-case: GPU-written again    %s\n", delta(2, 3).c_str());
+    std::printf("walker-batch-case: above 48 bits        %s\n", delta(3, 4).c_str());
+    std::printf("walker-batch-case: table word read as %s %s (clean), %s %s (GPU wrote %s)\n",
+                Hex(words[0]).c_str(), Hex(words[1]).c_str(), Hex(words[2]).c_str(),
+                Hex(words[3]).c_str(), Hex(gpu_value).c_str());
+    std::fflush(stdout);
+    // The clean walks read the CPU's word. What a walk reads of a GPU-written word is the base's
+    // rule (the GPU's value through the read helper or the fault route; a run without them reads
+    // the backing): the switch must not change it, which the verify mode checks walk by walk and
+    // the printed line shows from case to case. With the load check the read helper gives the
+    // GPU's value.
+    Require(name, "table word of the clean walks",
+            words[0] == pattern(table) && words[1] == pattern(table),
+            "a clean walk read " + Hex(words[0]) + " / " + Hex(words[1]));
+    Require(name, "table word of the GPU-written page",
+            (words[2] == gpu_value || (!load_check && words[2] == pattern(table))) &&
+                (words[3] == gpu_value || (!load_check && words[3] == pattern(table))),
+            "the walks read " + Hex(words[2]) + " / " + Hex(words[3]) + ", the GPU wrote " +
+                Hex(gpu_value));
+    if (!running) {
+      Require(name, "the routine does not run",
+              ran[4].page_misses == ran[0].page_misses && ran[4].unknown == ran[0].unknown &&
+                  ran[4].helper_reads == ran[0].helper_reads &&
+                  ran[4].evaluated == ran[0].evaluated,
+              "the table routine ran although the walks do not use it");
+    } else {
+      // The seven reads change page six times per walk (the cached page starts empty; a page
+      // the lookup does not know is not cached, which makes it seven); with verify the routine's
+      // walk is one of two per walk, so the counts are the same.
+      const auto clean_misses = ran[1].page_misses - ran[0].page_misses;
+      Require(name, "page misses of the clean walks",
+              clean_misses >= 12 && clean_misses <= 14 &&
+                  ran[1].helper_reads == ran[0].helper_reads && ran[1].unknown == ran[0].unknown,
+              delta(0, 1));
+      // The first walk over the GPU-written page: with the load check both reads of that page
+      // go through the read helper (under verify the reference walker may have read first and
+      // published the page, so only the plain modes must show it); without the check the loads
+      // fault and the handler completes them.
+      Require(name, "the read helper on the GPU-written page",
+              load_check ? (verifying || ran[2].helper_reads - ran[1].helper_reads >= 1)
+                         : ran[2].helper_reads == ran[1].helper_reads,
+              delta(1, 2));
+      // (Under verify the reference walker fails the walk as well; the routine's count is then
+      // at most one.)
+      const auto unknown = ran[4].unknown - ran[3].unknown;
+      Require(name, "the 48-bit test",
+              (verifying ? unknown <= 1 : unknown == 1) &&
+                  ran[4].page_misses - ran[3].page_misses == unknown,
+              delta(3, 4));
+    }
+    std::printf("[gpu]     %-32s ok\n", name);
+  }
+
+  // KYTY_GUEST_READ_EXACT (2026-12-24): the exact read of a GPU-written page, through the
+  // production fault route. The loads below are real instructions of this thread (a guest
+  // thread's part) or of the GPU thread on protected guest memory; the installed handler decodes
+  // them, asks the GPU thread for exactly their bytes and completes them in the saved context,
+  // or falls through to the ordinary read. CTest runs the case once per value of the switch:
+  // unset (no read is attempted exactly), 1, verify and ab (off until AbSwitch bit 35 is set).
+  // `verify_fault`: the verify mode's comparison must end the process (its own CTest entry).
+  // verify_fault: 0 the stages; 1 the verify mode must notice a wrong exact byte of a load;
+  // 2 the same for a store.
+  void CheckGuestReadExact(int verify_fault) {
+    constexpr const char *name = "GuestReadExact";
+#if KYTY_PLATFORM != KYTY_PLATFORM_WINDOWS
+    (void)verify_fault;
+    std::printf("[gpu]     %-32s skipped (the saved context of this host is not supported)\n",
+                name);
+#else
+    namespace Exact = LibKernel::Memory::GuestReadExact;
+    using Access = BufferCacheTestAccess;
+    using Result = BufferCache::ExactRead;
+    // The read in place over a 4 KiB window with a tick per written range, as the UFC defaults
+    // have it; bit 35 is the carrier of KYTY_GUEST_READ_EXACT=ab and starts clear.
+    const struct ExactPolicy {
+      uint64_t previous = Common::AbSwitch::Mask();
+      ExactPolicy() {
+        using namespace Common::AbSwitch;
+        g_mask.store((previous | Bit(RANGE_WRITE_TICKS) | Bit(DOWNLOAD_WINDOW_4K) |
+                      Bit(DIRECT_READBACK)) &
+                         ~(Bit(READBACK_COPY_WHEN_FLUSHING) | Bit(RECORD_BINDINGS_PAYLOAD) |
+                           Bit(DROP_SELECTED_STORES)),
+                     std::memory_order_relaxed);
+      }
+      ~ExactPolicy() { Common::AbSwitch::g_mask.store(previous, std::memory_order_relaxed); }
+    } exact_policy;
+    constexpr uint64_t page = BufferCache::CACHING_PAGESIZE;
+    constexpr uint64_t pages = 64;
+    constexpr uint64_t window = 4096;
+    const auto mode = Exact::g_mode.load(std::memory_order_relaxed);
+    const bool verify = mode == Exact::Mode::Verify;
+    Require(name, "parser",
+            Exact::ParseMode(nullptr) == Exact::Mode::Off &&
+                Exact::ParseMode("") == Exact::Mode::Off &&
+                Exact::ParseMode("0") == Exact::Mode::Off &&
+                Exact::ParseMode("1") == Exact::Mode::On &&
+                Exact::ParseMode("verify") == Exact::Mode::Verify &&
+                Exact::ParseMode("ab") == Exact::Mode::Ab,
+            "a value of KYTY_GUEST_READ_EXACT is parsed as another mode");
+    Require(name, "verify entry", verify_fault == 0 || verify,
+            "the verify-fault entry needs KYTY_GUEST_READ_EXACT=verify");
+
+    // The loads, as machine code: the instruction under test and a return.
+    auto *code = static_cast<uint8_t *>(
+        VirtualAlloc(nullptr, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE));
+    Require(name, "code page", code != nullptr, "no executable page");
+    size_t code_used = 0;
+    const auto emit = [&](std::initializer_list<uint8_t> bytes) {
+      auto *at = code + code_used;
+      std::copy(bytes.begin(), bytes.end(), at);
+      code_used += (bytes.size() + 15) & ~size_t{15};
+      return at;
+    };
+    using Load32 = uint32_t (*)(uint64_t);
+    using Load64 = uint64_t (*)(uint64_t);
+    using LoadVector = void (*)(uint64_t, uint8_t *);
+    // mov eax,[rcx]; ret
+    const auto load32 = reinterpret_cast<Load32>(emit({0x8b, 0x01, 0xc3}));
+    // mov rax,[rcx]; ret
+    const auto load64 = reinterpret_cast<Load64>(emit({0x48, 0x8b, 0x01, 0xc3}));
+    // movzx eax,byte [rcx+3]; ret
+    const auto load8 = reinterpret_cast<Load32>(emit({0x0f, 0xb6, 0x41, 0x03, 0xc3}));
+    // vmovdqu xmm0,[rcx]; vmovdqu [rdx],xmm0; ret
+    const auto load_xmm = reinterpret_cast<LoadVector>(
+        emit({0xc5, 0xfa, 0x6f, 0x01, 0xc5, 0xfa, 0x7f, 0x02, 0xc3}));
+    // cmp dword [rcx],0; setne al; movzx eax,al; ret (the poll of the evidence table)
+    const auto compare32 = reinterpret_cast<Load32>(
+        emit({0x83, 0x39, 0x00, 0x0f, 0x95, 0xc0, 0x0f, 0xb6, 0xc0, 0xc3}));
+    // cmp [rcx],edx; sete al; movzx eax,al; ret
+    using Compare = uint32_t (*)(uint64_t, uint32_t);
+    const auto equal32 =
+        reinterpret_cast<Compare>(emit({0x39, 0x11, 0x0f, 0x94, 0xc0, 0x0f, 0xb6, 0xc0, 0xc3}));
+    // test [rcx],edx; setz al; movzx eax,al; ret
+    const auto disjoint32 =
+        reinterpret_cast<Compare>(emit({0x85, 0x11, 0x0f, 0x94, 0xc0, 0x0f, 0xb6, 0xc0, 0xc3}));
+    // xor eax,eax; add eax,[rcx]; ret (reads memory, but is neither a load nor a compare)
+    const auto sum32 = reinterpret_cast<Load32>(emit({0x31, 0xc0, 0x03, 0x01, 0xc3}));
+    // The stores. mov [rcx],edx; ret
+    using Store32 = void (*)(uint64_t, uint32_t);
+    using Store64 = void (*)(uint64_t, uint64_t);
+    using StoreImmediate = void (*)(uint64_t);
+    using StoreVector = void (*)(uint64_t, const uint8_t *);
+    const auto store32 = reinterpret_cast<Store32>(emit({0x89, 0x11, 0xc3}));
+    // mov [rcx],rdx; ret
+    const auto store64 = reinterpret_cast<Store64>(emit({0x48, 0x89, 0x11, 0xc3}));
+    // mov dword [rcx],12345678h; ret
+    const auto store_immediate =
+        reinterpret_cast<StoreImmediate>(emit({0xc7, 0x01, 0x78, 0x56, 0x34, 0x12, 0xc3}));
+    // vmovdqu xmm0,[rdx]; vmovdqu [rcx],xmm0; ret
+    const auto store_xmm = reinterpret_cast<StoreVector>(
+        emit({0xc5, 0xfa, 0x6f, 0x02, 0xc5, 0xfa, 0x7f, 0x01, 0xc3}));
+    // add [rcx],edx; ret (writes memory, but reads it too: not a store)
+    const auto add32 = reinterpret_cast<Store32>(emit({0x01, 0x11, 0xc3}));
+    FlushInstructionCache(GetCurrentProcess(), code, 4096);
+
+    EnsureRuntimeContext();
+    int64_t direct = -1;
+    void *mapped = nullptr;
+    Require(name, "allocation",
+            LibKernel::Memory::KernelAllocateDirectMemory(
+                0, LibKernel::Memory::KernelGetDirectMemorySize(), pages * page, page, 0,
+                &direct) == 0 &&
+                LibKernel::Memory::KernelMapDirectMemory(&mapped, pages * page, 0x3, 0, direct,
+                                                         page) == 0,
+            "guest allocation failed");
+    const auto base = reinterpret_cast<uint64_t>(mapped);
+    // Every guest dword holds its own value, so a read of the wrong bytes shows.
+    const auto guest = [&](uint64_t address) {
+      return 0x57a10000u + static_cast<u32>((address - base) / sizeof(u32));
+    };
+    for (uint64_t i = 0; i < pages * page / sizeof(u32); i++) {
+      static_cast<u32 *>(mapped)[i] = guest(base + i * sizeof(u32));
+    }
+    RenderContext context(m_runtime_context);
+    auto &scheduler = context.GetCommandScheduler();
+    auto &cache = context.GetBufferCache();
+    HW::Context registers{};
+    HW::UserConfig user_config{};
+    HW::Shader shaders{};
+    scheduler.Begin(registers, user_config, shaders);
+    context.InitializeGpu(nullptr);
+    context.MapMemory(base, pages * page);
+    Access::SetStageLargeInvalidations(cache, false);
+    Access::SetRegrow(cache, 0, 0, 0);
+    (void)cache.FindBuffer(base, pages * page);
+    // The production route asks the installed renderer.
+    LibKernel::Memory::InstallGpuResources(&context);
+    // The stages hold a tick open and look at it; the submit by a first serve has its own.
+    Require(name, "defaults", cache.ExactServeLimit() == 512,
+            "the default serve limit is not 512");
+    Access::SetExactFlush(cache, false);
+
+    const auto gpu_fill = [&](uint64_t address, u32 value) {
+      const auto bound = cache.ObtainBuffer(address, sizeof(u32), true, false);
+      Require(name, "written binding", bound.first != nullptr, "written binding failed");
+      cache.FillBuffer(address, sizeof(u32), value, false);
+    };
+    const auto backing = [&](uint64_t address) {
+      u32 value = 0;
+      Require(name, "backing",
+              LibKernel::Memory::TryReadBacking(address, &value, sizeof(value)),
+              "guest backing is unreadable");
+      return value;
+    };
+    using Counts = std::array<uint64_t, static_cast<size_t>(Result::Count)>;
+    const auto counts = [&] {
+      Counts all{};
+      for (size_t i = 0; i < all.size(); i++) {
+        all[i] = Access::ExactResults(cache, static_cast<Result>(i));
+      }
+      return all;
+    };
+    const auto total = [](const Counts &all) {
+      uint64_t sum = 0;
+      for (const auto value : all) {
+        sum += value;
+      }
+      return sum;
+    };
+    // Whether a read is attempted exactly at all, and whether a served one is used.
+    bool attempting = mode == Exact::Mode::On || verify;
+    const auto serving = [&] { return attempting && !verify; };
+    // What one faulting read did, by mode. `result`: what ReadExact answers when it is asked.
+    // `first`: the window of the read; `open`: the scheduler's tick before the read.
+    const auto expect = [&](const char *stage, const Counts &before, Result result,
+                            uint64_t first, uint64_t open, uint64_t verified_before) {
+      const auto after = counts();
+      const bool served = BufferCache::ExactServed(result);
+      if (!attempting) {
+        Require(name, stage, after == before,
+                "an exact read was attempted although the switch is off");
+      } else {
+        Require(name, stage,
+                after[static_cast<size_t>(result)] == before[static_cast<size_t>(result)] + 1 &&
+                    total(after) == total(before) + 1,
+                std::string("the exact read did not answer ") +
+                    BufferCache::ExactReadName(result));
+      }
+      if (serving() && served) {
+        // Served: nothing was submitted, published or unprotected.
+        Require(name, stage,
+                scheduler.CurrentTick() == open && cache.IsRegionGpuModified(first, window),
+                "a served read submitted the open tick or published its window");
+      } else {
+        Require(name, stage, !cache.IsRegionGpuModified(first, window),
+                "the ordinary read did not publish the window");
+      }
+      Require(name, stage,
+              Access::ExactVerified(cache) ==
+                  verified_before + (verify && attempting && served ? 1 : 0),
+              "the verify mode did not compare the served read with the ordinary one, or "
+              "compared without being asked");
+    };
+    // The same for one faulting store. `result`: what WriteExact answers when it is asked.
+    const auto store_counts = [&] {
+      Counts all{};
+      for (size_t i = 0; i < all.size(); i++) {
+        all[i] = Access::ExactStoreResults(cache, static_cast<Result>(i));
+      }
+      return all;
+    };
+    struct StoreState {
+      Counts counts;
+      uint64_t verified;
+      uint64_t native;
+    };
+    const auto store_state = [&] {
+      return StoreState{store_counts(), Access::ExactStoreVerified(cache),
+                        LibKernel::Memory::GpuExactNativeStoresCompared()};
+    };
+    const auto expect_store = [&](const char *stage, const StoreState &before, Result result,
+                                  uint64_t first) {
+      const auto after = store_counts();
+      const bool stored = result == Result::ServedClean;
+      if (!attempting) {
+        Require(name, stage, after == before.counts,
+                "an exact store was attempted although the switch is off");
+      } else {
+        Require(name, stage,
+                after[static_cast<size_t>(result)] ==
+                        before.counts[static_cast<size_t>(result)] + 1 &&
+                    total(after) == total(before.counts) + 1,
+                std::string("the exact store did not answer ") +
+                    BufferCache::ExactReadName(result));
+      }
+      if (serving() && stored) {
+        Require(name, stage, cache.IsRegionGpuModified(first, window),
+                "a served store published its window");
+      } else {
+        Require(name, stage, !cache.IsRegionGpuModified(first, window),
+                "the ordinary write fault did not publish the window");
+      }
+      const uint64_t compared = verify && attempting && stored ? 1 : 0;
+      Require(name, stage,
+              Access::ExactStoreVerified(cache) == before.verified + compared &&
+                  LibKernel::Memory::GpuExactNativeStoresCompared() == before.native + compared,
+              "the verify mode did not compare the store with the ordinary publication and "
+              "with its native execution, or compared without being asked");
+    };
+    uint64_t next_page = 0;
+    const auto new_window = [&] { return base + next_page++ * page; };
+
+    if (!Access::IsHostMapped(cache, base)) {
+      // ReadExact serves from the host-visible mapping only; a device without one stages its
+      // downloads, and every exact read is refused.
+      std::printf("[gpu]     %-32s skipped (cached buffers are not host-mapped)\n", name);
+    } else {
+      if (verify_fault != 0) {
+        // The comparison of the verify mode must notice a wrong exact byte and end the
+        // process: the line it prints is what CTest looks for.
+        const auto first = new_window();
+        gpu_fill(first + 0x100, 0xfa170001u);
+        Access::SetExactVerifyFault(cache, true);
+        u32 value = 0;
+        if (verify_fault == 2) {
+          store32(first + 0x800, 0xfa170002u);
+        } else {
+          value = load32(first + 0x800);
+        }
+        Fail(name, "verify difference",
+             "the verify mode did not end the process on a wrong exact byte (read " +
+                 std::to_string(value) + ")");
+      }
+      if (mode == Exact::Mode::Ab) {
+        // ab with its bit clear is off.
+        const auto first = new_window();
+        gpu_fill(first + 0x100, 0xab000001u);
+        const auto before = counts();
+        const auto open = scheduler.CurrentTick();
+        const auto verified = Access::ExactVerified(cache);
+        Require(name, "ab, bit clear: value", load32(first + 0x800) == guest(first + 0x800),
+                "a clean dword read another value");
+        expect("ab, bit clear", before, Result::ServedClean, first, open, verified);
+        Common::AbSwitch::g_mask.fetch_or(
+            Common::AbSwitch::Bit(Common::AbSwitch::DROP_SELECTED_STORES),
+            std::memory_order_relaxed);
+        attempting = true;
+      }
+
+      // R4, all ticks complete: the first read takes the ordinary path and leaves the page
+      // unprotected, so the second one does not fault at all.
+      {
+        const auto first = new_window();
+        const auto a = first + 0x100;
+        const auto c = first + 0x800;
+        gpu_fill(a, 0x11110001u);
+        scheduler.Finish();
+        Require(name, "complete: page state", cache.IsRegionGpuModified(c, 1),
+                "the written binding left its page unprotected");
+        const auto before = counts();
+        const auto open = scheduler.CurrentTick();
+        const auto verified = Access::ExactVerified(cache);
+        Require(name, "complete: first read", load32(c) == guest(c),
+                "a clean dword read another value");
+        expect("complete: first read", before, Result::WouldNotWait, first, open, verified);
+        Require(name, "complete: publication",
+                scheduler.CurrentTick() == open && backing(a) == 0x11110001u,
+                "the ordinary read of a completed window submitted, or did not publish");
+        const auto between = counts();
+        Require(name, "complete: second read",
+                load32(a) == 0x11110001u && load32(c) == guest(c) && counts() == between,
+                "the second read faulted again, or read another value");
+      }
+
+      // R4, a neighbour's tick held in flight (recorded, not submitted): clean reads are served
+      // without a wait, at most the limit; the next one falls back and publishes the window.
+      {
+        const auto first = new_window();
+        const auto a = first + 0x100;
+        constexpr uint32_t limit = 8;
+        Access::SetExactServeLimit(cache, limit);
+        gpu_fill(a, 0x22220001u);
+        const auto open = scheduler.CurrentTick();
+        for (uint32_t i = 0; i < limit; i++) {
+          const auto c = first + 0x800 + i * 8;
+          const auto before = counts();
+          const auto verified = Access::ExactVerified(cache);
+          const bool faults = cache.IsRegionGpuModified(c, 1);
+          Require(name, "held: clean value", load32(c) == guest(c),
+                  "a clean dword beside a write in flight read another value");
+          if (faults) {
+            expect("held: clean read", before, Result::ServedClean, first, open, verified);
+          } else {
+            // Off and verify: the first read published the window.
+            Require(name, "held: no fault", !serving() && counts() == before,
+                    "a served window was published before its limit");
+          }
+          if (serving()) {
+            Require(name, "held: not published", backing(a) == guest(a),
+                    "a served read published the GPU's bytes");
+          }
+        }
+        if (serving()) {
+          const auto c = first + 0xc00;
+          const auto before = counts();
+          const auto verified = Access::ExactVerified(cache);
+          Require(name, "held: read past the limit", load32(c) == guest(c),
+                  "the read past the limit read another value");
+          expect("held: read past the limit", before, Result::ServeLimit, first, open, verified);
+        }
+        Require(name, "held: publication",
+                scheduler.CurrentTick() > open && backing(a) == 0x22220001u &&
+                    load32(a) == 0x22220001u,
+                "the fallback did not submit the tick in flight and publish its bytes");
+        Access::SetExactServeLimit(cache, 512);
+        // A new write is a new tick to wait for: the window serves again.
+        gpu_fill(a, 0x22220002u);
+        const auto reopened = scheduler.CurrentTick();
+        const auto c = first + 0x900;
+        const auto before = counts();
+        const auto verified = Access::ExactVerified(cache);
+        Require(name, "held: new tick", load32(c) == guest(c), "a clean dword read another value");
+        expect("held: new tick", before, Result::ServedClean, first, reopened, verified);
+        scheduler.Finish();
+        Require(name, "held: release", load32(a) == 0x22220002u,
+                "the second write was not published");
+      }
+
+      // Dirty bytes whose own tick completed while a neighbour's is in flight: the GPU's bytes,
+      // from the mapping, and guest memory keeps its old ones until the window is published.
+      // Then the neighbour itself: genuine, the ordinary read.
+      {
+        const auto first = new_window();
+        const auto a = first + 0x100;
+        const auto b = first + 0x200;
+        gpu_fill(a, 0x33330001u);
+        scheduler.Finish();
+        gpu_fill(b, 0x33330002u);
+        const auto open = scheduler.CurrentTick();
+        auto before = counts();
+        auto verified = Access::ExactVerified(cache);
+        Require(name, "older: value", load32(a) == 0x33330001u,
+                "a read of GPU-written bytes whose write completed did not read the GPU's bytes");
+        expect("older: completed write", before, Result::ServedOlder, first, open, verified);
+        if (serving()) {
+          Require(name, "older: not published", backing(a) == guest(a) && backing(b) == guest(b),
+                  "a served read published the GPU's bytes");
+          // A partly dirty load: its clean half from guest memory, its dirty half from the GPU.
+          before = counts();
+          verified = Access::ExactVerified(cache);
+          Require(name, "older: partly dirty value",
+                  load64(a - 4) == (uint64_t{0x33330001u} << 32 | guest(a - 4)),
+                  "a partly dirty load did not join guest memory and the GPU's bytes");
+          expect("older: partly dirty", before, Result::ServedOlder, first, open, verified);
+          // One byte of the dirty dword, zero-extended.
+          before = counts();
+          Require(name, "older: byte value", load8(a) == 0x33u,
+                  "a byte load of GPU-written bytes read another value");
+          expect("older: byte", before, Result::ServedOlder, first, open, verified);
+          // The neighbour's own bytes are the ones in flight.
+          before = counts();
+          Require(name, "genuine: value", load32(b) == 0x33330002u,
+                  "the read of the bytes in flight read another value");
+          expect("genuine", before, Result::Genuine, first, open, verified);
+        }
+        Require(name, "older: publication",
+                load32(b) == 0x33330002u && scheduler.CurrentTick() > open &&
+                    backing(a) == 0x33330001u && backing(b) == 0x33330002u,
+                "the window of the read was not published in the end");
+      }
+
+      // The same with the older write submitted and possibly still running: only that tick is
+      // waited for, and the open one is not submitted. A load that reads bytes in flight
+      // besides the completed ones is genuine.
+      {
+        const auto first = new_window();
+        const auto a = first + 0x100;
+        const auto b = first + 0x104;
+        gpu_fill(a, 0x44440001u);
+        scheduler.Flush();
+        gpu_fill(b, 0x44440002u);
+        const auto open = scheduler.CurrentTick();
+        auto before = counts();
+        auto verified = Access::ExactVerified(cache);
+        Require(name, "submitted: value", load32(a) == 0x44440001u,
+                "a read of GPU-written bytes of a submitted write did not read the GPU's bytes");
+        expect("submitted: older write", before, Result::ServedOlder, first, open, verified);
+        if (serving()) {
+          before = counts();
+          Require(name, "submitted: mixed value",
+                  load64(a) == (uint64_t{0x44440002u} << 32 | 0x44440001u),
+                  "a load over completed and running bytes read another value");
+          expect("submitted: mixed load", before, Result::Genuine, first, open, verified);
+        }
+        scheduler.Finish();
+        Require(name, "submitted: release", load32(b) == 0x44440002u,
+                "the second write was not published");
+      }
+
+      // CMP and TEST with a memory operand: served like a load, and the flags are the
+      // instruction's.
+      {
+        const auto first = new_window();
+        const auto a = first + 0x100;
+        const auto c = first + 0x800;
+        gpu_fill(a, 0x5a5a0001u);
+        const auto open = scheduler.CurrentTick();
+        auto before = counts();
+        auto verified = Access::ExactVerified(cache);
+        Require(name, "compare: value", compare32(c) == 1, "the compare read another value");
+        expect("compare", before, Result::ServedClean, first, open, verified);
+        if (serving()) {
+          before = counts();
+          Require(name, "compare: flags",
+                  equal32(c, guest(c)) == 1 && equal32(c, guest(c) + 1) == 0 &&
+                      disjoint32(c, ~guest(c)) == 1 && disjoint32(c, guest(c)) == 0,
+                  "a served compare or test set other flags than the instruction");
+          Require(name, "compare: served",
+                  counts()[static_cast<size_t>(Result::ServedClean)] ==
+                      before[static_cast<size_t>(Result::ServedClean)] + 4,
+                  "the compares were not served");
+          // The GPU's bytes while their own write is in flight: genuine, the ordinary read.
+          before = counts();
+          Require(name, "compare: genuine value", equal32(a, 0x5a5a0001u) == 1,
+                  "the compare of the bytes in flight read another value");
+          expect("compare: genuine", before, Result::Genuine, first, open, verified);
+        }
+        scheduler.Finish();
+      }
+
+      // Neither a load nor a compare, a load over the end of its page and a load whose first
+      // byte lies on the page before: the unchanged path.
+      {
+        const auto first = new_window();
+        const auto a = first + 0x100;
+        gpu_fill(a, 0x55550001u);
+        auto open = scheduler.CurrentTick();
+        auto before = counts();
+        auto verified = Access::ExactVerified(cache);
+        Require(name, "not a load: value", sum32(first + 0x800) == guest(first + 0x800),
+                "the add read another value");
+        expect("not a load", before, Result::Undecodable, first, open, verified);
+
+        // The second tracker page of the caching page is written; the first one is not.
+        const auto second = new_window();
+        gpu_fill(second + window + 0x100, 0x55550002u);
+        open = scheduler.CurrentTick();
+        before = counts();
+        Require(name, "from the page before: state",
+                !cache.IsRegionGpuModified(second, window) &&
+                    cache.IsRegionGpuModified(second + window, window),
+                "the fixture's pages are not in the state the stage needs");
+        Require(name, "from the page before: value",
+                load64(second + window - 4) ==
+                    (uint64_t{guest(second + window)} << 32 | guest(second + window - 4)),
+                "a load over two pages read another value");
+        expect("from the page before", before, Result::Undecodable, second + window, open,
+               verified);
+
+        const auto third = new_window();
+        gpu_fill(third + 0x100, 0x55550003u);
+        open = scheduler.CurrentTick();
+        before = counts();
+        Require(name, "over the end: value",
+                load64(third + window - 4) ==
+                    (uint64_t{guest(third + window)} << 32 | guest(third + window - 4)),
+                "a load over the end of its page read another value");
+        expect("over the end", before, Result::Undecodable, third, open, verified);
+      }
+
+      // A vector load: sixteen clean bytes, then twelve clean ones and a completed dirty dword.
+      {
+        const auto first = new_window();
+        const auto a = first + 0x10c;
+        gpu_fill(a, 0x66660001u);
+        scheduler.Finish();
+        gpu_fill(first + 0x200, 0x66660002u);
+        const auto open = scheduler.CurrentTick();
+        std::array<u32, 4> clean{};
+        std::array<u32, 4> mixed{};
+        auto before = counts();
+        auto verified = Access::ExactVerified(cache);
+        load_xmm(first + 0x800, reinterpret_cast<uint8_t *>(clean.data()));
+        Require(name, "vector: clean value",
+                clean[0] == guest(first + 0x800) && clean[1] == guest(first + 0x804) &&
+                    clean[2] == guest(first + 0x808) && clean[3] == guest(first + 0x80c),
+                "a vector load of clean bytes read another value");
+        expect("vector: clean", before, Result::ServedClean, first, open, verified);
+        if (serving()) {
+          before = counts();
+          load_xmm(first + 0x100, reinterpret_cast<uint8_t *>(mixed.data()));
+          Require(name, "vector: partly dirty value",
+                  mixed[0] == guest(first + 0x100) && mixed[1] == guest(first + 0x104) &&
+                      mixed[2] == guest(first + 0x108) && mixed[3] == 0x66660001u,
+                  "a partly dirty vector load did not join guest memory and the GPU's bytes");
+          expect("vector: partly dirty", before, Result::ServedOlder, first, open, verified);
+        }
+        scheduler.Finish();
+      }
+
+      // The command processor's own reads. A faulting load of the GPU thread is served in place;
+      // its value-returning read (TryReadBufferBacking) is served for dirty bytes of an older
+      // write, and reads the bytes in flight the ordinary way.
+      {
+        const auto first = new_window();
+        const auto a = first + 0x100;
+        const auto b = first + 0x200;
+        const auto c = first + 0x800;
+        gpu_fill(a, 0x77770001u);
+        scheduler.Finish();
+        gpu_fill(b, 0x77770002u);
+        const auto open = scheduler.CurrentTick();
+        u32 value = 0;
+        auto before = counts();
+        auto verified = Access::ExactVerified(cache);
+        context.GetGpu().SendCommandSync([&] { value = load32(c); });
+        Require(name, "own fault: value", value == guest(c),
+                "the GPU thread's own load of clean bytes read another value");
+        expect("own fault", before, Result::ServedClean, first, open, verified);
+        if (serving()) {
+          bool read = false;
+          before = counts();
+          context.GetGpu().SendCommandSync(
+              [&] { read = LibKernel::Memory::TryReadBufferBacking(a, &value, sizeof(value)); });
+          Require(name, "own read: value", read && value == 0x77770001u,
+                  "the command processor's read of completed GPU bytes read another value");
+          expect("own read: older", before, Result::ServedOlder, first, open, verified);
+          before = counts();
+          context.GetGpu().SendCommandSync(
+              [&] { read = LibKernel::Memory::TryReadBufferBacking(b, &value, sizeof(value)); });
+          Require(name, "own read: genuine value", read && value == 0x77770002u,
+                  "the command processor's read of the bytes in flight read another value");
+          expect("own read: genuine", before, Result::Genuine, first, open, verified);
+        }
+        scheduler.Finish();
+        Require(name, "own: release", load32(b) == 0x77770002u,
+                "the second write was not published");
+      }
+
+      // A publication over the window that is still queued (an image write-back is one): the
+      // exact read does not answer, and the ordinary read waits for it.
+      {
+        const auto first = new_window();
+        gpu_fill(first + 0x100, 0x88880001u);
+        const auto open = scheduler.CurrentTick();
+        bool published = false;
+        scheduler.DeferPriorityOperation([&published] { published = true; }, first, window);
+        const auto before = counts();
+        const auto verified = Access::ExactVerified(cache);
+        Require(name, "pending publication: value",
+                load32(first + 0x800) == guest(first + 0x800) && published,
+                "the read did not wait for the queued publication, or read another value");
+        expect("pending publication", before, Result::Guard, first, open, verified);
+      }
+
+      // A store beside a write in flight: guest memory and the cached buffer receive the bytes,
+      // nothing is submitted or published, and the page stays protected. The read of the GPU's
+      // bytes afterwards publishes them and leaves the stored bytes alone.
+      {
+        const auto first = new_window();
+        const auto a = first + 0x100;
+        const auto c = first + 0x800;
+        gpu_fill(a, 0xa1a10001u);
+        const auto open = scheduler.CurrentTick();
+        auto before = store_state();
+        store32(c, 0xc0de0001u);
+        Require(name, "store: value", backing(c) == 0xc0de0001u,
+                "the store did not reach guest memory");
+        expect_store("store: clean bytes", before, Result::ServedClean, first);
+        if (serving()) {
+          Require(name, "store: not published",
+                  scheduler.CurrentTick() == open && backing(a) == guest(a),
+                  "a served store submitted the open tick or published the GPU's bytes");
+          // The other forms: 64 bits, an immediate, sixteen bytes of a vector register.
+          std::array<u32, 4> vector{0xc0de0010u, 0xc0de0011u, 0xc0de0012u, 0xc0de0013u};
+          before = store_state();
+          store64(c + 8, 0xc0de0003c0de0002ull);
+          store_immediate(c + 16);
+          store_xmm(c + 32, reinterpret_cast<const uint8_t *>(vector.data()));
+          Require(name, "store: forms",
+                  backing(c + 8) == 0xc0de0002u && backing(c + 12) == 0xc0de0003u &&
+                      backing(c + 16) == 0x12345678u && backing(c + 32) == vector[0] &&
+                      backing(c + 36) == vector[1] && backing(c + 40) == vector[2] &&
+                      backing(c + 44) == vector[3] && backing(c + 4) == guest(c + 4) &&
+                      backing(c + 20) == guest(c + 20) && backing(c + 48) == guest(c + 48),
+                  "a served store wrote other bytes than its instruction");
+          Require(name, "store: forms served",
+                  store_counts()[static_cast<size_t>(Result::ServedClean)] ==
+                          before.counts[static_cast<size_t>(Result::ServedClean)] + 3 &&
+                      cache.IsRegionGpuModified(first, window) &&
+                      scheduler.CurrentTick() == open && backing(a) == guest(a),
+                  "the stores were not served, or published their window");
+          // A load of the stored bytes is a load of clean bytes.
+          const auto loads = counts();
+          Require(name, "store: load back",
+                  load32(c) == 0xc0de0001u && load64(c + 8) == 0xc0de0003c0de0002ull &&
+                      counts()[static_cast<size_t>(Result::ServedClean)] ==
+                          loads[static_cast<size_t>(Result::ServedClean)] + 2,
+                  "a load of stored bytes read another value, or was not served");
+          // The GPU's bytes: the ordinary read waits for them and publishes exactly them.
+          Require(name, "store: publication",
+                  load32(a) == 0xa1a10001u && backing(a) == 0xa1a10001u &&
+                      !cache.IsRegionGpuModified(first, window) &&
+                      backing(c) == 0xc0de0001u && backing(c + 8) == 0xc0de0002u &&
+                      backing(c + 16) == 0x12345678u && backing(c + 44) == vector[3],
+                  "the publication of the GPU's bytes lost them or clobbered a store");
+          // The cached buffer holds the stored bytes although the page was never CPU-written.
+          scheduler.Finish();
+          u32 in_buffer[3]{};
+          Require(name, "store: buffer",
+                  !cache.IsRegionCpuModified(c, 48) &&
+                      Access::ReadMapped(cache, c, &in_buffer[0], sizeof(u32)) &&
+                      Access::ReadMapped(cache, c + 16, &in_buffer[1], sizeof(u32)) &&
+                      Access::ReadMapped(cache, c + 44, &in_buffer[2], sizeof(u32)) &&
+                      in_buffer[0] == 0xc0de0001u && in_buffer[1] == 0x12345678u &&
+                      in_buffer[2] == vector[3],
+                  "the cached buffer does not hold the stored bytes");
+        }
+        scheduler.Finish();
+      }
+
+      // A store over the GPU's bytes in flight, wholly or in part: ordered by the unchanged
+      // path, which publishes the GPU's bytes and then lets the instruction store.
+      {
+        const auto first = new_window();
+        const auto a = first + 0x100;
+        gpu_fill(a, 0xb2b20001u);
+        auto before = store_state();
+        store32(a, 0xc0de0020u);
+        Require(name, "store over GPU bytes: value",
+                backing(a) == 0xc0de0020u && load32(a) == 0xc0de0020u,
+                "the store over GPU-written bytes did not land behind the GPU's write");
+        expect_store("store over GPU bytes", before, Result::Genuine, first);
+        const auto second = new_window();
+        const auto b = second + 0x100;
+        gpu_fill(b, 0xb2b20002u);
+        before = store_state();
+        store64(b - 4, 0xc0de0022c0de0021ull);
+        Require(name, "store partly over GPU bytes: value",
+                backing(b - 4) == 0xc0de0021u && backing(b) == 0xc0de0022u,
+                "the store partly over GPU-written bytes did not land behind the GPU's write");
+        expect_store("store partly over GPU bytes", before, Result::Genuine, second);
+        scheduler.Finish();
+      }
+
+      // All ticks complete: the unchanged path, which publishes without a wait and leaves the
+      // page writable, so the second store does not fault.
+      {
+        const auto first = new_window();
+        const auto c = first + 0x800;
+        gpu_fill(first + 0x100, 0xc3c30001u);
+        scheduler.Finish();
+        const auto before = store_state();
+        store32(c, 0xc0de0030u);
+        expect_store("store: complete", before, Result::WouldNotWait, first);
+        const auto between = store_counts();
+        store32(c + 4, 0xc0de0031u);
+        Require(name, "store: complete, second",
+                backing(c) == 0xc0de0030u && backing(c + 4) == 0xc0de0031u &&
+                    backing(first + 0x100) == 0xc3c30001u && store_counts() == between,
+                "the second store faulted again, or a store or the GPU's bytes were lost");
+      }
+
+      // The serve limit counts stores too; and an instruction that reads the memory it writes
+      // is not a store.
+      {
+        const auto first = new_window();
+        const auto a = first + 0x100;
+        const auto c = first + 0x800;
+        Access::SetExactServeLimit(cache, 2);
+        gpu_fill(a, 0xd4d40001u);
+        if (serving()) {
+          auto before = store_state();
+          store32(c, 0xc0de0040u);
+          expect_store("store limit: first", before, Result::ServedClean, first);
+          before = store_state();
+          store32(c + 4, 0xc0de0041u);
+          expect_store("store limit: second", before, Result::ServedClean, first);
+          before = store_state();
+          store32(c + 8, 0xc0de0042u);
+          expect_store("store limit: third", before, Result::ServeLimit, first);
+          Require(name, "store limit: values",
+                  backing(c) == 0xc0de0040u && backing(c + 4) == 0xc0de0041u &&
+                      backing(c + 8) == 0xc0de0042u && backing(a) == 0xd4d40001u,
+                  "a store or the GPU's bytes were lost at the serve limit");
+        }
+        Access::SetExactServeLimit(cache, 512);
+        scheduler.Finish();
+        const auto second = new_window();
+        gpu_fill(second + 0x100, 0xd4d40002u);
+        // The processor may report the fault of such an instruction as a read or as a write:
+        // either way exactly one attempt is refused as undecodable and the unchanged path
+        // publishes the window.
+        const auto undecodable = static_cast<size_t>(Result::Undecodable);
+        const auto stores_before = store_counts();
+        const auto loads_before = counts();
+        add32(second + 0x800, 5);
+        Require(name, "not a store: value", backing(second + 0x800) == guest(second + 0x800) + 5,
+                "the add wrote another value");
+        const auto stores_after = store_counts();
+        const auto loads_after = counts();
+        Require(name, "not a store",
+                (stores_after[undecodable] - stores_before[undecodable]) +
+                            (loads_after[undecodable] - loads_before[undecodable]) ==
+                        (attempting ? 1u : 0u) &&
+                    total(stores_after) + total(loads_after) ==
+                        total(stores_before) + total(loads_before) + (attempting ? 1u : 0u) &&
+                    !cache.IsRegionGpuModified(second, window),
+                "an instruction that reads and writes its memory was not left to the unchanged "
+                "path");
+        scheduler.Finish();
+      }
+
+      // The first serve of a window whose tick is still open submits it, as the ordinary read
+      // would before waiting; nothing is published. Later accesses submit nothing more.
+      {
+        Access::SetExactFlush(cache, true);
+        const auto first = new_window();
+        const auto a = first + 0x100;
+        gpu_fill(a, 0xe5e50001u);
+        const auto open = scheduler.CurrentTick();
+        Require(name, "flush: value", load32(first + 0x800) == guest(first + 0x800),
+                "a clean dword read another value");
+        if (serving()) {
+          Require(name, "flush: submitted", scheduler.CurrentTick() > open,
+                  "the first serve of an open tick did not submit it");
+          const auto submitted = scheduler.CurrentTick();
+          store32(first + 0x808, 0xc0de0050u);
+          Require(name, "flush: once",
+                  scheduler.CurrentTick() == submitted && backing(first + 0x808) == 0xc0de0050u &&
+                      load32(first + 0x808) == 0xc0de0050u,
+                  "a later access submitted again, or a store was lost");
+        }
+        scheduler.Finish();
+        Require(name, "flush: release", load32(a) == 0xe5e50001u,
+                "the GPU's bytes were not published");
+        Access::SetExactFlush(cache, false);
+      }
+
+      // What one served access costs in this harness: the fault, a command of the GPU thread
+      // (idle here, so its wake-up is included) and the completion in the saved context. A
+      // diagnostic of the mechanism, not a figure of the game.
+      if (serving()) {
+        const auto first = new_window();
+        gpu_fill(first + 0x100, 0xf6f60001u);
+        constexpr uint32_t timed_loads = 256;
+        constexpr uint32_t timed_stores = 64;
+        u32 sum = 0;
+        u32 expected_sum = 0;
+        for (uint32_t i = 0; i < timed_loads; i++) {
+          expected_sum += guest(first + 0x400 + i * 4);
+        }
+        const auto begin = std::chrono::steady_clock::now();
+        for (uint32_t i = 0; i < timed_loads; i++) {
+          sum += load32(first + 0x400 + i * 4);
+        }
+        const auto middle = std::chrono::steady_clock::now();
+        for (uint32_t i = 0; i < timed_stores; i++) {
+          store32(first + 0x800 + i * 4, 0xc0de0100u + i);
+        }
+        const auto end = std::chrono::steady_clock::now();
+        Require(name, "cost: served",
+                cache.IsRegionGpuModified(first, window) && sum == expected_sum &&
+                    backing(first + 0x800 + (timed_stores - 1) * 4) ==
+                        0xc0de0100u + timed_stores - 1,
+                "the timed accesses were not served");
+        std::printf("[gpu]     %-32s cost: %u served loads %.1f us each, %u served stores %.1f us"
+                    " each (test GPU thread idle between them)\n",
+                    name, timed_loads,
+                    std::chrono::duration<double, std::micro>(middle - begin).count() / timed_loads,
+                    timed_stores,
+                    std::chrono::duration<double, std::micro>(end - middle).count() / timed_stores);
+        scheduler.Finish();
+      }
+
+      // The report: the reads and stores above by reader and by instruction, and the served
+      // windows by who published them.
+      {
+        Access::SetReadWaitStats(cache, 8);
+        const auto first = new_window();
+        gpu_fill(first + 0x100, 0x99990001u);
+        const auto open = scheduler.CurrentTick();
+        const auto before = counts();
+        const auto verified = Access::ExactVerified(cache);
+        Require(name, "report: value", load32(first + 0x800) == guest(first + 0x800),
+                "a clean dword read another value");
+        expect("report", before, Result::ServedClean, first, open, verified);
+        (void)compare32(first + 0x900);
+        (void)sum32(first + 0x904);
+        const auto second = new_window();
+        gpu_fill(second + 0x100, 0x99990002u);
+        store32(second + 0x800, 0xc0de0060u);
+        add32(second + 0x900, 1);
+        (void)load32(second + 0x100);
+        Access::FlushReadWaitStats(cache);
+        Access::SetReadWaitStats(cache, 0);
+        scheduler.Finish();
+      }
+      const auto stores = store_counts();
+      std::printf("[gpu]     %-32s stores: served=%" PRIu64 " undecodable=%" PRIu64
+                  " nowait=%" PRIu64 " genuine=%" PRIu64 " limit=%" PRIu64 " guard=%" PRIu64
+                  " verified=%" PRIu64 " native=%" PRIu64 "\n",
+                  name, stores[static_cast<size_t>(Result::ServedClean)],
+                  stores[static_cast<size_t>(Result::Undecodable)],
+                  stores[static_cast<size_t>(Result::WouldNotWait)] +
+                      stores[static_cast<size_t>(Result::NotTracked)],
+                  stores[static_cast<size_t>(Result::Genuine)],
+                  stores[static_cast<size_t>(Result::ServeLimit)],
+                  stores[static_cast<size_t>(Result::Guard)], Access::ExactStoreVerified(cache),
+                  LibKernel::Memory::GpuExactNativeStoresCompared());
+      const auto all = counts();
+      std::printf("[gpu]     %-32s mode=%s served_clean=%" PRIu64 " served_older=%" PRIu64
+                  " undecodable=%" PRIu64 " nowait=%" PRIu64 " genuine=%" PRIu64
+                  " limit=%" PRIu64 " guard=%" PRIu64 " verified=%" PRIu64 "\n",
+                  name,
+                  mode == Exact::Mode::On       ? "1"
+                  : mode == Exact::Mode::Verify ? "verify"
+                  : mode == Exact::Mode::Ab     ? "ab"
+                                                : "off",
+                  all[static_cast<size_t>(Result::ServedClean)],
+                  all[static_cast<size_t>(Result::ServedOlder)],
+                  all[static_cast<size_t>(Result::Undecodable)],
+                  all[static_cast<size_t>(Result::WouldNotWait)] +
+                      all[static_cast<size_t>(Result::NotTracked)],
+                  all[static_cast<size_t>(Result::Genuine)],
+                  all[static_cast<size_t>(Result::ServeLimit)],
+                  all[static_cast<size_t>(Result::Guard)], Access::ExactVerified(cache));
+    }
+
+    LibKernel::Memory::InstallGpuResources(nullptr);
+    context.UnmapMemory(base, pages * page);
+    scheduler.Finish();
+    Require(name, "release",
+            LibKernel::Memory::KernelMunmap(base, pages * page) == 0 &&
+                LibKernel::Memory::KernelReleaseDirectMemory(direct, pages * page) == 0,
+            "guest allocation release failed");
+    VirtualFree(code, 0, MEM_RELEASE);
+    std::printf("[gpu]     %-32s ok\n", name);
+#endif
+  }
+
+  // KYTY_CPU_GATHER: the copy programs of CpuGather::FORMS carried out at their place in command
+  // order (BufferCache::PlanGather and StoreGather; the dispatch only matches the program).
+  void CheckCpuGather() {
+    constexpr const char *name = "CpuGather";
+    using Access = BufferCacheTestAccess;
+    using Note = BufferCache::GatherNote;
+    // The UFC defaults of the readback, as in GuestReadExact; LABEL_IN_ORDER is a default.
+    const struct GatherPolicy {
+      uint64_t previous = Common::AbSwitch::Mask();
+      GatherPolicy() {
+        using namespace Common::AbSwitch;
+        g_mask.store((previous | Bit(RANGE_WRITE_TICKS) | Bit(DOWNLOAD_WINDOW_4K) |
+                      Bit(DIRECT_READBACK) | Bit(LABEL_IN_ORDER)) &
+                         ~(Bit(READBACK_COPY_WHEN_FLUSHING) | Bit(RECORD_BINDINGS_PAYLOAD) |
+                           Bit(DROP_SELECTED_STORES)),
+                     std::memory_order_relaxed);
+      }
+      ~GatherPolicy() { Common::AbSwitch::g_mask.store(previous, std::memory_order_relaxed); }
+    } gather_policy;
+    constexpr uint64_t page = BufferCache::CACHING_PAGESIZE;
+    constexpr uint64_t pages = 16;
+    constexpr uint64_t tracker = 4096;
+    const auto &timer = CpuGather::FORMS[0];
+    const auto &words = CpuGather::FORMS[1];
+
+    // The forms: which bytes a dispatch loads and stores.
+    std::array<uint8_t, 96> from{};
+    for (size_t i = 0; i < from.size(); i++) {
+      from[i] = static_cast<uint8_t>(0x40 + i);
+    }
+    std::array<uint8_t, 24> to{};
+    CpuGather::Copy(timer, 3, from.data(), to.data());
+    std::array<uint8_t, 20> flat{};
+    CpuGather::Copy(words, 5, from.data(), flat.data());
+    Require(name, "forms",
+            CpuGather::Find(0x64486d8e880dd547ull) == 0 &&
+                CpuGather::Find(0x87ed4ea1bccbd79aull) == 1 &&
+                CpuGather::Find(0x64486d8e880dd548ull) == CpuGather::FORMS.size() &&
+                CpuGather::SourceBytes(timer, 0) == 0 && CpuGather::SourceBytes(timer, 1) == 8 &&
+                CpuGather::SourceBytes(timer, 2) == 40 &&
+                CpuGather::DestinationBytes(timer, 2) == 16 &&
+                CpuGather::SourceBytes(words, 5) == 20 &&
+                CpuGather::DestinationBytes(words, 5) == 20 &&
+                std::memcmp(to.data(), from.data(), 8) == 0 &&
+                std::memcmp(to.data() + 8, from.data() + 32, 8) == 0 &&
+                std::memcmp(to.data() + 16, from.data() + 64, 8) == 0 &&
+                std::memcmp(flat.data(), from.data(), 20) == 0,
+            "a form loads or stores other bytes than its dispatch");
+
+    EnsureRuntimeContext();
+    int64_t direct = -1;
+    void *mapped = nullptr;
+    Require(name, "allocation",
+            LibKernel::Memory::KernelAllocateDirectMemory(
+                0, LibKernel::Memory::KernelGetDirectMemorySize(), pages * page, page, 0,
+                &direct) == 0 &&
+                LibKernel::Memory::KernelMapDirectMemory(&mapped, pages * page, 0x3, 0, direct,
+                                                         page) == 0,
+            "guest allocation failed");
+    const auto base = reinterpret_cast<uint64_t>(mapped);
+    // Every guest dword holds its own value, so a copy of the wrong bytes shows.
+    const auto guest = [&](uint64_t address) {
+      return 0x6a700000u + static_cast<u32>((address - base) / sizeof(u32));
+    };
+    for (uint64_t i = 0; i < pages * page / sizeof(u32); i++) {
+      static_cast<u32 *>(mapped)[i] = guest(base + i * sizeof(u32));
+    }
+    RenderContext context(m_runtime_context);
+    auto &scheduler = context.GetCommandScheduler();
+    auto &cache = context.GetBufferCache();
+    HW::Context registers{};
+    HW::UserConfig user_config{};
+    HW::Shader shaders{};
+    scheduler.Begin(registers, user_config, shaders);
+    context.InitializeGpu(nullptr);
+    context.MapMemory(base, pages * page);
+    Access::SetStageLargeInvalidations(cache, false);
+    Access::SetRegrow(cache, 0, 0, 0);
+    (void)cache.FindBuffer(base, pages * page);
+    LibKernel::Memory::InstallGpuResources(&context);
+
+    const auto gpu_fill = [&](uint64_t address, u32 value) {
+      const auto bound = cache.ObtainBuffer(address, sizeof(u32), true, false);
+      Require(name, "written binding", bound.first != nullptr, "written binding failed");
+      cache.FillBuffer(address, sizeof(u32), value, false);
+    };
+    const auto backing_is = [&](uint64_t address, const uint8_t *bytes, uint64_t size) {
+      std::array<uint8_t, 64> now{};
+      return size <= now.size() &&
+             LibKernel::Memory::TryReadBacking(address, now.data(), size) &&
+             std::memcmp(now.data(), bytes, size) == 0;
+    };
+    // What the cached copy holds at `address`, read by a GPU copy to bytes of a GPU-written page
+    // and the readback of those.
+    const auto cached_is = [&](uint64_t address, uint64_t scratch, const uint8_t *bytes,
+                               uint64_t size) {
+      gpu_fill(scratch + 0x40, 0x5c5c5c5cu);
+      cache.CopyBuffer(scratch, address, size, false, false);
+      cache.ReadMemory(scratch, size);
+      return std::memcmp(reinterpret_cast<const void *>(scratch), bytes, size) == 0;
+    };
+    const auto page_at = [&](uint64_t index) { return base + index * tracker; };
+    std::array<uint8_t, CpuGather::MAX_BYTES> data{};
+    std::array<uint8_t, 16> expected{};
+
+    // CPU memory to CPU memory: the bytes are in guest memory, the page stays CPU memory, and a
+    // later binding of the destination uploads them.
+    const auto source = page_at(0) + 0x100;
+    const auto memory = page_at(1) + 0x300;
+    std::memcpy(expected.data(), reinterpret_cast<const void *>(source), 8);
+    std::memcpy(expected.data() + 8, reinterpret_cast<const void *>(source + 32), 8);
+    Require(name, "plan",
+            cache.PlanGather(timer, 2, {source, 64}, {memory, 16}, data.data()) == Note::Seen &&
+                std::memcmp(data.data(), expected.data(), 16) == 0,
+            "the plan of two timer values is not the two guest qwords");
+    Require(name, "memory",
+            cache.StoreGather(memory, data.data(), 16) == Note::Memory &&
+                std::memcmp(reinterpret_cast<const void *>(memory), expected.data(), 16) == 0 &&
+                !cache.IsRegionGpuModified(memory, 16) && !cache.HasGpuDirtyBytes(memory, 16),
+            "a store to CPU memory is not a CPU store");
+    Require(name, "memory upload", cached_is(memory, page_at(2) + 0x900, expected.data(), 16),
+            "a binding after the store does not hold the stored bytes");
+
+    // What leaves the dispatch to the GPU.
+    Require(name, "refusals",
+            cache.PlanGather(timer, 0, {source, 64}, {memory, 16}, data.data()) == Note::Size &&
+                cache.PlanGather(timer, 513, {source, 32768}, {memory, 8192}, data.data()) ==
+                    Note::Size &&
+                cache.PlanGather(timer, 2, {source, 39}, {memory, 16}, data.data()) ==
+                    Note::Bounds &&
+                cache.PlanGather(timer, 2, {source, 64}, {memory, 15}, data.data()) ==
+                    Note::Bounds &&
+                cache.PlanGather(timer, 2, {source, 64}, {source + 32, 16}, data.data()) ==
+                    Note::Overlap &&
+                cache.PlanGather(timer, 2, {base + pages * page, 64}, {memory, 16},
+                                 data.data()) == Note::Unmapped,
+            "a dispatch that cannot be carried out was planned");
+
+    // A GPU-written source element is not known; GPU-written bytes between the elements are not
+    // loaded, and the elements beside them come from the backing store of the inaccessible page.
+    gpu_fill(page_at(3) + 0x120, 0xd1d1d1d1u);
+    Require(name, "source dirty",
+            cache.PlanGather(timer, 2, {page_at(3) + 0x100, 64}, {memory, 16}, data.data()) ==
+                Note::SourceDirty &&
+                cache.PlanGather(words, 16, {page_at(3) + 0x100, 64}, {memory, 64},
+                                 data.data()) == Note::SourceDirty,
+            "a GPU-written element was planned from guest memory");
+    u32 beside[4] = {guest(page_at(3) + 0x108), guest(page_at(3) + 0x10c),
+                     guest(page_at(3) + 0x128), guest(page_at(3) + 0x12c)};
+    Require(name, "source beside",
+            cache.PlanGather(timer, 2, {page_at(3) + 0x108, 64}, {memory, 16}, data.data()) ==
+                Note::Seen &&
+                std::memcmp(data.data(), beside, 16) == 0,
+            "clean elements beside GPU-written bytes were not planned from the backing store");
+
+    // Over GPU-written bytes of a page with other GPU-written bytes: the bytes are replaced in
+    // command order, stop being GPU-written, and the page keeps its other bytes.
+    std::memcpy(data.data(), expected.data(), 16);
+    const auto over = page_at(4) + 0x300;
+    for (u32 i = 0; i < 4; i++) {
+      gpu_fill(over + i * 4, 0xa0a0a0a0u + i);
+    }
+    gpu_fill(page_at(4) + 0x800, 0xe4e4e4e4u);
+    Require(name, "in order",
+            cache.HasGpuDirtyBytes(over, 16) &&
+                cache.StoreGather(over, data.data(), 16) == Note::InOrder &&
+                !cache.HasGpuDirtyBytes(over, 16) && cache.IsRegionGpuModified(over, 16) &&
+                cache.HasGpuDirtyBytes(page_at(4) + 0x800, 4) &&
+                backing_is(over, expected.data(), 16),
+            "a store over GPU-written bytes did not replace them");
+    Require(name, "in order cached", cached_is(over, page_at(4) + 0x900, expected.data(), 16),
+            "the cached copy does not hold the bytes stored in command order");
+    cache.ReadMemory(page_at(4) + 0x800, 4);
+    Require(name, "in order published",
+            std::memcmp(reinterpret_cast<const void *>(over), expected.data(), 16) == 0 &&
+                *reinterpret_cast<const u32 *>(page_at(4) + 0x800) == 0xe4e4e4e4u,
+            "the publication of the page changed the stored bytes or lost the GPU's");
+
+    // Over the only GPU-written bytes of a page: the page is released, and the guest reads the
+    // bytes through its mapping.
+    const auto only = page_at(5) + 0x300;
+    for (u32 i = 0; i < 4; i++) {
+      gpu_fill(only + i * 4, 0xb0b0b0b0u + i);
+    }
+    Require(name, "release",
+            cache.IsRegionGpuModified(only, 16) &&
+                cache.StoreGather(only, data.data(), 16) == Note::InOrder &&
+                !cache.HasGpuDirtyBytes(page_at(5), tracker) &&
+                !cache.IsRegionGpuModified(page_at(5), tracker) &&
+                std::memcmp(reinterpret_cast<const void *>(only), expected.data(), 16) == 0,
+            "a page without GPU-written bytes after the store was not released");
+    Require(name, "release cached", cached_is(only, page_at(6) + 0x900, expected.data(), 16),
+            "the cached copy of the released page does not hold the stored bytes");
+
+    // Clean bytes beside GPU-written ones.
+    const auto clean = page_at(7) + 0x300;
+    gpu_fill(page_at(7) + 0x800, 0xe7e7e7e7u);
+    Require(name, "beside",
+            cache.StoreGather(clean, data.data(), 16) == Note::InOrder &&
+                !cache.HasGpuDirtyBytes(clean, 16) && backing_is(clean, expected.data(), 16),
+            "a store beside GPU-written bytes was not made in command order");
+    Require(name, "beside cached", cached_is(clean, page_at(7) + 0x900, expected.data(), 16),
+            "the cached copy does not hold the bytes stored beside GPU-written ones");
+
+    // Publish what the stages left GPU-written.
+    for (const uint64_t index : {2, 3, 4, 6, 7}) {
+      cache.ReadMemory(page_at(index), tracker);
+    }
+    LibKernel::Memory::InstallGpuResources(nullptr);
+    context.UnmapMemory(base, pages * page);
+    scheduler.Finish();
+    Require(name, "release allocation",
+            LibKernel::Memory::KernelMunmap(base, pages * page) == 0 &&
+                LibKernel::Memory::KernelReleaseDirectMemory(direct, pages * page) == 0,
+            "guest allocation release failed");
+    std::printf("[gpu]     %-32s ok\n", name);
+  }
+
+  // combat-60 package "unmap": KYTY_UNMAP_RANGED (an unmap waits only for the publications into
+  // its own range) and KYTY_UNMAP_DISCARD (GPU-written bytes of released memory are not copied
+  // out). detect 0: the functional run, every mode set by the test. detect 1 and 2: the verify
+  // mode has to end the process: a priority operation declared to touch no guest memory (1), a
+  // normal deferred operation (2), writes the unmapped range.
+  void CheckUnmapPackage(int detect) {
+    constexpr const char *name = "UnmapPackage";
+    namespace Memory = LibKernel::Memory;
+    using Modes = RenderContext;
+    constexpr uint64_t page = BufferCache::CACHING_PAGESIZE;
+    constexpr uint64_t block = 0x40000;
+    constexpr uint64_t blocks = 128;
+    static_assert(block % page == 0);
+    Require(name, "parser",
+            Modes::ParseUnmapMode(nullptr) == Modes::UNMAP_OFF &&
+                Modes::ParseUnmapMode("") == Modes::UNMAP_OFF &&
+                Modes::ParseUnmapMode("0") == Modes::UNMAP_OFF &&
+                Modes::ParseUnmapMode("1") == Modes::UNMAP_ON &&
+                Modes::ParseUnmapMode("verify") == Modes::UNMAP_VERIFY &&
+                Modes::ParseUnmapMode("ab") == Modes::UNMAP_AB,
+            "a value of KYTY_UNMAP_RANGED is parsed as another mode");
+
+    EnsureRuntimeContext();
+    int64_t direct = -1;
+    void *mapped = nullptr;
+    Require(name, "allocation",
+            Memory::KernelAllocateDirectMemory(0, Memory::KernelGetDirectMemorySize(),
+                                               blocks * block, page, 0, &direct) == 0 &&
+                Memory::KernelMapDirectMemory(&mapped, blocks * block, 0x3, 0, direct, page) == 0,
+            "guest allocation failed");
+    const auto base = reinterpret_cast<uint64_t>(mapped);
+    // Every guest dword holds its own value: bytes the GPU did not write are told apart.
+    const auto guest = [&](uint64_t address) {
+      return 0x0a110000u + static_cast<uint32_t>((address - base) / sizeof(uint32_t));
+    };
+    for (uint64_t i = 0; i < blocks * block / sizeof(uint32_t); i++) {
+      static_cast<uint32_t *>(mapped)[i] = guest(base + i * sizeof(uint32_t));
+    }
+    // The carrier of both `ab` modes starts clear.
+    const auto previous_mask = Common::AbSwitch::Mask();
+    const auto carrier = Common::AbSwitch::Bit(Common::AbSwitch::BARRIER_LITE);
+    const auto set_carrier = [&](bool on) {
+      Common::AbSwitch::g_mask.store(on ? previous_mask | carrier : previous_mask & ~carrier,
+                                     std::memory_order_relaxed);
+    };
+    set_carrier(false);
+    {
+      RenderContext context(m_runtime_context);
+      auto &scheduler = context.GetCommandScheduler();
+      auto &cache = context.GetBufferCache();
+      HW::Context registers{};
+      HW::UserConfig user_config{};
+      HW::Shader shaders{};
+      scheduler.Begin(registers, user_config, shaders);
+      context.InitializeGpu(nullptr);
+      auto &gpu = context.GetGpu();
+      BufferCacheTestAccess::SetStageLargeInvalidations(cache, false);
+      BufferCacheTestAccess::SetRegrow(cache, 0, 0, 0);
+      context.SetUnmapModesForTest(Modes::UNMAP_OFF, Modes::UNMAP_OFF, false);
+      uint64_t next_block = 0;
+      const auto new_block = [&] {
+        Require(name, "blocks", next_block < blocks, "the test ran out of guest blocks");
+        return base + next_block++ * block;
+      };
+      const auto backing = [&](uint64_t address) {
+        uint32_t value = 0;
+        Require(name, "backing", Memory::TryReadBacking(address, &value, sizeof(value)),
+                "guest backing is unreadable");
+        return value;
+      };
+      const auto gpu_fill = [&](uint64_t address, uint32_t value) {
+        const auto bound = cache.ObtainBuffer(address, sizeof(uint32_t), true, false);
+        Require(name, "written binding", bound.first != nullptr, "written binding failed");
+        cache.FillBuffer(address, sizeof(uint32_t), value, false);
+      };
+
+      if (detect != 0) {
+        // The unmapped range is written by an operation the rule would not have waited for.
+        context.SetUnmapModesForTest(Modes::UNMAP_VERIFY, Modes::UNMAP_OFF, false);
+        const auto range = new_block();
+        context.MapMemory(range, block);
+        // A cached range: the unmap drains without the rule, whatever is pending.
+        (void)cache.FindBuffer(range, block);
+        gpu.SendCommandSync([&] {
+          auto write = [range] {
+            const uint32_t value = 0x0bad0bad;
+            Memory::WriteBacking(range + 64, &value, sizeof(value));
+          };
+          if (detect == 1) {
+            scheduler.DeferHostPriorityOperation(std::move(write));
+          } else {
+            scheduler.DeferOperation(std::move(write));
+          }
+        });
+        context.UnmapMemory(range, block);
+        Fail(name, "verify detection",
+             "the verify mode did not end the process on a write into the unmapped range");
+      }
+
+      // A. The scheduler's rule. Operations queued at the open tick stay pending until it is
+      // submitted, so the ticks can be asked without a thread waiting.
+      {
+        const auto range = new_block();
+        const auto other = new_block();
+        CommandScheduler::RunningOperation host{}, tagged{}, unknown{}, deferred{};
+        gpu.SendCommandSync([&] {
+          const auto tick = scheduler.CurrentTick();
+          Require(name, "rule: idle",
+                  scheduler.NewestUnmapPriorityTick(range, block) == 0 &&
+                      scheduler.NewestUnmapPriorityTick(range, block, false) == 0,
+                  "an idle scheduler names a tick to wait for");
+          scheduler.DeferHostPriorityOperation(
+              [&] { host = CommandScheduler::CurrentOperation(); });
+          Require(name, "rule: host-only",
+                  scheduler.NewestUnmapPriorityTick(range, block) == tick &&
+                      scheduler.NewestUnmapPriorityTick(range, block, false) == 0 &&
+                      scheduler.NewestGuestPublicationTick(range, block) == 0 &&
+                      scheduler.PendingGuestPublications() == 0 &&
+                      scheduler.HasPendingPriorityOperations(),
+                  "an operation declared to touch no guest memory is not told apart");
+          scheduler.DeferPriorityOperation(
+              [&] { tagged = CommandScheduler::CurrentOperation(); }, other + 0x1000, 0x2000);
+          Require(name, "rule: tagged",
+                  scheduler.NewestUnmapPriorityTick(range, block, false) == 0 &&
+                      scheduler.NewestUnmapPriorityTick(other, block, false) == tick &&
+                      scheduler.NewestUnmapPriorityTick(other + 0x2fff, 1, false) == tick &&
+                      scheduler.NewestUnmapPriorityTick(other + 0x3000, block - 0x3000, false) ==
+                          0 &&
+                      scheduler.NewestUnmapPriorityTick(other, 0x1000, false) == 0 &&
+                      scheduler.PendingGuestPublications() == 1,
+                  "a publication is not matched by its guest range");
+          scheduler.DeferPriorityOperation(
+              [&] { unknown = CommandScheduler::CurrentOperation(); });
+          Require(name, "rule: unknown",
+                  scheduler.NewestUnmapPriorityTick(range, block, false) == tick,
+                  "an operation without a declared range does not count for every unmap");
+          scheduler.DeferOperation([&] { deferred = CommandScheduler::CurrentOperation(); });
+          scheduler.Finish();
+          scheduler.WaitPriorityOperations(tick);
+          Require(name, "rule: identities",
+                  host.priority && host.tick == tick &&
+                      host.guest_begin == CommandScheduler::HostOnlyRange &&
+                      host.guest_end == CommandScheduler::HostOnlyRange && tagged.priority &&
+                      tagged.tick == tick && tagged.guest_begin == other + 0x1000 &&
+                      tagged.guest_end == other + 0x3000 && unknown.priority &&
+                      unknown.guest_begin == 0 && unknown.guest_end == 0 &&
+                      !deferred.priority && deferred.tick == tick &&
+                      CommandScheduler::CurrentOperation().tick == 0 &&
+                      scheduler.NewestUnmapPriorityTick(range, block) == 0,
+                  "a running operation does not carry the identity it was queued with");
+        });
+      }
+
+      // B. An unmap against one parked priority operation. `write`: where the operation writes
+      // through the guest backing once it is released (0: nowhere).
+      enum class Parked { HostOnly, InRange, Elsewhere, Unknown };
+      struct Overtake {
+        bool overtook;
+        RenderContext::UnmapTotals delta;
+      };
+      const auto difference = [](const RenderContext::UnmapTotals &after,
+                                 const RenderContext::UnmapTotals &before) {
+        auto delta = after;
+        delta.commands -= before.commands;
+        delta.ranged_skips -= before.ranged_skips;
+        delta.ranged_waits -= before.ranged_waits;
+        delta.verify_checked -= before.verify_checked;
+        delta.verify_skips -= before.verify_skips;
+        delta.verify_waits -= before.verify_waits;
+        delta.verify_writes -= before.verify_writes;
+        delta.downloads -= before.downloads;
+        delta.download_bytes -= before.download_bytes;
+        delta.discards -= before.discards;
+        delta.discard_bytes -= before.discard_bytes;
+        return delta;
+      };
+      const auto unmap_against = [&](Parked parked, int write = 0) {
+        const auto range = new_block();
+        const auto other = new_block();
+        context.MapMemory(range, block);
+        std::binary_semaphore entered{0}, release{0}, done{0};
+        const uint64_t target = write == 1 ? range + 128 : write == 2 ? other + 128 : 0;
+        gpu.SendCommandSync([&] {
+          auto operation = [&entered, &release, target] {
+            entered.release();
+            release.acquire();
+            if (target != 0) {
+              const uint32_t value = 0x00c0ffee;
+              Memory::WriteBacking(target, &value, sizeof(value));
+            }
+          };
+          switch (parked) {
+          case Parked::HostOnly:
+            scheduler.DeferHostPriorityOperation(std::move(operation));
+            break;
+          case Parked::InRange:
+            scheduler.DeferPriorityOperation(std::move(operation), range + block / 2 - 64, 256);
+            break;
+          case Parked::Elsewhere:
+            scheduler.DeferPriorityOperation(std::move(operation), other, block);
+            break;
+          case Parked::Unknown:
+            scheduler.DeferPriorityOperation(std::move(operation));
+            break;
+          }
+          scheduler.Flush();
+        });
+        entered.acquire();
+        const auto before = context.GetUnmapTotals();
+        std::jthread unmap([&] {
+          context.UnmapMemory(range, block);
+          done.release();
+        });
+        // An unmap that does not wait returns in well under a millisecond; one that waits
+        // cannot return while the operation is parked.
+        const bool overtook = done.try_acquire_for(std::chrono::milliseconds(1500));
+        release.release();
+        if (!overtook) {
+          done.acquire();
+        }
+        unmap.join();
+        gpu.SendCommandSync([&] {
+          scheduler.Finish();
+          scheduler.DrainPriorityOperations();
+        });
+        Require(name, "unmapped", !context.IsMapped(range, block),
+                "an unmap left its range mapped");
+        return Overtake{overtook, difference(context.GetUnmapTotals(), before)};
+      };
+      const auto expect_base = [&](const char *stage) {
+        // Without the rule every pending priority operation holds every unmap.
+        for (const auto parked :
+             {Parked::HostOnly, Parked::InRange, Parked::Elsewhere, Parked::Unknown}) {
+          const auto result = unmap_against(parked);
+          Require(name, stage,
+                  !result.overtook && result.delta.commands == 1 &&
+                      result.delta.ranged_skips == 0 && result.delta.ranged_waits == 0 &&
+                      result.delta.verify_checked == 0,
+                  "an unmap without the rule did not wait for a pending priority operation");
+        }
+      };
+      const auto expect_rule = [&](const char *stage) {
+        const auto host = unmap_against(Parked::HostOnly);
+        const auto in_range = unmap_against(Parked::InRange);
+        const auto elsewhere = unmap_against(Parked::Elsewhere);
+        const auto unknown = unmap_against(Parked::Unknown);
+        Require(name, stage,
+                host.overtook && host.delta.ranged_skips == 1 && host.delta.ranged_waits == 0,
+                "an unmap waited for an operation that touches no guest memory");
+        Require(name, stage,
+                !in_range.overtook && in_range.delta.ranged_waits == 1 &&
+                    in_range.delta.ranged_skips == 0,
+                "an unmap did not wait for a publication into its range");
+        Require(name, stage, elsewhere.overtook && elsewhere.delta.ranged_skips == 1,
+                "an unmap waited for a publication into another range");
+        Require(name, stage, !unknown.overtook && unknown.delta.ranged_waits == 1,
+                "an unmap did not wait for an operation without a declared range");
+      };
+      expect_base("ranged off");
+      context.SetUnmapModesForTest(Modes::UNMAP_ON, Modes::UNMAP_OFF, false);
+      Require(name, "ranged on: state", context.UnmapRanged() && !context.UnmapDiscard(),
+              "the switches are not in the state the stage expects");
+      expect_rule("ranged on");
+      context.SetUnmapModesForTest(Modes::UNMAP_AB, Modes::UNMAP_OFF, false);
+      Require(name, "ranged ab: bit clear", !context.UnmapRanged(),
+              "the ab mode is on although AbSwitch bit 51 is clear");
+      expect_base("ranged ab, bit clear");
+      set_carrier(true);
+      Require(name, "ranged ab: bit set", context.UnmapRanged(),
+              "the ab mode does not follow AbSwitch bit 51");
+      expect_rule("ranged ab, bit set");
+      set_carrier(false);
+      // verify: drains as the base, counts what the rule would do, and lets the writes pass
+      // that the rule covers: one outside the range by an operation the rule skips, one inside
+      // by the publication the rule waits for.
+      context.SetUnmapModesForTest(Modes::UNMAP_VERIFY, Modes::UNMAP_OFF, false);
+      Require(name, "ranged verify: state", !context.UnmapRanged(),
+              "the verify mode changed the unmap wait");
+      {
+        const auto outside = unmap_against(Parked::HostOnly, 2);
+        Require(name, "ranged verify: skip",
+                !outside.overtook && outside.delta.verify_checked == 1 &&
+                    outside.delta.verify_skips == 1 && outside.delta.verify_waits == 0 &&
+                    outside.delta.verify_writes == 1 && outside.delta.ranged_skips == 0,
+                "the verify mode did not drain, or did not count a wait the rule would skip");
+        const auto inside = unmap_against(Parked::InRange, 1);
+        Require(name, "ranged verify: wait",
+                !inside.overtook && inside.delta.verify_checked == 1 &&
+                    inside.delta.verify_skips == 0 && inside.delta.verify_waits == 1 &&
+                    inside.delta.verify_writes == 1,
+                "the verify mode refused, or did not count, the publication the rule waits for");
+        const auto unknown = unmap_against(Parked::Unknown, 1);
+        Require(name, "ranged verify: unknown",
+                !unknown.overtook && unknown.delta.verify_waits == 1 &&
+                    unknown.delta.verify_writes == 1,
+                "the verify mode refused a write by an operation without a declared range, "
+                "which the rule waits for");
+      }
+      context.SetUnmapModesForTest(Modes::UNMAP_OFF, Modes::UNMAP_OFF, false);
+
+      // C. An unmap of a block with one GPU-written dword, by what the unmap does to the
+      // memory. Afterwards the block is mapped again, the guest writes the dword, and the GPU
+      // copies it to a second block: the copy has to show the guest's new value.
+      struct Written {
+        bool copied;         // Guest memory holds the GPU's value after the unmap.
+        bool dirty_after;    // GPU-written bytes are left in the cache.
+        bool cpu_dirty;      // The tracker holds the page CPU-modified.
+        bool fresh;          // The GPU read the value the guest wrote after the remap.
+        RenderContext::UnmapTotals delta;
+      };
+      const auto unmap_written = [&](uint8_t kind) {
+        const auto at = new_block();
+        const auto scratch = new_block();
+        context.MapMemory(at, block);
+        context.MapMemory(scratch, block);
+        (void)cache.FindBuffer(at, block);
+        (void)cache.FindBuffer(scratch, block);
+        const uint32_t written = 0xd15c0000u | static_cast<uint32_t>((at - base) / block);
+        gpu_fill(at + 0x100, written);
+        Require(name, "written", cache.IsRegionGpuModified(at + 0x100, sizeof(uint32_t)),
+                "the GPU fill left no GPU-written bytes");
+        const auto before = context.GetUnmapTotals();
+        context.UnmapMemory(at, block, kind);
+        Written result{};
+        result.delta = difference(context.GetUnmapTotals(), before);
+        const auto value = backing(at + 0x100);
+        Require(name, "bytes after unmap", value == written || value == guest(at + 0x100),
+                "an unmap left bytes in guest memory that neither the guest nor the GPU wrote");
+        Require(name, "neighbours after unmap",
+                backing(at + 0xfc) == guest(at + 0xfc) && backing(at + 0x104) == guest(at + 0x104),
+                "an unmap changed guest bytes the GPU did not write");
+        result.copied = value == written;
+        result.dirty_after = cache.HasGpuDirtyBytes(at, block) ||
+                             cache.IsRegionGpuModified(at, block);
+        result.cpu_dirty = cache.IsRegionCpuModified(at + 0x100, sizeof(uint32_t));
+        Require(name, "unmapped", !context.IsMapped(at, block), "an unmap left its range mapped");
+        context.MapMemory(at, block);
+        const uint32_t fresh = 0x5eed0000u | static_cast<uint32_t>((at - base) / block);
+        Memory::WriteBacking(at + 0x100, &fresh, sizeof(fresh));
+        // A GPU-written destination: the copy then runs on the GPU and reads the source from
+        // its buffer, which has to hold the guest's new bytes by then (CopyBuffer copies
+        // through guest memory while neither range is GPU-written).
+        gpu_fill(scratch + 0x200, 0x0bad5eedu);
+        cache.CopyBuffer(scratch + 0x200, at + 0x100, sizeof(uint32_t), false, false);
+        Require(name, "GPU copy", cache.IsRegionGpuModified(scratch + 0x200, sizeof(uint32_t)),
+                "the copy after the remap did not run on the GPU");
+        context.UnmapMemory(scratch, block);
+        result.fresh = backing(scratch + 0x200) == fresh;
+        context.UnmapMemory(at, block);
+        Require(name, "guest value kept", backing(at + 0x100) == fresh,
+                "the second unmap changed a dword the GPU had not written again");
+        return result;
+      };
+      // `dropped`: the copy is expected to be skipped. `counted`: the totals count it as
+      // dropped (verify counts without dropping).
+      const auto expect_written = [&](const char *stage, uint8_t kind, bool dropped,
+                                      bool counted) {
+        const auto result = unmap_written(kind);
+        Require(name, stage,
+                result.copied == !dropped && !result.dirty_after && result.cpu_dirty &&
+                    result.fresh,
+                dropped ? "the GPU-written bytes of released memory were copied out, or the "
+                          "cache was left in another state than after a copy"
+                        : "the GPU-written bytes were not copied into guest memory, or the "
+                          "cache was left in another state");
+        Require(name, stage,
+                result.delta.downloads == 1 && result.delta.download_bytes >= sizeof(uint32_t) &&
+                    result.delta.discards == (counted ? 1u : 0u) &&
+                    result.delta.discard_bytes == (counted ? result.delta.download_bytes : 0u),
+                "the unmap's download was not counted as the stage expects");
+      };
+      constexpr auto kept = Modes::UNMAP_BACKING_KEPT;
+      constexpr auto zeroed = Modes::UNMAP_BACKING_ZEROED;
+      constexpr auto released = Modes::UNMAP_BACKING_RELEASED;
+      for (const auto ranged : {Modes::UNMAP_OFF, Modes::UNMAP_ON}) {
+        // With the rule on, the unmap does not drain first: the fill is still being recorded
+        // when its bytes are dropped, and the later upload has to follow it in the stream.
+        context.SetUnmapModesForTest(ranged, Modes::UNMAP_OFF, false);
+        expect_written("discard off: kept", kept, false, false);
+        expect_written("discard off: zeroed", zeroed, false, false);
+        expect_written("discard off: released", released, false, false);
+        context.SetUnmapModesForTest(ranged, Modes::UNMAP_ON, false);
+        Require(name, "discard on: state", context.UnmapDiscard(),
+                "the switches are not in the state the stage expects");
+        expect_written("discard on: kept", kept, false, false);
+        expect_written("discard on: zeroed", zeroed, true, true);
+        expect_written("discard on: released, pool copied", released, false, false);
+        context.SetUnmapModesForTest(ranged, Modes::UNMAP_ON, true);
+        expect_written("discard on, pool: kept", kept, false, false);
+        expect_written("discard on, pool: zeroed", zeroed, true, true);
+        expect_written("discard on, pool: released", released, true, true);
+        context.SetUnmapModesForTest(ranged, Modes::UNMAP_VERIFY, true);
+        expect_written("discard verify: kept", kept, false, false);
+        expect_written("discard verify: zeroed", zeroed, false, true);
+        expect_written("discard verify: released", released, false, true);
+        context.SetUnmapModesForTest(ranged, Modes::UNMAP_AB, false);
+        expect_written("discard ab, bit clear", zeroed, false, false);
+        set_carrier(true);
+        expect_written("discard ab, bit set", zeroed, true, true);
+        set_carrier(false);
+      }
+
+      // D. Through the kernel layer: it names what each unmap does to the memory.
+      Memory::InstallGpuResources(&context);
+      int64_t pool_offset = -1;
+      void *arena = nullptr;
+      constexpr uint64_t pool_page = 0x10000;
+      Require(name, "pool",
+              Memory::KernelMemoryPoolExpand(0, Memory::KernelGetDirectMemorySize(),
+                                             2 * pool_page, pool_page, &pool_offset) == 0 &&
+                  Memory::KernelMemoryPoolReserve(nullptr, 0x200000, 0, 0, &arena) == 0,
+              "the memory pool could not be set up");
+      const auto pool = reinterpret_cast<uint64_t>(arena);
+      struct Kernel {
+        RenderContext::UnmapTotals flexible, direct_memory, pooled;
+        bool flexible_zero = false;   // The flexible mapping reads zero when it is mapped again.
+        bool direct_gpu = false;      // Direct memory shows the GPU's dword when mapped again.
+        bool pooled_gpu = false;      // A new commit of the pool page shows the GPU's dword.
+      };
+      const auto through_kernel = [&] {
+        Kernel result;
+        const auto fill_region = [&](uint64_t address, uint64_t size, uint32_t value) {
+          // Before the cache tracks the pages: plain stores.
+          std::fill_n(reinterpret_cast<uint32_t *>(address), size / sizeof(uint32_t), value);
+        };
+        // Flexible memory: munmap frees the backing, a new mapping reads zero.
+        {
+          void *flexible = nullptr;
+          Require(name, "flexible map",
+                  Memory::KernelMapNamedFlexibleMemory(&flexible, block, 0x02, 0,
+                                                       "unmap-package") == 0,
+                  "flexible memory could not be mapped");
+          const auto at = reinterpret_cast<uint64_t>(flexible);
+          Require(name, "flexible GPU range", context.IsMapped(at, block),
+                  "the flexible mapping did not reach the renderer");
+          fill_region(at, block, 0xf1e80000u);
+          (void)cache.FindBuffer(at, block);
+          gpu_fill(at + 0x100, 0xf1e8d1d1u);
+          const auto before = context.GetUnmapTotals();
+          Require(name, "flexible unmap", Memory::KernelMunmap(at, block) == 0,
+                  "flexible memory could not be unmapped");
+          result.flexible = difference(context.GetUnmapTotals(), before);
+          void *again = flexible;
+          Require(name, "flexible remap",
+                  Memory::KernelMapNamedFlexibleMemory(&again, block, 0x02, 0,
+                                                       "unmap-package") == 0,
+                  "flexible memory could not be mapped again");
+          const auto second = reinterpret_cast<uint64_t>(again);
+          std::vector<uint8_t> bytes(block, 0xff);
+          Require(name, "flexible read",
+                  Memory::TryReadBacking(second, bytes.data(), bytes.size()),
+                  "the new flexible mapping is unreadable");
+          result.flexible_zero =
+              std::all_of(bytes.begin(), bytes.end(), [](uint8_t value) { return value == 0; });
+          Require(name, "flexible release", Memory::KernelMunmap(second, block) == 0,
+                  "flexible memory could not be released");
+        }
+        // Direct memory: munmap keeps the physical memory, a new mapping shows the GPU's bytes.
+        {
+          int64_t offset = -1;
+          void *first = nullptr;
+          Require(name, "direct map",
+                  Memory::KernelAllocateDirectMemory(0, Memory::KernelGetDirectMemorySize(),
+                                                     block, page, 0, &offset) == 0 &&
+                      Memory::KernelMapDirectMemory(&first, block, 0x3, 0, offset, page) == 0,
+                  "direct memory could not be mapped");
+          const auto at = reinterpret_cast<uint64_t>(first);
+          fill_region(at, block, 0xd1e80000u);
+          (void)cache.FindBuffer(at, block);
+          gpu_fill(at + 0x100, 0xd1e8d1d1u);
+          const auto before = context.GetUnmapTotals();
+          Require(name, "direct unmap", Memory::KernelMunmap(at, block) == 0,
+                  "direct memory could not be unmapped");
+          result.direct_memory = difference(context.GetUnmapTotals(), before);
+          void *again = nullptr;
+          Require(name, "direct remap",
+                  Memory::KernelMapDirectMemory(&again, block, 0x3, 0, offset, page) == 0,
+                  "direct memory could not be mapped again");
+          const auto second = reinterpret_cast<uint64_t>(again);
+          result.direct_gpu = backing(second + 0x100) == 0xd1e8d1d1u &&
+                              backing(second + 0x104) == 0xd1e80000u;
+          Require(name, "direct release",
+                  Memory::KernelMunmap(second, block) == 0 &&
+                      Memory::KernelReleaseDirectMemory(offset, block) == 0,
+                  "direct memory could not be released");
+        }
+        // Pooled memory: a decommit returns the page as it is, and the pool hands the lowest
+        // free page out again.
+        {
+          Require(name, "pool commit",
+                  Memory::KernelMemoryPoolCommit(arena, pool_page, 11, 0x02, 0) == 0,
+                  "pool memory could not be committed");
+          Require(name, "pool GPU range", context.IsMapped(pool, pool_page),
+                  "the pool commit did not reach the renderer");
+          fill_region(pool, pool_page, 0x90010000u);
+          (void)cache.FindBuffer(pool, pool_page);
+          gpu_fill(pool + 0x100, 0x9001d1d1u);
+          const auto before = context.GetUnmapTotals();
+          Require(name, "pool decommit",
+                  Memory::KernelMemoryPoolDecommit(arena, pool_page, 0) == 0,
+                  "pool memory could not be decommitted");
+          result.pooled = difference(context.GetUnmapTotals(), before);
+          Require(name, "pool recommit",
+                  Memory::KernelMemoryPoolCommit(arena, pool_page, 11, 0x02, 0) == 0,
+                  "pool memory could not be committed again");
+          const auto value = backing(pool + 0x100);
+          Require(name, "pool bytes", value == 0x9001d1d1u || value == 0x90010000u,
+                  "a new commit shows bytes that neither the guest nor the GPU wrote");
+          result.pooled_gpu = value == 0x9001d1d1u;
+          Require(name, "pool release",
+                  Memory::KernelMemoryPoolDecommit(arena, pool_page, 0) == 0,
+                  "pool memory could not be released");
+        }
+        return result;
+      };
+      const auto expect_kernel = [&](const char *stage, bool drop_flexible, bool count_flexible,
+                                     bool drop_pooled, bool count_pooled) {
+        const auto result = through_kernel();
+        // What the guest can observe of flexible and direct memory is the same in every mode.
+        Require(name, stage, result.flexible_zero && result.direct_gpu,
+                "a guest-visible byte of flexible or direct memory depends on the switch");
+        Require(name, stage,
+                result.flexible.commands >= 1 && result.flexible.downloads == 1 &&
+                    result.flexible.discards == (count_flexible ? 1u : 0u) &&
+                    result.direct_memory.downloads == 1 && result.direct_memory.discards == 0 &&
+                    result.pooled.downloads == 1 &&
+                    result.pooled.discards == (count_pooled ? 1u : 0u),
+                "the kernel layer did not name what an unmap does to its memory");
+        (void)drop_flexible;
+        // Documented difference: a new commit of the same pool page shows the bytes from
+        // before the GPU wrote when the copy was dropped.
+        Require(name, stage, result.pooled_gpu == !drop_pooled,
+                "the pool page does not hold the bytes the stage expects");
+      };
+      context.SetUnmapModesForTest(Modes::UNMAP_OFF, Modes::UNMAP_OFF, false);
+      expect_kernel("kernel: off", false, false, false, false);
+      context.SetUnmapModesForTest(Modes::UNMAP_ON, Modes::UNMAP_ON, false);
+      expect_kernel("kernel: on", true, true, false, false);
+      context.SetUnmapModesForTest(Modes::UNMAP_ON, Modes::UNMAP_ON, true);
+      expect_kernel("kernel: on, pool", true, true, true, true);
+      context.SetUnmapModesForTest(Modes::UNMAP_VERIFY, Modes::UNMAP_VERIFY, true);
+      expect_kernel("kernel: verify", false, true, false, true);
+      context.SetUnmapModesForTest(Modes::UNMAP_OFF, Modes::UNMAP_OFF, false);
+      Memory::InstallGpuResources(nullptr);
+
+      const auto totals = context.GetUnmapTotals();
+      std::printf("[gpu]     %-32s unmaps=%" PRIu64 " ranged_skips=%" PRIu64 " ranged_waits=%" PRIu64
+                  " verify_checked=%" PRIu64 " verify_skips=%" PRIu64 " downloads=%" PRIu64
+                  " discards=%" PRIu64 "\n",
+                  name, totals.commands, totals.ranged_skips, totals.ranged_waits,
+                  totals.verify_checked, totals.verify_skips, totals.downloads, totals.discards);
+      gpu.SendCommandSync([&] { scheduler.Finish(); });
+      context.UnmapMemory(base, blocks * block);
+      scheduler.Finish();
+    }
+    Common::AbSwitch::g_mask.store(previous_mask, std::memory_order_relaxed);
+    Require(name, "release",
+            Memory::KernelMunmap(base, blocks * block) == 0 &&
+                Memory::KernelReleaseDirectMemory(direct, blocks * block) == 0,
+            "guest allocation release failed");
+    std::printf("[gpu]     %-32s ok\n", name);
+  }
+
+  // combat-60 package "unmap", build 2: KYTY_STAGE_LARGE_INVALIDATION_READBACKS=0|1|verify|ab,
+  // its threshold and its own staging ring. detect 0: the functional run, every mode set by the
+  // test. detect 1 and 2: with the injected fault (the staged copy reads its source one cache
+  // line off) the verify mode has to end the process, at an unmap that drains first (1) and at
+  // one that does not (2, KYTY_UNMAP_RANGED on: the GPU's writes are still being recorded).
+  void CheckStagedInvalidations(int detect) {
+    constexpr const char *name = "StagedInvalidations";
+    namespace Memory = LibKernel::Memory;
+    using Access = BufferCacheTestAccess;
+    using Stage = BufferCache::StageInvalidations;
+    using Modes = RenderContext;
+    constexpr uint64_t page = BufferCache::CACHING_PAGESIZE;
+    constexpr uint64_t mib = 1024 * 1024;
+    constexpr uint64_t block = 2 * mib;
+    constexpr uint64_t blocks = 80;
+    static_assert(block % page == 0);
+    Require(name, "parser",
+            BufferCache::ParseStageInvalidations(nullptr) == Stage::Off &&
+                BufferCache::ParseStageInvalidations("") == Stage::Off &&
+                BufferCache::ParseStageInvalidations("0") == Stage::Off &&
+                BufferCache::ParseStageInvalidations("2") == Stage::Off &&
+                BufferCache::ParseStageInvalidations("on") == Stage::Off &&
+                BufferCache::ParseStageInvalidations("1") == Stage::On &&
+                BufferCache::ParseStageInvalidations("verify") == Stage::Verify &&
+                BufferCache::ParseStageInvalidations("ab") == Stage::Ab,
+            "a value of KYTY_STAGE_LARGE_INVALIDATION_READBACKS is parsed as another mode");
+    Require(name, "parser threshold",
+            BufferCache::ParseStageInvalidationBytes(nullptr) == mib &&
+                BufferCache::ParseStageInvalidationBytes("") == mib &&
+                BufferCache::ParseStageInvalidationBytes("x") == mib &&
+                BufferCache::ParseStageInvalidationBytes("512k") == mib &&
+                BufferCache::ParseStageInvalidationBytes("3") == mib &&
+                BufferCache::ParseStageInvalidationBytes("65537") == mib &&
+                BufferCache::ParseStageInvalidationBytes("4") == 4 * 1024 &&
+                BufferCache::ParseStageInvalidationBytes("512") == 512 * 1024 &&
+                BufferCache::ParseStageInvalidationBytes("1024") == mib &&
+                BufferCache::ParseStageInvalidationBytes("65536") == 64 * mib,
+            "KYTY_STAGE_INVALIDATION_MIN_KIB is parsed as another threshold");
+
+    EnsureRuntimeContext();
+    int64_t direct = -1;
+    void *mapped = nullptr;
+    Require(name, "allocation",
+            Memory::KernelAllocateDirectMemory(0, Memory::KernelGetDirectMemorySize(),
+                                               blocks * block, page, 0, &direct) == 0 &&
+                Memory::KernelMapDirectMemory(&mapped, blocks * block, 0x3, 0, direct, page) == 0,
+            "guest allocation failed");
+    const auto base = reinterpret_cast<uint64_t>(mapped);
+    // Every guest dword holds its own value: bytes the GPU did not write are told apart.
+    const auto guest = [&](uint64_t address) {
+      return 0x0a110000u + static_cast<uint32_t>((address - base) / sizeof(uint32_t));
+    };
+    for (uint64_t i = 0; i < blocks * block / sizeof(uint32_t); i++) {
+      static_cast<uint32_t *>(mapped)[i] = guest(base + i * sizeof(uint32_t));
+    }
+    // The carrier of the `ab` mode starts clear.
+    const auto previous_mask = Common::AbSwitch::Mask();
+    const auto carrier = Common::AbSwitch::Bit(Common::AbSwitch::BARRIER_LITE);
+    const auto set_carrier = [&](bool on) {
+      Common::AbSwitch::g_mask.store(on ? previous_mask | carrier : previous_mask & ~carrier,
+                                     std::memory_order_relaxed);
+    };
+    set_carrier(false);
+    {
+      RenderContext context(m_runtime_context);
+      auto &scheduler = context.GetCommandScheduler();
+      auto &cache = context.GetBufferCache();
+      HW::Context registers{};
+      HW::UserConfig user_config{};
+      HW::Shader shaders{};
+      scheduler.Begin(registers, user_config, shaders);
+      context.InitializeGpu(nullptr);
+      auto &gpu = context.GetGpu();
+      Access::SetRegrow(cache, 0, 0, 0);
+      Access::SetStageInvalidations(cache, Stage::Off, mib);
+      Access::SetStageFault(cache, false);
+      // Stages A to C are about the staged route by itself; the raced read is stage D.
+      Access::SetStageRace(cache, false, -1);
+      context.SetUnmapModesForTest(Modes::UNMAP_OFF, Modes::UNMAP_OFF, false);
+      // The constructor makes the ring only while the exported switch is not off.
+      Require(name, "no ring while off",
+              std::getenv("KYTY_STAGE_LARGE_INVALIDATION_READBACKS") != nullptr ||
+                  !Access::HasStageRing(cache),
+              "the switch's staging ring exists although the switch is off");
+      uint64_t next_block = 0;
+      const auto new_block = [&] {
+        Require(name, "blocks", next_block < blocks, "the test ran out of guest blocks");
+        return base + next_block++ * block;
+      };
+      // The GPU-written ranges of a block: one of `large` bytes that holds two values, so that
+      // a copy read one cache line off shows at their border and at the range's end, and a
+      // small one behind a gap, so that the readback has two copy regions.
+      constexpr uint64_t first = 0x1000, second = 0x1a0000, tail = 0x10000;
+      constexpr uint64_t big = 0x140000, minor = 0xa0000; // 1.31 MiB and 704 KiB with the tail.
+      struct Range {
+        uint64_t offset, size;
+        uint32_t value;
+      };
+      const auto ranges_of = [&](uint64_t at, uint64_t large) {
+        const auto tag = static_cast<uint32_t>((at - base) / block) << 8;
+        const auto head = large / 4 * 3;
+        return std::array<Range, 3>{{{first, head, 0xa0000000u | tag},
+                                     {first + head, large - head, 0xb0000000u | tag},
+                                     {second, tail, 0xc0000000u | tag}}};
+      };
+      const auto gpu_write = [&](uint64_t at, uint64_t large) {
+        for (const auto &range : ranges_of(at, large)) {
+          const auto bound = cache.ObtainBuffer(at + range.offset, range.size, true, false);
+          Require(name, "written binding", bound.first != nullptr, "written binding failed");
+          cache.FillBuffer(at + range.offset, range.size, range.value, false);
+        }
+        Require(name, "written",
+                cache.IsRegionGpuModified(at + first, large) &&
+                    cache.IsRegionGpuModified(at + second, tail),
+                "the GPU fills left no GPU-written bytes");
+      };
+      // The dwords of the block that differ from what the readback has to leave in guest
+      // memory: the GPU's value in the written ranges, the guest's own dword everywhere else.
+      const auto wrong_dwords = [&](uint64_t at, uint64_t large) {
+        std::vector<uint32_t> dwords(block / sizeof(uint32_t));
+        Require(name, "backing", Memory::TryReadBacking(at, dwords.data(), block),
+                "guest backing is unreadable");
+        const auto ranges = ranges_of(at, large);
+        uint64_t wrong = 0;
+        for (uint64_t i = 0; i < dwords.size(); i++) {
+          const auto offset = i * sizeof(uint32_t);
+          auto expected = guest(at + offset);
+          for (const auto &range : ranges) {
+            if (offset >= range.offset && offset - range.offset < range.size) {
+              expected = range.value;
+            }
+          }
+          wrong += dwords[i] != expected ? 1 : 0;
+        }
+        return wrong;
+      };
+      enum class Via { Unmap, Invalidate };
+      struct Outcome {
+        uint64_t wrong;
+        BufferCache::StageInvalidationTotals delta;
+      };
+      const auto difference = [](const BufferCache::StageInvalidationTotals &after,
+                                 const BufferCache::StageInvalidationTotals &before) {
+        auto delta = after;
+        delta.in_place -= before.in_place;
+        delta.in_place_bytes -= before.in_place_bytes;
+        delta.staged -= before.staged;
+        delta.staged_bytes -= before.staged_bytes;
+        delta.verified -= before.verified;
+        delta.verified_bytes -= before.verified_bytes;
+        delta.dedicated -= before.dedicated;
+        delta.raced -= before.raced;
+        delta.raced_bytes -= before.raced_bytes;
+        delta.race_done -= before.race_done;
+        return delta;
+      };
+      // One block: GPU-written, then read back by a guest unmap or by a host invalidation of
+      // the whole block (the route a large write into mapped memory takes).
+      // `settle`: the fills complete before the readback, so that its last writer is in an
+      // earlier tick than the staged copy (what the raced read needs).
+      const auto run = [&](uint64_t large, Via via, bool settle = false) {
+        const auto at = new_block();
+        context.MapMemory(at, block);
+        (void)cache.FindBuffer(at, block);
+        gpu_write(at, large);
+        if (settle) {
+          gpu.SendCommandSync([&] { scheduler.Finish(); });
+        }
+        const auto before = cache.GetStageInvalidationTotals();
+        if (via == Via::Unmap) {
+          context.UnmapMemory(at, block);
+        } else {
+          Require(name, "invalidate", context.InvalidateMemory(at, block),
+                  "the host invalidation did not reach the caches");
+        }
+        Outcome outcome{};
+        outcome.delta = difference(cache.GetStageInvalidationTotals(), before);
+        outcome.wrong = wrong_dwords(at, large);
+        if (via == Via::Invalidate) {
+          Require(name, "published", !cache.IsRegionGpuModified(at, block),
+                  "an invalidation left GPU-written bytes unpublished");
+          context.UnmapMemory(at, block);
+        }
+        Require(name, "unmapped", !context.IsMapped(at, block), "an unmap left its range mapped");
+        return outcome;
+      };
+      const auto expect = [&](const char *stage, const Outcome &outcome, uint64_t in_place,
+                              uint64_t staged, uint64_t verified, uint64_t dirty) {
+        Require(name, stage, outcome.wrong == 0,
+                "guest memory does not hold the GPU's bytes in the written ranges and the "
+                "guest's own bytes everywhere else");
+        Require(name, stage,
+                outcome.delta.in_place == in_place && outcome.delta.staged == staged &&
+                    outcome.delta.verified == verified &&
+                    outcome.delta.in_place_bytes == in_place * dirty &&
+                    outcome.delta.staged_bytes == staged * dirty &&
+                    outcome.delta.verified_bytes == verified * dirty,
+                "the readback did not take the route the stage expects, or was not counted so");
+      };
+
+      if (detect != 0) {
+        context.SetUnmapModesForTest(detect == 2 ? Modes::UNMAP_ON : Modes::UNMAP_OFF,
+                                     Modes::UNMAP_OFF, false);
+        Access::SetStageInvalidations(cache, Stage::Verify, mib);
+        Access::SetStageFault(cache, true);
+        (void)run(big, Via::Unmap);
+        Fail(name, "verify detection",
+             "the verify mode did not end the process on a staged copy that differs from the "
+             "in-place read");
+      }
+
+      // A. Every mode, at an unmap and at a host invalidation, with the unmap's full drain
+      // (GPU idle, nothing recorded) and without it (KYTY_UNMAP_RANGED on: the fills are still
+      // in the open command buffer when the readback runs).
+      for (const auto ranged : {Modes::UNMAP_OFF, Modes::UNMAP_ON}) {
+        context.SetUnmapModesForTest(ranged, Modes::UNMAP_OFF, false);
+        for (const auto via : {Via::Unmap, Via::Invalidate}) {
+          Access::SetStageInvalidations(cache, Stage::Off, mib);
+          expect("off", run(big, via), 1, 0, 0, big + tail);
+          expect("off, below the threshold", run(minor, via), 0, 0, 0, minor + tail);
+          Access::SetStageInvalidations(cache, Stage::On, mib);
+          expect("on", run(big, via), 0, 1, 0, big + tail);
+          expect("on, below the threshold", run(minor, via), 0, 0, 0, minor + tail);
+          Access::SetStageInvalidations(cache, Stage::On, 512 * 1024);
+          expect("on, threshold 512 KiB", run(minor, via), 0, 1, 0, minor + tail);
+          Access::SetStageInvalidations(cache, Stage::Verify, mib);
+          expect("verify", run(big, via), 1, 0, 1, big + tail);
+          Access::SetStageInvalidations(cache, Stage::Verify, 512 * 1024);
+          expect("verify, threshold 512 KiB", run(minor, via), 1, 0, 1, minor + tail);
+          Access::SetStageInvalidations(cache, Stage::Ab, mib);
+          expect("ab, bit clear", run(big, via), 1, 0, 0, big + tail);
+          set_carrier(true);
+          expect("ab, bit set", run(big, via), 0, 1, 0, big + tail);
+          set_carrier(false);
+        }
+      }
+      context.SetUnmapModesForTest(Modes::UNMAP_OFF, Modes::UNMAP_OFF, false);
+      Require(name, "ring", Access::HasStageRing(cache),
+              "a staged invalidation did not make the switch's own ring");
+
+      // B. The ring: laps of a small one, and a readback that does not fit it.
+      const auto replace_ring = [&](uint64_t bytes) {
+        gpu.SendCommandSync([&] { scheduler.Finish(); });
+        Access::SetStageRing(cache, bytes);
+      };
+      replace_ring(3 * mib);
+      const auto before_laps = cache.GetStageInvalidationTotals();
+      Access::SetStageInvalidations(cache, Stage::On, mib);
+      for (int i = 0; i < 5; i++) {
+        expect("on, ring laps", run(big, Via::Unmap), 0, 1, 0, big + tail);
+      }
+      Access::SetStageInvalidations(cache, Stage::Verify, mib);
+      for (int i = 0; i < 3; i++) {
+        expect("verify, ring laps", run(big, Via::Unmap), 1, 0, 1, big + tail);
+      }
+      Require(name, "ring laps",
+              cache.GetStageInvalidationTotals().dedicated == before_laps.dedicated,
+              "a readback that fits the ring was given a staging buffer of its own");
+      replace_ring(mib);
+      Access::SetStageInvalidations(cache, Stage::On, mib);
+      expect("on, larger than the ring", run(big, Via::Unmap), 0, 1, 0, big + tail);
+      Access::SetStageInvalidations(cache, Stage::Verify, mib);
+      expect("verify, larger than the ring", run(big, Via::Unmap), 1, 0, 1, big + tail);
+      Require(name, "larger than the ring",
+              cache.GetStageInvalidationTotals().dedicated == before_laps.dedicated + 2,
+              "a readback larger than the ring was not given a staging buffer of its own");
+      replace_ring(64 * mib);
+
+      // C. The injected fault is a real one: without verify it leaves wrong bytes.
+      Access::SetStageInvalidations(cache, Stage::On, mib);
+      Access::SetStageFault(cache, true);
+      {
+        const auto faulty = run(big, Via::Unmap);
+        Require(name, "injected fault", faulty.wrong != 0 && faulty.delta.staged == 1,
+                "the injected fault left guest memory right: it could not show that verify "
+                "detects a wrong staged copy");
+      }
+      Access::SetStageFault(cache, false);
+
+      // D. The raced read (KYTY_STAGE_INVALIDATION_RACE): with the last writer in an earlier
+      // tick, a staged readback reads in place while its copy is queued and takes the rest
+      // from the copy. The number of 64 KiB pieces read in place is forced, so that the border
+      // between the two sides falls into the ranges, behind the last one (the copy is then
+      // not waited for) and before the first one.
+      constexpr uint64_t piece = 64 * 1024;
+      const auto expect_race = [&](const char *stage, const Outcome &outcome, uint64_t pieces) {
+        const auto all = big + tail;
+        const auto &delta = outcome.delta;
+        expect(stage, outcome, 0, 1, 0, all);
+        Require(name, stage,
+                pieces == 0 ? delta.raced == 0 && delta.raced_bytes == 0 && delta.race_done == 0
+                : pieces * piece >= all
+                    ? delta.raced == 1 && delta.raced_bytes == all && delta.race_done == 1
+                    : delta.raced == 1 && delta.raced_bytes != 0 &&
+                          delta.raced_bytes <= pieces * piece && delta.race_done == 0,
+                "the raced read did not read the forced pieces in place, or was not counted so");
+      };
+      Access::SetStageInvalidations(cache, Stage::On, mib);
+      context.SetUnmapModesForTest(Modes::UNMAP_OFF, Modes::UNMAP_OFF, false);
+      for (const auto via : {Via::Unmap, Via::Invalidate}) {
+        for (const int64_t pieces : {3, 15, 17, 1000, 0}) {
+          Access::SetStageRace(cache, true, pieces);
+          expect_race("race, forced pieces", run(big, via, true), static_cast<uint64_t>(pieces));
+        }
+        // As the game runs it: in place until the copy's tick has completed.
+        Access::SetStageRace(cache, true, -1);
+        expect("race", run(big, via, true), 0, 1, 0, big + tail);
+      }
+      context.SetUnmapModesForTest(Modes::UNMAP_ON, Modes::UNMAP_OFF, false);
+      for (const auto via : {Via::Unmap, Via::Invalidate}) {
+        for (const int64_t pieces : {3, 1000}) {
+          Access::SetStageRace(cache, true, pieces);
+          expect_race("race, forced pieces, ranged unmaps", run(big, via, true),
+                      static_cast<uint64_t>(pieces));
+        }
+        // The fills are still in the open command buffer: nothing can be read in place before
+        // the copy's own tick, and the readback is a staged one as in stage A.
+        expect_race("race, writer in the copy's tick", run(big, via), 0);
+      }
+      context.SetUnmapModesForTest(Modes::UNMAP_OFF, Modes::UNMAP_OFF, false);
+      // The rest of a raced readback is the staged copy's, and a readback that read everything
+      // in place does not use the copy: the injected fault shows in the first only.
+      Access::SetStageFault(cache, true);
+      Access::SetStageRace(cache, true, 3);
+      {
+        const auto faulty = run(big, Via::Unmap, true);
+        Require(name, "race, injected fault", faulty.wrong != 0 && faulty.delta.raced == 1,
+                "the rest of a raced readback did not come from the staged copy");
+      }
+      Access::SetStageRace(cache, true, 1000);
+      {
+        const auto clean = run(big, Via::Unmap, true);
+        Require(name, "race, injected fault unused",
+                clean.wrong == 0 && clean.delta.race_done == 1,
+                "a readback that read everything in place used the staged copy");
+      }
+      Access::SetStageFault(cache, false);
+      // A readback larger than the ring that reads everything in place: its copy writes into a
+      // buffer the readback owns, and is waited for all the same.
+      replace_ring(mib);
+      {
+        const auto outcome = run(big, Via::Unmap, true);
+        expect_race("race, larger than the ring", outcome, 1000);
+        Require(name, "race, larger than the ring", outcome.delta.dedicated == 1,
+                "a readback larger than the ring was not given a staging buffer of its own");
+      }
+      replace_ring(64 * mib);
+      Access::SetStageRace(cache, false, -1);
+      Access::SetStageInvalidations(cache, Stage::Off, mib);
+
+      const auto totals = cache.GetStageInvalidationTotals();
+      std::printf("[gpu]     %-32s in_place=%" PRIu64 " staged=%" PRIu64 " verified=%" PRIu64
+                  " verified_kib=%" PRIu64 " dedicated=%" PRIu64 " raced=%" PRIu64
+                  " raced_kib=%" PRIu64 " race_done=%" PRIu64 " blocks=%" PRIu64 "\n",
+                  name, totals.in_place, totals.staged, totals.verified,
+                  totals.verified_bytes / 1024, totals.dedicated, totals.raced,
+                  totals.raced_bytes / 1024, totals.race_done, next_block);
+      gpu.SendCommandSync([&] { scheduler.Finish(); });
+      context.UnmapMemory(base, blocks * block);
+      scheduler.Finish();
+    }
+    Common::AbSwitch::g_mask.store(previous_mask, std::memory_order_relaxed);
+    Require(name, "release",
+            Memory::KernelMunmap(base, blocks * block) == 0 &&
+                Memory::KernelReleaseDirectMemory(direct, blocks * block) == 0,
+            "guest allocation release failed");
+    std::printf("[gpu]     %-32s ok\n", name);
+  }
+
+  // combat-60 package "unmap", build 3 step A: KYTY_UNMAP_DEAD_CENSUS=1. For an unmap whose
+  // download held GPU-written bytes the census follows the direct memory behind the range and
+  // names what becomes of it (dead, live, alias, mixed, other, open). It only keeps books:
+  // what the guest can observe is the same with and without it.
+  void CheckUnmapDeadCensus() {
+    constexpr const char *name = "UnmapDeadCensus";
+    namespace Memory = LibKernel::Memory;
+    using Modes = RenderContext;
+    using Totals = Memory::UnmapDeadCensusTotals;
+    constexpr uint64_t page = BufferCache::CACHING_PAGESIZE;
+    constexpr uint64_t block = 0x40000;
+    constexpr uint64_t mib = 1024 * 1024;
+    constexpr int fixed = 0x10;
+    constexpr uint32_t guest_value = 0x6e500000u;
+    static_assert(block % page == 0);
+    EnsureRuntimeContext();
+    const char *exported_text = std::getenv("KYTY_UNMAP_DEAD_CENSUS");
+    const bool exported =
+        exported_text != nullptr && exported_text[0] == '1' && exported_text[1] == '\0';
+    {
+      RenderContext context(m_runtime_context);
+      auto &scheduler = context.GetCommandScheduler();
+      auto &cache = context.GetBufferCache();
+      HW::Context registers{};
+      HW::UserConfig user_config{};
+      HW::Shader shaders{};
+      scheduler.Begin(registers, user_config, shaders);
+      context.InitializeGpu(nullptr);
+      auto &gpu = context.GetGpu();
+      BufferCacheTestAccess::SetRegrow(cache, 0, 0, 0);
+      BufferCacheTestAccess::SetStageInvalidations(cache, BufferCache::StageInvalidations::Off,
+                                                   mib);
+      context.SetUnmapModesForTest(Modes::UNMAP_OFF, Modes::UNMAP_OFF, false);
+      Memory::InstallGpuResources(&context);
+
+      struct Mapping {
+        int64_t offset = -1;
+        uint64_t at = 0, size = 0;
+      };
+      const auto map_at = [&](int64_t offset, uint64_t size, uint64_t at) {
+        void *address = reinterpret_cast<void *>(at);
+        Require(name, "map",
+                Memory::KernelMapDirectMemory(&address, size, 0x3, at != 0 ? fixed : 0, offset,
+                                              page) == 0 &&
+                    (at == 0 || reinterpret_cast<uint64_t>(address) == at),
+                "direct memory could not be mapped");
+        return reinterpret_cast<uint64_t>(address);
+      };
+      // New direct memory at a new address, every dword the guest's value, cached.
+      const auto map_new = [&](uint64_t size, int64_t from = 0, int64_t to = -1) {
+        Mapping mapping;
+        mapping.size = size;
+        Require(name, "allocate",
+                Memory::KernelAllocateDirectMemory(
+                    from, to < 0 ? static_cast<int64_t>(Memory::KernelGetDirectMemorySize()) : to,
+                    size, page, 0, &mapping.offset) == 0,
+                "direct memory could not be allocated");
+        mapping.at = map_at(mapping.offset, size, 0);
+        std::fill_n(reinterpret_cast<uint32_t *>(mapping.at), size / sizeof(uint32_t),
+                    guest_value);
+        (void)cache.FindBuffer(mapping.at, size);
+        return mapping;
+      };
+      const auto gpu_fill = [&](uint64_t address, uint32_t value) {
+        const auto bound = cache.ObtainBuffer(address, sizeof(uint32_t), true, false);
+        Require(name, "written binding", bound.first != nullptr, "written binding failed");
+        cache.FillBuffer(address, sizeof(uint32_t), value, false);
+        Require(name, "written", cache.IsRegionGpuModified(address, sizeof(uint32_t)),
+                "the GPU fill left no GPU-written bytes");
+      };
+      const auto backing = [&](uint64_t address) {
+        uint32_t value = 0;
+        Require(name, "backing", Memory::TryReadBacking(address, &value, sizeof(value)),
+                "guest backing is unreadable");
+        return value;
+      };
+      // The title's decommit: a reservation over the mapped range.
+      const auto reserve = [&](uint64_t at, uint64_t size) {
+        void *address = reinterpret_cast<void *>(at);
+        Require(name, "reserve",
+                Memory::KernelReserveVirtualRange(&address, size, fixed, 0) == 0 &&
+                    reinterpret_cast<uint64_t>(address) == at,
+                "the reservation over a mapped range failed");
+      };
+      const auto release = [&](int64_t offset, uint64_t size) {
+        Require(name, "release", Memory::KernelReleaseDirectMemory(offset, size) == 0,
+                "direct memory could not be released");
+      };
+      const auto unmap = [&](uint64_t at, uint64_t size) {
+        Require(name, "munmap", Memory::KernelMunmap(at, size) == 0,
+                "a range could not be unmapped");
+      };
+      const auto difference = [](const Totals &after, const Totals &before) {
+        Totals delta = after;
+        delta.commands -= before.commands;
+        delta.bytes -= before.bytes;
+        delta.dead -= before.dead;
+        delta.dead_bytes -= before.dead_bytes;
+        delta.live -= before.live;
+        delta.live_bytes -= before.live_bytes;
+        delta.alias -= before.alias;
+        delta.alias_bytes -= before.alias_bytes;
+        delta.mixed -= before.mixed;
+        delta.mixed_bytes -= before.mixed_bytes;
+        delta.other -= before.other;
+        delta.other_bytes -= before.other_bytes;
+        delta.reused -= before.reused;
+        delta.reused_bytes -= before.reused_bytes;
+        delta.anomalies -= before.anomalies;
+        return delta;
+      };
+      // What a stage expects of the census since `before`: the commands seen, how many of them
+      // were resolved into each class, and how many records are open now.
+      struct Expected {
+        uint64_t commands = 0, dead = 0, live = 0, alias = 0, mixed = 0, other = 0, open = 0;
+      };
+      const auto expect = [&](const char *stage, const Totals &before, const Expected &expected) {
+        const auto now = Memory::GetUnmapDeadCensusTotals();
+        const auto delta = difference(now, before);
+        Require(name, stage,
+                delta.commands == expected.commands && delta.dead == expected.dead &&
+                    delta.live == expected.live && delta.alias == expected.alias &&
+                    delta.mixed == expected.mixed && delta.other == expected.other &&
+                    now.open == expected.open && delta.anomalies == 0,
+                "the census did not count the unmap as the stage expects");
+        Require(name, stage,
+                (delta.commands == 0) == (delta.bytes == 0) &&
+                    delta.bytes >= delta.commands * sizeof(uint32_t) &&
+                    (delta.dead == 0) == (delta.dead_bytes == 0) &&
+                    (delta.live == 0) == (delta.live_bytes == 0) &&
+                    (delta.alias == 0) == (delta.alias_bytes == 0) &&
+                    (delta.mixed == 0) == (delta.mixed_bytes == 0) &&
+                    (delta.other == 0) == (delta.other_bytes == 0) &&
+                    (now.open == 0) == (now.open_bytes == 0),
+                "the census counted commands without their bytes, or bytes without commands");
+        return delta;
+      };
+
+      // A. Off: nothing is counted, and the guest sees the GPU's dword in direct memory that is
+      // mapped again (the unmap copied it out).
+      const auto decommit_and_map_again = [&](uint32_t value) {
+        const auto mapping = map_new(block);
+        gpu_fill(mapping.at + 0x100, value);
+        const auto downloads = context.GetUnmapTotals();
+        reserve(mapping.at, block);
+        const auto downloaded = context.GetUnmapTotals().downloads - downloads.downloads;
+        (void)map_at(mapping.offset, block, mapping.at);
+        const bool visible = backing(mapping.at + 0x100) == value &&
+                             backing(mapping.at + 0x104) == guest_value;
+        unmap(mapping.at, block);
+        release(mapping.offset, block);
+        return downloaded == 1 && visible;
+      };
+      Memory::SetUnmapDeadCensusForTest(false);
+      {
+        const auto before = Memory::GetUnmapDeadCensusTotals();
+        Require(name, "off: guest view", decommit_and_map_again(0xdead0ff0u),
+                "direct memory mapped again does not show the GPU's dword");
+        const auto mapping = map_new(block);
+        gpu_fill(mapping.at + 0x100, 0xdead0ff1u);
+        reserve(mapping.at, block);
+        release(mapping.offset, block);
+        unmap(mapping.at, block);
+        (void)expect("off", before, {});
+      }
+
+      Memory::SetUnmapDeadCensusForTest(true);
+      Require(name, "on: guest view", decommit_and_map_again(0xdead0a11u),
+              "with the census on, direct memory mapped again does not show the GPU's dword");
+      Require(name, "start", Memory::GetUnmapDeadCensusTotals().open == 0,
+              "a record of an earlier stage is still open");
+
+      // B. dead: the decommit, then the release of the direct memory. The record is open in
+      // between, and the released range counts as reused when it is mapped again.
+      {
+        const auto before = Memory::GetUnmapDeadCensusTotals();
+        const auto mapping = map_new(block);
+        gpu_fill(mapping.at + 0x100, 0xdead0001u);
+        reserve(mapping.at, block);
+        const auto opened = expect("dead: opened", before, {1, 0, 0, 0, 0, 0, 1});
+        release(mapping.offset, block);
+        const auto resolved = expect("dead", before, {1, 1, 0, 0, 0, 0, 0});
+        Require(name, "dead: bytes",
+                resolved.dead_bytes == opened.bytes && resolved.reused == 0,
+                "the dead record does not carry the bytes of its command");
+        unmap(mapping.at, block);
+        // The same direct memory, allocated and mapped again.
+        const auto again = map_new(block, mapping.offset, mapping.offset + block);
+        Require(name, "dead: same memory", again.offset == mapping.offset,
+                "the released direct memory was not handed out again");
+        const auto reused = expect("dead: reused", before, {1, 1, 0, 0, 0, 0, 0});
+        Require(name, "dead: reused", reused.reused == 1 && reused.reused_bytes == block,
+                "the new mapping of a dead record's memory was not counted as reuse");
+        unmap(again.at, block);
+        release(again.offset, block);
+        (void)expect("dead: clean unmap", before, {1, 1, 0, 0, 0, 0, 0});
+      }
+      // C. dead, other ways to get there: munmap then release; a release of memory that is
+      // still mapped (the release unmaps it); a release in two halves; a decommit of a part of
+      // the mapping.
+      {
+        const auto before = Memory::GetUnmapDeadCensusTotals();
+        auto mapping = map_new(block);
+        gpu_fill(mapping.at + 0x100, 0xdead0002u);
+        unmap(mapping.at, block);
+        (void)expect("dead by munmap: opened", before, {1, 0, 0, 0, 0, 0, 1});
+        release(mapping.offset, block);
+        (void)expect("dead by munmap", before, {1, 1, 0, 0, 0, 0, 0});
+
+        mapping = map_new(block);
+        gpu_fill(mapping.at + 0x100, 0xdead0003u);
+        release(mapping.offset, block);
+        (void)expect("dead by release of mapped memory", before, {2, 2, 0, 0, 0, 0, 0});
+
+        mapping = map_new(2 * block);
+        gpu_fill(mapping.at + 0x100, 0xdead0004u);
+        gpu_fill(mapping.at + block + 0x100, 0xdead0005u);
+        reserve(mapping.at, 2 * block);
+        release(mapping.offset, block);
+        (void)expect("dead in two releases: first", before, {3, 2, 0, 0, 0, 0, 1});
+        release(mapping.offset + static_cast<int64_t>(block), block);
+        (void)expect("dead in two releases", before, {3, 3, 0, 0, 0, 0, 0});
+        unmap(mapping.at, 2 * block);
+
+        mapping = map_new(2 * block);
+        gpu_fill(mapping.at + block + 0x100, 0xdead0006u);
+        reserve(mapping.at + block, block);
+        (void)expect("dead, part of a mapping: opened", before, {4, 3, 0, 0, 0, 0, 1});
+        release(mapping.offset, 2 * block); // Unmaps the first half, which holds no GPU bytes.
+        (void)expect("dead, part of a mapping", before, {4, 4, 0, 0, 0, 0, 0});
+        unmap(mapping.at + block, block);
+      }
+      // D. live: the direct memory is mapped again before any release.
+      {
+        const auto before = Memory::GetUnmapDeadCensusTotals();
+        const auto mapping = map_new(block);
+        gpu_fill(mapping.at + 0x100, 0x11fe0001u);
+        reserve(mapping.at, block);
+        const auto other = map_at(mapping.offset, block, 0); // At another address.
+        const auto resolved = expect("live", before, {1, 0, 1, 0, 0, 0, 0});
+        Require(name, "live: bytes", resolved.live_bytes == resolved.bytes,
+                "the live record does not carry the bytes of its command");
+        Require(name, "live: guest view", backing(other + 0x100) == 0x11fe0001u,
+                "the new mapping does not show the GPU's dword");
+        unmap(other, block);
+        release(mapping.offset, block);
+        unmap(mapping.at, block);
+        (void)expect("live: clean unmaps", before, {1, 0, 1, 0, 0, 0, 0});
+      }
+      // E. alias: the same pages are mapped at a second address when the first one goes.
+      {
+        const auto before = Memory::GetUnmapDeadCensusTotals();
+        const auto mapping = map_new(block);
+        const auto second = map_at(mapping.offset, block, 0);
+        Require(name, "alias: two addresses", second != mapping.at,
+                "the second mapping of the pages is at the first one's address");
+        gpu_fill(mapping.at + 0x100, 0xa11a0001u);
+        reserve(mapping.at, block);
+        (void)expect("alias", before, {1, 0, 0, 1, 0, 0, 0});
+        Require(name, "alias: guest view", backing(second + 0x100) == 0xa11a0001u,
+                "the other mapping does not show the GPU's dword");
+        unmap(second, block);
+        release(mapping.offset, block);
+        unmap(mapping.at, block);
+        (void)expect("alias: clean unmaps", before, {1, 0, 0, 1, 0, 0, 0});
+      }
+      // F. mixed: one half released, the other mapped again.
+      {
+        const auto before = Memory::GetUnmapDeadCensusTotals();
+        const auto mapping = map_new(2 * block);
+        gpu_fill(mapping.at + 0x100, 0x313d0001u);
+        gpu_fill(mapping.at + block + 0x100, 0x313d0002u);
+        reserve(mapping.at, 2 * block);
+        release(mapping.offset, block);
+        (void)expect("mixed: released half", before, {1, 0, 0, 0, 0, 0, 1});
+        const auto half = mapping.offset + static_cast<int64_t>(block);
+        (void)map_at(half, block, mapping.at + block);
+        (void)expect("mixed", before, {1, 0, 0, 0, 1, 0, 0});
+        Require(name, "mixed: guest view", backing(mapping.at + block + 0x100) == 0x313d0002u,
+                "the half mapped again does not show the GPU's dword");
+        unmap(mapping.at, 2 * block);
+        release(half, block);
+      }
+      // G. other: flexible memory has no direct memory behind it.
+      {
+        const auto before = Memory::GetUnmapDeadCensusTotals();
+        void *flexible = nullptr;
+        Require(name, "flexible map",
+                Memory::KernelMapNamedFlexibleMemory(&flexible, block, 0x02, 0,
+                                                     "dead-census") == 0,
+                "flexible memory could not be mapped");
+        const auto at = reinterpret_cast<uint64_t>(flexible);
+        std::fill_n(reinterpret_cast<uint32_t *>(at), block / sizeof(uint32_t), guest_value);
+        (void)cache.FindBuffer(at, block);
+        gpu_fill(at + 0x100, 0x07e40001u);
+        unmap(at, block);
+        (void)expect("other", before, {1, 0, 0, 0, 0, 1, 0});
+      }
+      // H. An unmap without GPU-written bytes opens nothing; a record that nothing resolves
+      // stays open (and is printed as such), until its memory is released at last.
+      {
+        const auto before = Memory::GetUnmapDeadCensusTotals();
+        auto mapping = map_new(block);
+        reserve(mapping.at, block);
+        release(mapping.offset, block);
+        unmap(mapping.at, block);
+        (void)expect("no GPU bytes", before, {});
+
+        mapping = map_new(block);
+        gpu_fill(mapping.at + 0x100, 0x09e40001u);
+        reserve(mapping.at, block);
+        (void)expect("open", before, {1, 0, 0, 0, 0, 0, 1});
+        std::printf("[gpu]     %-32s the lines of the census (one record open):\n", name);
+        Memory::DrainUnmapDeadCensus(true);
+        release(mapping.offset, block);
+        (void)expect("open, then released", before, {1, 1, 0, 0, 0, 0, 0});
+        unmap(mapping.at, block);
+      }
+      Memory::DrainUnmapDeadCensus(true);
+      const auto totals = Memory::GetUnmapDeadCensusTotals();
+      std::printf("[gpu]     %-32s readbacks=%" PRIu64 " dead=%" PRIu64 " live=%" PRIu64
+                  " alias=%" PRIu64 " mixed=%" PRIu64 " other=%" PRIu64 " open=%" PRIu64
+                  " reused=%" PRIu64 " anomalies=%" PRIu64 "\n",
+                  name, totals.commands, totals.dead, totals.live, totals.alias, totals.mixed,
+                  totals.other, totals.open, totals.reused, totals.anomalies);
+      Memory::SetUnmapDeadCensusForTest(exported);
+      Memory::InstallGpuResources(nullptr);
+      gpu.SendCommandSync([&] { scheduler.Finish(); });
+      scheduler.Finish();
+    }
+    std::printf("[gpu]     %-32s ok\n", name);
+  }
+
+  // combat-60 package "unmap", build 3 step B1: KYTY_UNMAP_DEFER (kernel/memory.h), through the
+  // kernel's own entry points as UFC 6 uses them. `detect` 1-5: verify with what a wrong
+  // implementation would do; each has to end the process with an "unmap-defer-verify: UNSAFE"
+  // line (1 a wrong physical offset, 2 the alias test left out, 3 the publication ahead of a
+  // mapping left out, 4 an emulator read of a pending range's backing, 5 a GPU write over a
+  // pending range that resolved nothing).
+  void CheckUnmapDefer(int detect) {
+    constexpr const char *name = "UnmapDefer";
+    namespace Memory = LibKernel::Memory;
+    using Modes = RenderContext;
+    using Mode = Memory::UnmapDeferMode;
+    using Reason = Memory::UnmapDeferReason;
+    using Totals = Memory::UnmapDeferTotals;
+    constexpr uint64_t page = BufferCache::CACHING_PAGESIZE;
+    constexpr uint64_t block = 0x40000;
+    constexpr uint64_t mib = 1024 * 1024;
+    constexpr uint64_t dword = sizeof(uint32_t);
+    constexpr int fixed = 0x10;
+    constexpr uint32_t guest_value = 0x6ef00000u;
+    constexpr uint32_t pattern = 0xDEFE22EDu;
+    static_assert(block % page == 0);
+    EnsureRuntimeContext();
+    const uint64_t initial_mask = Common::AbSwitch::Mask();
+    {
+      RenderContext context(m_runtime_context);
+      auto &scheduler = context.GetCommandScheduler();
+      auto &cache = context.GetBufferCache();
+      HW::Context registers{};
+      HW::UserConfig user_config{};
+      HW::Shader shaders{};
+      scheduler.Begin(registers, user_config, shaders);
+      context.InitializeGpu(nullptr);
+      auto &gpu = context.GetGpu();
+      BufferCacheTestAccess::SetRegrow(cache, 0, 0, 0);
+      BufferCacheTestAccess::SetStageInvalidations(cache, BufferCache::StageInvalidations::Off,
+                                                   mib);
+      context.SetUnmapModesForTest(Modes::UNMAP_OFF, Modes::UNMAP_OFF, false);
+      Memory::SetUnmapDeferForTest(Mode::Off, false, false, 0);
+      Memory::InstallGpuResources(&context);
+
+      struct Mapping {
+        int64_t offset = -1;
+        uint64_t at = 0, size = 0;
+      };
+      const auto map_at = [&](int64_t offset, uint64_t size, uint64_t at) {
+        void *address = reinterpret_cast<void *>(at);
+        Require(name, "map",
+                Memory::KernelMapDirectMemory(&address, size, 0x3, at != 0 ? fixed : 0, offset,
+                                              page) == 0 &&
+                    (at == 0 || reinterpret_cast<uint64_t>(address) == at),
+                "direct memory could not be mapped");
+        return reinterpret_cast<uint64_t>(address);
+      };
+      const auto allocate = [&](uint64_t size, int64_t from = 0, int64_t to = -1) {
+        int64_t offset = -1;
+        Require(name, "allocate",
+                Memory::KernelAllocateDirectMemory(
+                    from, to < 0 ? static_cast<int64_t>(Memory::KernelGetDirectMemorySize()) : to,
+                    size, page, 0, &offset) == 0,
+                "direct memory could not be allocated");
+        return offset;
+      };
+      // New direct memory at a new address, every dword the guest's value; `cached` bytes of it
+      // in a buffer.
+      const auto map_new = [&](uint64_t size, uint64_t cached = 0) {
+        Mapping mapping;
+        mapping.size = size;
+        mapping.offset = allocate(size);
+        mapping.at = map_at(mapping.offset, size, 0);
+        std::fill_n(reinterpret_cast<uint32_t *>(mapping.at), size / dword, guest_value);
+        (void)cache.FindBuffer(mapping.at, cached != 0 ? cached : size);
+        return mapping;
+      };
+      const auto gpu_fill = [&](uint64_t address, uint32_t value) {
+        const auto bound = cache.ObtainBuffer(address, dword, true, false);
+        Require(name, "written binding", bound.first != nullptr, "written binding failed");
+        cache.FillBuffer(address, dword, value, false);
+        Require(name, "written", cache.IsRegionGpuModified(address, dword),
+                "the GPU fill left no GPU-written bytes");
+      };
+      const auto backing = [&](uint64_t address) {
+        uint32_t value = 0;
+        Require(name, "backing", Memory::TryReadBacking(address, &value, sizeof(value)),
+                "guest backing is unreadable");
+        return value;
+      };
+      // The title's decommit: a reservation over the mapped range.
+      const auto reserve = [&](uint64_t at, uint64_t size) {
+        void *address = reinterpret_cast<void *>(at);
+        Require(name, "reserve",
+                Memory::KernelReserveVirtualRange(&address, size, fixed, 0) == 0 &&
+                    reinterpret_cast<uint64_t>(address) == at,
+                "the reservation over a mapped range failed");
+      };
+      const auto release = [&](int64_t offset, uint64_t size) {
+        Require(name, "release", Memory::KernelReleaseDirectMemory(offset, size) == 0,
+                "direct memory could not be released");
+      };
+      const auto unmap = [&](uint64_t at, uint64_t size) {
+        Require(name, "munmap", Memory::KernelMunmap(at, size) == 0,
+                "a range could not be unmapped");
+      };
+      // Released direct memory, allocated and mapped again at a new address: what a title finds.
+      const auto map_again = [&](int64_t offset, uint64_t size) {
+        Require(name, "allocate again",
+                allocate(size, offset, offset + static_cast<int64_t>(size)) == offset,
+                "the released direct memory was not handed out again");
+        return map_at(offset, size, 0);
+      };
+      // New memory, the GPU's dword at +0x100, then the decommit.
+      const auto decommit = [&](uint32_t value) {
+        const auto mapping = map_new(block);
+        gpu_fill(mapping.at + 0x100, value);
+        reserve(mapping.at, block);
+        return mapping;
+      };
+      const auto totals = [] { return Memory::GetUnmapDeferTotals(); };
+      const auto resolved = [](const Totals &now, const Totals &before, Reason reason) {
+        const auto index = static_cast<size_t>(reason);
+        return now.resolved[index] - before.resolved[index];
+      };
+      const auto all_resolved = [](const Totals &now, const Totals &before) {
+        uint64_t sum = 0;
+        for (size_t i = 0; i < static_cast<size_t>(Reason::Count); i++) {
+          sum += now.resolved[i] - before.resolved[i];
+        }
+        return sum;
+      };
+      // A deferral was made: one more record with its bytes pending, nothing published.
+      const auto deferred = [&](const char *stage, const Totals &before, uint64_t bytes) {
+        const auto now = totals();
+        Require(name, stage,
+                now.offers == before.offers + 1 && now.records == before.records + 1 &&
+                    now.bytes - before.bytes == bytes && now.pending == before.pending + 1 &&
+                    now.pending_bytes == before.pending_bytes + bytes &&
+                    now.published_bytes == before.published_bytes &&
+                    now.dropped == before.dropped && cache.DeferredUnmaps() >= 1,
+                "the unmap did not leave its GPU-written bytes in the buffer under a record");
+      };
+      const auto finish = [&] {
+        gpu.SendCommandSync([&] { scheduler.Finish(); });
+        scheduler.Finish();
+      };
+
+      if (detect != 0) {
+        // verify, with the protection of the backing alias, and one fault.
+        const uint32_t faults = detect == 1   ? Memory::UnmapDeferFaultOffset
+                                : detect == 2 ? Memory::UnmapDeferFaultAlias
+                                : detect == 3 ? Memory::UnmapDeferFaultMap
+                                              : 0u;
+        Memory::SetUnmapDeferForTest(Mode::Verify, false, true, faults);
+        std::printf("[gpu]     %-32s detect %d: the process has to end with an UNSAFE line\n", name,
+                    detect);
+        std::fflush(stdout);
+        if (detect == 2) {
+          const auto mapping = map_new(block);
+          (void)map_at(mapping.offset, block, 0); // The same pages at a second address.
+          gpu_fill(mapping.at + 0x100, 0xde7ec702u);
+          reserve(mapping.at, block);
+        } else {
+          const auto mapping = decommit(0xde7ec700u + static_cast<uint32_t>(detect));
+          if (detect == 1) {
+            release(mapping.offset, block);
+          } else if (detect == 3) {
+            (void)map_at(mapping.offset, block, 0);
+          } else if (detect == 4) {
+            (void)Memory::TestReadBackingByOffset(static_cast<uint64_t>(mapping.offset) + 0x100);
+          } else {
+            BufferCacheTestAccess::SetDeferSkipUse(cache, true);
+            gpu_fill(mapping.at + 0x100, 0x0bad0005u);
+            finish(); // The GPU has overwritten the record's bytes.
+            release(mapping.offset, block);
+          }
+        }
+        Require(name, "detect", false, "verify did not end the process on the injected fault");
+      }
+
+      // A. Off: no offer, no record; released memory that is allocated again holds the GPU's
+      // dword (the unmap copied it out).
+      {
+        const auto before = totals();
+        const auto mapping = decommit(0xd0ff0001u);
+        release(mapping.offset, block);
+        const auto at = map_again(mapping.offset, block);
+        const auto now = totals();
+        Require(name, "off",
+                backing(at + 0x100) == 0xd0ff0001u && backing(at + 0x104) == guest_value &&
+                    now.offers == before.offers && now.records == before.records &&
+                    cache.DeferredUnmaps() == 0,
+                "with the switch off an unmap was offered a deferral, or did not publish");
+        unmap(at, block);
+        release(mapping.offset, block);
+        unmap(mapping.at, block);
+      }
+
+      Memory::SetUnmapDeferForTest(Mode::On, false, false, 0);
+      // B. The title's sequence: decommit, release. No copy; the record ends with the release,
+      // and the memory holds the bytes from before the GPU's write when it comes back.
+      {
+        const auto before = totals();
+        const auto downloads = context.GetUnmapTotals().downloads;
+        const auto mapping = decommit(0xd0ee0001u);
+        deferred("drop: deferred", before, dword);
+        Require(name, "drop: tracker",
+                context.GetUnmapTotals().downloads == downloads + 1 &&
+                    !cache.IsRegionGpuModified(mapping.at + 0x100, dword),
+                "the deferred bytes are still GPU-modified, or the unmap's download was not counted");
+        release(mapping.offset, block);
+        const auto now = totals();
+        Require(name, "drop: released",
+                now.dropped == before.dropped + 1 &&
+                    now.dropped_bytes == before.dropped_bytes + dword &&
+                    now.pending == before.pending && now.pending_bytes == before.pending_bytes &&
+                    now.published_bytes == before.published_bytes &&
+                    all_resolved(now, before) == 0,
+                "the release did not end the record without a publication");
+        const auto at = map_again(mapping.offset, block);
+        Require(name, "drop: memory",
+                backing(at + 0x100) == guest_value && backing(at + 0x104) == guest_value,
+                "the released memory does not hold the bytes from before the GPU's write");
+        cache.RunGarbageCollector(); // Any look at the records forgets the ended one.
+        Require(name, "drop: forgotten", cache.DeferredUnmaps() == 0,
+                "the buffer cache kept the record of released memory");
+        unmap(at, block);
+        release(mapping.offset, block);
+        unmap(mapping.at, block);
+      }
+      // C. The direct memory is mapped again before any release: published ahead of the view,
+      // after a decommit and after a munmap.
+      for (int pass = 0; pass < 2; pass++) {
+        const auto before = totals();
+        const uint32_t value = 0xd0ee0002u + static_cast<uint32_t>(pass);
+        Mapping mapping;
+        if (pass == 0) {
+          mapping = decommit(value);
+        } else {
+          mapping = map_new(block);
+          gpu_fill(mapping.at + 0x100, value);
+          unmap(mapping.at, block);
+        }
+        deferred("map: deferred", before, dword);
+        const auto other = map_at(mapping.offset, block, 0);
+        const auto now = totals();
+        Require(name, "map",
+                resolved(now, before, Reason::Map) == 1 && all_resolved(now, before) == 1 &&
+                    now.published_bytes == before.published_bytes + dword &&
+                    now.pending == before.pending && now.dropped == before.dropped,
+                "a mapping of the direct memory did not publish the record first");
+        Require(name, "map: guest view",
+                backing(other + 0x100) == value && backing(other + 0x104) == guest_value,
+                "the new mapping does not show the GPU's dword");
+        unmap(other, block);
+        release(mapping.offset, block);
+        if (pass == 0) {
+          unmap(mapping.at, block);
+        }
+      }
+      // D. Other memory is mapped at the guest addresses: published before the cache can see
+      // the addresses as mapped again.
+      {
+        const auto before = totals();
+        const auto mapping = decommit(0xd0ee0004u);
+        deferred("remap: deferred", before, dword);
+        const auto second = allocate(block);
+        (void)map_at(second, block, mapping.at);
+        const auto now = totals();
+        Require(name, "remap",
+                resolved(now, before, Reason::Remap) == 1 && all_resolved(now, before) == 1 &&
+                    now.published_bytes == before.published_bytes + dword &&
+                    now.pending == before.pending,
+                "a new mapping at the guest addresses did not publish the record first");
+        const auto view = map_at(mapping.offset, block, 0);
+        Require(name, "remap: memory",
+                backing(view + 0x100) == 0xd0ee0004u && backing(view + 0x104) == guest_value,
+                "the record's direct memory does not hold the GPU's dword");
+        unmap(view, block);
+        unmap(mapping.at, block);
+        release(mapping.offset, block);
+        release(second, block);
+      }
+      // E. The cache is asked for the guest addresses: published first.
+      {
+        const auto before = totals();
+        const auto mapping = decommit(0xd0ee0005u);
+        deferred("use: deferred", before, dword);
+        (void)cache.ObtainBuffer(mapping.at + 0x100, dword, false, false);
+        const auto now = totals();
+        Require(name, "use",
+                resolved(now, before, Reason::Bind) == 1 && all_resolved(now, before) == 1 &&
+                    now.published_bytes == before.published_bytes + dword &&
+                    now.pending == before.pending && cache.DeferredUnmaps() == 0,
+                "a binding over the guest addresses did not publish the record first");
+        const auto view = map_at(mapping.offset, block, 0);
+        Require(name, "use: memory", backing(view + 0x100) == 0xd0ee0005u,
+                "the record's direct memory does not hold the GPU's dword");
+        unmap(view, block);
+        release(mapping.offset, block);
+        unmap(mapping.at, block);
+      }
+      // F. Nothing happens to the memory: published when the collector has run twice since.
+      {
+        const auto before = totals();
+        const auto mapping = decommit(0xd0ee0006u);
+        deferred("age: deferred", before, dword);
+        cache.RunGarbageCollector();
+        cache.RunGarbageCollector();
+        Require(name, "age: young",
+                totals().pending == before.pending + 1 && cache.DeferredUnmaps() == 1,
+                "a record was resolved before the collector had run twice");
+        cache.RunGarbageCollector();
+        const auto now = totals();
+        Require(name, "age",
+                resolved(now, before, Reason::Age) == 1 && all_resolved(now, before) == 1 &&
+                    now.published_bytes == before.published_bytes + dword &&
+                    now.pending == before.pending && cache.DeferredUnmaps() == 0,
+                "an old record was not published");
+        const auto view = map_at(mapping.offset, block, 0);
+        Require(name, "age: memory", backing(view + 0x100) == 0xd0ee0006u,
+                "the record's direct memory does not hold the GPU's dword");
+        unmap(view, block);
+        release(mapping.offset, block);
+        unmap(mapping.at, block);
+      }
+      // G. The record's buffer is joined into a larger one: the bytes are read from the new
+      // buffer, after its copy.
+      {
+        const auto before = totals();
+        const auto mapping = map_new(3 * block, block); // A buffer over the first block only.
+        gpu_fill(mapping.at + 0x100, 0xd0ee0007u);
+        reserve(mapping.at, block);
+        deferred("join: deferred", before, dword);
+        const auto merges = cache.MergeCount();
+        (void)cache.FindBuffer(mapping.at, 3 * block);
+        Require(name, "join: joined",
+                cache.MergeCount() > merges && totals().pending == before.pending + 1,
+                "the larger buffer did not join the record's buffer, or the record was resolved");
+        const auto view = map_at(mapping.offset, block, 0);
+        const auto now = totals();
+        Require(name, "join",
+                resolved(now, before, Reason::Map) == 1 &&
+                    now.published_bytes == before.published_bytes + dword &&
+                    backing(view + 0x100) == 0xd0ee0007u && backing(view + 0x104) == guest_value,
+                "the record was not published from the joined buffer");
+        unmap(view, block);
+        unmap(mapping.at, 3 * block);
+        release(mapping.offset, 3 * block);
+      }
+      // H. One half released, the other mapped again: the release drops its half, the mapping
+      // publishes only what is still pending.
+      {
+        const auto before = totals();
+        const auto mapping = map_new(2 * block);
+        gpu_fill(mapping.at + 0x100, 0xd0ee0008u);
+        gpu_fill(mapping.at + block + 0x100, 0xd0ee0009u);
+        reserve(mapping.at, 2 * block);
+        deferred("halves: deferred", before, 2 * dword);
+        release(mapping.offset, block);
+        auto now = totals();
+        Require(name, "halves: released half",
+                now.dropped == before.dropped &&
+                    now.dropped_bytes == before.dropped_bytes + dword &&
+                    now.partial == before.partial + 1 && now.pending == before.pending + 1 &&
+                    now.pending_bytes == before.pending_bytes + dword,
+                "the release of one half did not drop exactly its bytes");
+        const auto half = mapping.offset + static_cast<int64_t>(block);
+        const auto view = map_at(half, block, 0);
+        now = totals();
+        Require(name, "halves: mapped half",
+                resolved(now, before, Reason::Map) == 1 &&
+                    now.published_bytes == before.published_bytes + dword &&
+                    now.pending == before.pending && backing(view + 0x100) == 0xd0ee0009u,
+                "the mapped half was not published, or more than it was");
+        const auto first = map_again(mapping.offset, block);
+        Require(name, "halves: released memory", backing(first + 0x100) == guest_value,
+                "a publication wrote into released memory");
+        unmap(first, block);
+        unmap(view, block);
+        release(mapping.offset, block);
+        release(half, block);
+        unmap(mapping.at, 2 * block);
+      }
+      // I. The pages are mapped at a second address: not offered, published by the unmap.
+      {
+        const auto before = totals();
+        const auto mapping = map_new(block);
+        const auto second = map_at(mapping.offset, block, 0);
+        gpu_fill(mapping.at + 0x100, 0xd0ee000au);
+        reserve(mapping.at, block);
+        const auto now = totals();
+        Require(name, "alias",
+                now.aliased == before.aliased + 1 && now.offers == before.offers &&
+                    now.records == before.records && backing(second + 0x100) == 0xd0ee000au,
+                "an unmap of aliased pages was deferred, or the other mapping lost the dword");
+        unmap(second, block);
+        release(mapping.offset, block);
+        unmap(mapping.at, block);
+      }
+      // J. A release of memory that is still mapped unmaps it: deferred and dropped in one call.
+      {
+        const auto before = totals();
+        const auto mapping = map_new(block);
+        gpu_fill(mapping.at + 0x100, 0xd0ee000bu);
+        release(mapping.offset, block);
+        const auto now = totals();
+        Require(name, "release of mapped memory",
+                now.records == before.records + 1 && now.dropped == before.dropped + 1 &&
+                    now.published_bytes == before.published_bytes &&
+                    now.pending == before.pending,
+                "the release of mapped memory did not defer and drop its GPU-written bytes");
+        const auto at = map_again(mapping.offset, block);
+        Require(name, "release of mapped memory: memory", backing(at + 0x100) == guest_value,
+                "the released memory does not hold the bytes from before the GPU's write");
+        unmap(at, block);
+        release(mapping.offset, block);
+      }
+      // K. Flexible memory has no direct memory behind it: no offer.
+      {
+        const auto before = totals();
+        void *flexible = nullptr;
+        Require(name, "flexible map",
+                Memory::KernelMapNamedFlexibleMemory(&flexible, block, 0x02, 0, "unmap-defer") ==
+                    0,
+                "flexible memory could not be mapped");
+        const auto at = reinterpret_cast<uint64_t>(flexible);
+        std::fill_n(reinterpret_cast<uint32_t *>(at), block / dword, guest_value);
+        (void)cache.FindBuffer(at, block);
+        gpu_fill(at + 0x100, 0xd0ee000cu);
+        unmap(at, block);
+        const auto now = totals();
+        Require(name, "flexible",
+                now.offers == before.offers && now.records == before.records &&
+                    now.aliased == before.aliased && now.not_direct == before.not_direct,
+                "an unmap of flexible memory was offered a deferral");
+      }
+      // L. A buffer that the collector would free is kept while a record's bytes are in it.
+      // The spacer keeps the second mapping out of the buffers that earlier stages left at these
+      // addresses.
+      {
+        const auto before = totals();
+        const auto kept = map_new(block);
+        Mapping spacer;
+        spacer.size = 16 * block;
+        spacer.offset = allocate(spacer.size);
+        spacer.at = map_at(spacer.offset, spacer.size, 0);
+        const auto freed = map_new(block);
+        Require(name, "collector: two buffers", freed.at >= kept.at + spacer.size,
+                "the second mapping is not beyond the spacer");
+        gpu_fill(kept.at + 0x100, 0xd0ee000du);
+        for (int i = 0; i < 100; i++) {
+          cache.RunGarbageCollector(); // Both buffers have not been used for 100 ticks now.
+        }
+        reserve(kept.at, block);
+        deferred("collector: deferred", before, dword);
+        BufferCacheTestAccess::SetGarbageCollectionThresholds(cache, 0, 0);
+        cache.RunGarbageCollector();
+        BufferCacheTestAccess::SetGarbageCollectionThresholds(cache, UINT64_MAX, UINT64_MAX);
+        Require(name, "collector",
+                cache.IsRegionRegistered(kept.at, block) &&
+                    !cache.IsRegionRegistered(freed.at, block) &&
+                    totals().pending == before.pending + 1,
+                "the collector freed the record's buffer, or did not sweep at all");
+        const auto view = map_at(kept.offset, block, 0);
+        Require(name, "collector: memory", backing(view + 0x100) == 0xd0ee000du,
+                "the record's direct memory does not hold the GPU's dword");
+        unmap(view, block);
+        release(kept.offset, block);
+        unmap(kept.at, block);
+        unmap(freed.at, block);
+        release(freed.offset, block);
+        unmap(spacer.at, spacer.size);
+        release(spacer.offset, spacer.size);
+      }
+      // M. ab: the offer follows AbSwitch bit 51.
+      {
+        const uint64_t carrier = uint64_t{1} << Common::AbSwitch::BARRIER_LITE;
+        Memory::SetUnmapDeferForTest(Mode::Ab, false, false, 0);
+        for (int pass = 0; pass < 2; pass++) {
+          const bool on = pass == 1;
+          Common::AbSwitch::g_mask.store(on ? initial_mask | carrier : initial_mask & ~carrier,
+                                         std::memory_order_relaxed);
+          const auto before = totals();
+          const uint32_t value = 0xd0ab0000u + static_cast<uint32_t>(pass);
+          const auto mapping = decommit(value);
+          release(mapping.offset, block);
+          const auto now = totals();
+          const auto at = map_again(mapping.offset, block);
+          Require(name, on ? "ab: bit set" : "ab: bit clear",
+                  now.records == before.records + (on ? 1u : 0u) &&
+                      now.dropped == before.dropped + (on ? 1u : 0u) &&
+                      backing(at + 0x100) == (on ? guest_value : value),
+                  "ab did not follow AbSwitch bit 51");
+          unmap(at, block);
+          release(mapping.offset, block);
+          unmap(mapping.at, block);
+        }
+        Common::AbSwitch::g_mask.store(initial_mask, std::memory_order_relaxed);
+      }
+
+      // N. verify: the unmap publishes as without the switch, the records are kept as =1 keeps
+      // them and compared at their resolution; the backing alias is protected meanwhile.
+      Memory::SetUnmapDeferForTest(Mode::Verify, false, true, 0);
+      {
+        const auto before = totals();
+        // The release.
+        auto mapping = decommit(0x7e1f0001u);
+        deferred("verify: recorded", before, dword);
+        Require(name, "verify: protected", totals().protect_calls > before.protect_calls,
+                "the pages of the pending range were not protected");
+        release(mapping.offset, block);
+        auto now = totals();
+        Require(name, "verify: release",
+                now.verified == before.verified + 1 &&
+                    now.verified_bytes == before.verified_bytes + dword &&
+                    now.dropped == before.dropped + 1 && now.unverified == before.unverified &&
+                    now.pending == before.pending && now.published_bytes == before.published_bytes,
+                "the record was not compared ahead of its release");
+        auto at = map_again(mapping.offset, block);
+        Require(name, "verify: memory",
+                backing(at + 0x100) == 0x7e1f0001u && backing(at + 0x104) == guest_value,
+                "verify changed what the unmap publishes");
+        unmap(at, block);
+        release(mapping.offset, block);
+        unmap(mapping.at, block);
+        // A mapping of the direct memory.
+        mapping = decommit(0x7e1f0002u);
+        at = map_at(mapping.offset, block, 0);
+        now = totals();
+        Require(name, "verify: map",
+                now.verified == before.verified + 2 && resolved(now, before, Reason::Map) == 1 &&
+                    now.pending == before.pending && backing(at + 0x100) == 0x7e1f0002u,
+                "the record was not compared ahead of the mapping");
+        unmap(at, block);
+        release(mapping.offset, block);
+        unmap(mapping.at, block);
+        // A release of memory that is still mapped.
+        mapping = map_new(block);
+        gpu_fill(mapping.at + 0x100, 0x7e1f0003u);
+        release(mapping.offset, block);
+        now = totals();
+        Require(name, "verify: release of mapped memory",
+                now.verified == before.verified + 3 && now.dropped == before.dropped + 2 &&
+                    now.unverified == before.unverified && now.pending == before.pending,
+                "the record of a release of mapped memory was not compared");
+        // The record's age.
+        mapping = decommit(0x7e1f0004u);
+        cache.RunGarbageCollector();
+        cache.RunGarbageCollector();
+        cache.RunGarbageCollector();
+        now = totals();
+        Require(name, "verify: age",
+                now.verified == before.verified + 4 && resolved(now, before, Reason::Age) == 1 &&
+                    now.pending == before.pending,
+                "an old record was not compared");
+        release(mapping.offset, block);
+        unmap(mapping.at, block);
+        // Two halves, released one after the other.
+        mapping = map_new(2 * block);
+        gpu_fill(mapping.at + 0x100, 0x7e1f0005u);
+        gpu_fill(mapping.at + block + 0x100, 0x7e1f0006u);
+        reserve(mapping.at, 2 * block);
+        release(mapping.offset, block);
+        release(mapping.offset + static_cast<int64_t>(block), block);
+        now = totals();
+        Require(name, "verify: halves",
+                now.verified == before.verified + 5 && now.dropped == before.dropped + 3 &&
+                    now.unverified == before.unverified && now.pending == before.pending &&
+                    now.fills == before.fills,
+                "a record released in two halves was not compared once and dropped");
+        unmap(mapping.at, 2 * block);
+      }
+      // O. verify,fill: what =1 would have left stale is overwritten after the drop.
+      Memory::SetUnmapDeferForTest(Mode::Verify, true, true, 0);
+      {
+        const auto before = totals();
+        const auto mapping = decommit(0x7e1f0007u);
+        release(mapping.offset, block);
+        const auto now = totals();
+        const auto at = map_again(mapping.offset, block);
+        Require(name, "verify,fill",
+                now.verified == before.verified + 1 && now.fills == before.fills + 1 &&
+                    now.fill_bytes == before.fill_bytes + dword &&
+                    backing(at + 0x100) == pattern && backing(at + 0xfc) == guest_value &&
+                    backing(at + 0x104) == guest_value,
+                "the dropped bytes were not overwritten with the pattern, or more than them");
+        unmap(at, block);
+        release(mapping.offset, block);
+        unmap(mapping.at, block);
+      }
+      std::printf("[gpu]     %-32s the lines of the switch:\n", name);
+      Memory::DrainUnmapDefer(true);
+      const auto sums = totals();
+      std::printf("[gpu]     %-32s records=%" PRIu64 " dropped=%" PRIu64 " map=%" PRIu64
+                  " remap=%" PRIu64 " use=%" PRIu64 " age=%" PRIu64 " verified=%" PRIu64
+                  " unverified=%" PRIu64 " aliased=%" PRIu64 " fills=%" PRIu64 " pending=%" PRIu64
+                  "\n",
+                  name, sums.records, sums.dropped,
+                  sums.resolved[static_cast<size_t>(Reason::Map)],
+                  sums.resolved[static_cast<size_t>(Reason::Remap)],
+                  sums.resolved[static_cast<size_t>(Reason::Bind)],
+                  sums.resolved[static_cast<size_t>(Reason::Age)], sums.verified, sums.unverified,
+                  sums.aliased, sums.fills, sums.pending);
+      Require(name, "end", sums.pending == 0 && sums.unverified == 0 && sums.abandoned == 0,
+              "a record is still pending, or was dropped without its comparison");
+      Memory::UnmapDeferFromEnvironmentForTest();
+      Memory::InstallGpuResources(nullptr);
+      finish();
+    }
+    std::printf("[gpu]     %-32s ok\n", name);
+  }
+
+  // A measurement, not a case of the suite (--in-place-read-rate-only): how fast GPU-written
+  // buffer bytes are read in place, through the mapping of the buffer's device memory. That read
+  // is the copy of an invalidation readback without KYTY_STAGE_LARGE_INVALIDATION_READBACKS.
+  // `sse x1` reads as BufferCache does (four 16-byte streaming loads a line, 4 KiB at a time
+  // into cached memory); the others show whether wider loads, or several threads on disjoint
+  // slices, raise the rate. Every variant has to return the bytes the GPU wrote.
+  using InPlaceReader = void (*)(const uint8_t *, uint8_t *, uint64_t);
+  typedef long long InPlaceLine512 __attribute__((__vector_size__(64), __aligned__(64)));
+  static void InPlaceReadSse(const uint8_t *from, uint8_t *to, uint64_t bytes) {
+    alignas(64) uint8_t lines[4096];
+    for (uint64_t done = 0; done < bytes; done += sizeof(lines)) {
+      auto *out = reinterpret_cast<__m128i *>(lines);
+      for (uint64_t line = 0; line < sizeof(lines); line += 64) {
+        auto *in = reinterpret_cast<__m128i *>(const_cast<uint8_t *>(from + done + line));
+        _mm_store_si128(out++, _mm_stream_load_si128(in));
+        _mm_store_si128(out++, _mm_stream_load_si128(in + 1));
+        _mm_store_si128(out++, _mm_stream_load_si128(in + 2));
+        _mm_store_si128(out++, _mm_stream_load_si128(in + 3));
+      }
+      std::memcpy(to + done, lines, sizeof(lines));
+    }
+  }
+  static void InPlaceReadAvx2(const uint8_t *from, uint8_t *to, uint64_t bytes) {
+    alignas(64) uint8_t lines[4096];
+    for (uint64_t done = 0; done < bytes; done += sizeof(lines)) {
+      auto *out = reinterpret_cast<__m256i *>(lines);
+      for (uint64_t line = 0; line < sizeof(lines); line += 64) {
+        auto *in = reinterpret_cast<__m256i *>(const_cast<uint8_t *>(from + done + line));
+        _mm256_store_si256(out++, _mm256_stream_load_si256(in));
+        _mm256_store_si256(out++, _mm256_stream_load_si256(in + 1));
+      }
+      std::memcpy(to + done, lines, sizeof(lines));
+    }
+  }
+  __attribute__((target("avx512f"))) static void InPlaceReadAvx512(const uint8_t *from,
+                                                                  uint8_t *to, uint64_t bytes) {
+    alignas(64) uint8_t lines[4096];
+    for (uint64_t done = 0; done < bytes; done += sizeof(lines)) {
+      for (uint64_t line = 0; line < sizeof(lines); line += 64) {
+        const InPlaceLine512 loaded = __builtin_nontemporal_load(
+            reinterpret_cast<const InPlaceLine512 *>(from + done + line));
+        *reinterpret_cast<InPlaceLine512 *>(lines + line) = loaded;
+      }
+      std::memcpy(to + done, lines, sizeof(lines));
+    }
+  }
+  static void InPlaceReadPlain(const uint8_t *from, uint8_t *to, uint64_t bytes) {
+    std::memcpy(to, from, bytes);
+  }
+  void MeasureInPlaceReadRate() {
+    constexpr const char *name = "InPlaceReadRate";
+    namespace Memory = LibKernel::Memory;
+    constexpr uint64_t page = BufferCache::CACHING_PAGESIZE;
+    constexpr uint64_t mib = 1024 * 1024;
+    constexpr uint64_t size = 32 * mib;
+    constexpr uint32_t value = 0x5a17c0deu;
+    EnsureRuntimeContext();
+    int64_t direct = -1;
+    void *mapped = nullptr;
+    Require(name, "allocation",
+            Memory::KernelAllocateDirectMemory(0, Memory::KernelGetDirectMemorySize(), size, page,
+                                               0, &direct) == 0 &&
+                Memory::KernelMapDirectMemory(&mapped, size, 0x3, 0, direct, page) == 0,
+            "guest allocation failed");
+    const auto base = reinterpret_cast<uint64_t>(mapped);
+    std::memset(mapped, 0, size);
+    {
+      RenderContext context(m_runtime_context);
+      auto &scheduler = context.GetCommandScheduler();
+      auto &cache = context.GetBufferCache();
+      HW::Context registers{};
+      HW::UserConfig user_config{};
+      HW::Shader shaders{};
+      scheduler.Begin(registers, user_config, shaders);
+      context.InitializeGpu(nullptr);
+      auto &gpu = context.GetGpu();
+      context.MapMemory(base, size);
+      const auto bound = cache.ObtainBuffer(base, size, true, false);
+      Require(name, "binding", bound.first != nullptr, "written binding failed");
+      cache.FillBuffer(base, size, value, false);
+      Require(name, "written", cache.IsRegionGpuModified(base, size),
+              "the GPU fill left no GPU-written bytes");
+      gpu.SendCommandSync([&] { scheduler.Finish(); });
+      const auto device_bytes = bound.first->Mapped();
+      Require(name, "mapping",
+              device_bytes.size() >= bound.second + size &&
+                  (reinterpret_cast<uintptr_t>(device_bytes.data()) + bound.second) % 64 == 0,
+              "the buffer's device memory is not mapped, or not at a cache line");
+      const uint8_t *source = device_bytes.data() + bound.second;
+      std::vector<uint8_t> read(size);
+      const auto measure = [&](const char *variant, InPlaceReader reader, uint32_t threads,
+                               uint64_t bytes) {
+        const auto slice = (bytes / threads) & ~uint64_t{4095};
+        double best_ms = 0.0;
+        for (int round = 0; round < 3; round++) {
+          std::memset(read.data(), 0, bytes);
+          std::atomic<bool> go{false};
+          std::atomic<uint32_t> ready{0};
+          std::vector<std::thread> workers;
+          for (uint32_t worker = 1; worker < threads; worker++) {
+            workers.emplace_back([&, worker] {
+              ready.fetch_add(1);
+              while (!go.load(std::memory_order_acquire)) {
+                _mm_pause();
+              }
+              reader(source + worker * slice, read.data() + worker * slice,
+                     worker + 1 == threads ? bytes - worker * slice : slice);
+            });
+          }
+          while (ready.load() != threads - 1) {
+            std::this_thread::yield();
+          }
+          const auto start = std::chrono::steady_clock::now();
+          go.store(true, std::memory_order_release);
+          reader(source, read.data(), threads == 1 ? bytes : slice);
+          for (auto &worker : workers) {
+            worker.join();
+          }
+          const auto ms = std::chrono::duration<double, std::milli>(
+                              std::chrono::steady_clock::now() - start)
+                              .count();
+          best_ms = round == 0 ? ms : std::min(best_ms, ms);
+          uint64_t wrong = 0;
+          for (uint64_t i = 0; i < bytes; i += sizeof(uint32_t)) {
+            uint32_t dword = 0;
+            std::memcpy(&dword, read.data() + i, sizeof(dword));
+            wrong += dword != value ? 1 : 0;
+          }
+          Require(name, variant, wrong == 0,
+                  "a variant of the in-place read returned other bytes than the GPU wrote");
+        }
+        const auto megabytes = static_cast<double>(bytes) / static_cast<double>(mib);
+        std::printf("[gpu]     %-32s %-7s threads=%u mib=%.0f best_ms=%.2f mib_per_s=%.0f "
+                    "ms_per_mib=%.3f\n",
+                    name, variant, threads, megabytes, best_ms, megabytes / best_ms * 1000.0,
+                    best_ms / megabytes);
+        std::fflush(stdout);
+      };
+      measure("plain", InPlaceReadPlain, 1, mib);
+      for (const uint32_t threads : {1u, 2u, 3u, 4u, 6u, 8u}) {
+        measure("sse", InPlaceReadSse, threads, size);
+      }
+      for (const uint32_t threads : {1u, 4u}) {
+        measure("avx2", InPlaceReadAvx2, threads, size);
+      }
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+      // 41 = PF_AVX512F_INSTRUCTIONS_AVAILABLE: the processor has them and the system keeps
+      // their registers.
+      if (IsProcessorFeaturePresent(41) != 0) {
+        for (const uint32_t threads : {1u, 4u}) {
+          measure("avx512", InPlaceReadAvx512, threads, size);
+        }
+      }
+#endif
+      context.UnmapMemory(base, size);
+      scheduler.Finish();
+    }
+    Require(name, "release",
+            Memory::KernelMunmap(base, size) == 0 &&
+                Memory::KernelReleaseDirectMemory(direct, size) == 0,
+            "guest allocation release failed");
+    std::printf("[gpu]     %-32s ok\n", name);
+  }
+
+  // KYTY_BUFFER_REGROW: bit 0, a readback walks the cached buffers of its range and creates none;
+  // bit 1, a buffer of at least the minimum size takes the leap the first time a request grows
+  // it. With neither bit a readback creates the hull and a join the exact union, as before.
+  void CheckBufferRegrow() {
+    constexpr const char *name = "BufferRegrow";
+    constexpr uint64_t page = BufferCache::CACHING_PAGESIZE;
+    // The second half (pages 256-511) is for the stage with the staging switch near the end.
+    constexpr uint64_t pages = 512;
+    constexpr uint64_t mib = 1024 * 1024;
+    using Access = BufferCacheTestAccess;
+    using Parsed = std::array<uint64_t, 4>;
+
+    // The parser. Off is the bit: the tunables are read only with bit 1. No value makes the
+    // leap unaligned or smaller than the stream leap, or the minimum smaller than 16 MiB.
+    const auto parsed = [](const char *bits, const char *leap_kib, const char *min_mib,
+                           const char *log) {
+      const auto config = Access::ParseRegrow(bits, leap_kib, min_mib, log);
+      return Parsed{config.bits, config.leap, config.minimum, config.log_bytes};
+    };
+    Require(name, "parser off",
+            parsed(nullptr, nullptr, nullptr, nullptr) == Parsed{0, 0, 0, 0} &&
+                parsed(nullptr, "100", "1", nullptr) == Parsed{0, 0, 0, 0} &&
+                parsed("0", "4096", "32", nullptr) == Parsed{0, 0, 0, 0} &&
+                parsed("on", "x", "-1", "yes") == Parsed{0, 0, 0, 0} &&
+                parsed("4", nullptr, nullptr, nullptr) == Parsed{0, 0, 0, 0},
+            "an unset or zero switch, or the tunables alone, changed the configuration");
+    Require(name, "parser values",
+            parsed("1", "4096", "32", nullptr) == Parsed{1, 0, 0, 64 * mib} &&
+                parsed("2", nullptr, nullptr, nullptr) ==
+                    Parsed{2, 2 * mib, 64 * mib, 64 * mib} &&
+                parsed("2", "100", "0", nullptr) == Parsed{2, 2 * mib, 16 * mib, 16 * mib} &&
+                parsed("3", "2049", "100", nullptr) ==
+                    Parsed{3, 129 * page, 100 * mib, 64 * mib} &&
+                parsed("7", "99999999999", "1", "64") ==
+                    Parsed{3, 64 * mib, 16 * mib, 64 * mib} &&
+                parsed(nullptr, nullptr, nullptr, "1") == Parsed{0, 0, 0, 64 * mib},
+            "a bit, a clamp, the leap's alignment or the log threshold is wrong");
+    // The create line without a size of its own: every create of at least 64 MiB, and every
+    // buffer that can take the leap when the leap's minimum is below that. A given size stays.
+    Require(name, "parser log threshold",
+            parsed("2", nullptr, "32", nullptr) == Parsed{2, 2 * mib, 32 * mib, 32 * mib} &&
+                parsed("3", nullptr, "32", "1") == Parsed{3, 2 * mib, 32 * mib, 32 * mib} &&
+                parsed("2", nullptr, "16", "128") ==
+                    Parsed{2, 2 * mib, 16 * mib, 128 * mib} &&
+                parsed("1", nullptr, "16", nullptr) == Parsed{1, 0, 0, 64 * mib} &&
+                parsed(nullptr, nullptr, "16", "1") == Parsed{0, 0, 0, 64 * mib} &&
+                parsed(nullptr, nullptr, nullptr, "2") == Parsed{0, 0, 0, 2 * mib},
+            "the default log threshold is above 64 MiB or above the leap's minimum, or a given "
+            "threshold was replaced");
+
+    EnsureRuntimeContext();
+    // Direct memory, so readbacks can publish GPU-written bytes.
+    int64_t direct = -1;
+    void *mapped = nullptr;
+    Require(name, "allocation",
+            LibKernel::Memory::KernelAllocateDirectMemory(
+                0, LibKernel::Memory::KernelGetDirectMemorySize(), pages * page, page, 0,
+                &direct) == 0 &&
+                LibKernel::Memory::KernelMapDirectMemory(&mapped, pages * page, 0x3, 0, direct,
+                                                         page) == 0,
+            "guest allocation failed");
+    const auto base = reinterpret_cast<uint64_t>(mapped);
+    std::fill_n(static_cast<u32 *>(mapped), pages * page / sizeof(u32), 0x57a1e000u);
+    RenderContext context(m_runtime_context);
+    auto &scheduler = context.GetCommandScheduler();
+    auto &cache = context.GetBufferCache();
+    HW::Context registers{};
+    HW::UserConfig user_config{};
+    HW::Shader shaders{};
+    scheduler.Begin(registers, user_config, shaders);
+    context.InitializeGpu(nullptr);
+    context.MapMemory(base, pages * page);
+    Access::SetRegrowLog(cache, 0);
+    // An exported KYTY_STAGE_LARGE_INVALIDATION_READBACKS=1 would keep bit 0 from being applied
+    // (BufferCache::WalkReadbacks); the stage near the end turns the switch on itself.
+    Access::SetStageLargeInvalidations(cache, false);
+
+    // Addresses by caching page of the fixture.
+    const auto at = [&](uint64_t index) { return base + index * page; };
+    const auto owner_of = [&](uint64_t address) { return Access::PageOwner(cache, address); };
+    // The buffer that owns page `first` spans exactly the pages [first, last).
+    const auto owns = [&](uint64_t first, uint64_t last) {
+      const auto id = owner_of(at(first));
+      if (!id) {
+        return false;
+      }
+      const auto &buffer = cache.GetBuffer(id);
+      return buffer.CpuAddress() == at(first) && buffer.Size() == (last - first) * page;
+    };
+    // A written binding and a GPU fill: the tracker page is GPU-modified, guest memory stale.
+    const auto gpu_fill = [&](uint64_t address, u32 value) {
+      const auto bound = cache.ObtainBuffer(address, sizeof(u32), true, false);
+      Require(name, "written binding", bound.first != nullptr, "written binding failed");
+      cache.FillBuffer(address, sizeof(u32), value, false);
+    };
+    const auto backing = [&](uint64_t address) {
+      u32 value = 0;
+      Require(name, "backing",
+              LibKernel::Memory::TryReadBacking(address, &value, sizeof(value)),
+              "guest backing is unreadable");
+      return value;
+    };
+    const auto read_native = [&](const Libs::Graphics::Buffer &source, uint64_t offset) {
+      auto readback = CreateHostBuffer(name, sizeof(u32),
+                                       vk::BufferUsageFlagBits::eTransferDst, {0});
+      const vk::BufferCopy copy{offset, 0, sizeof(u32)};
+      scheduler.Current().Handle().copyBuffer(source.Handle(), readback.buffer, 1, &copy);
+      vk::BufferMemoryBarrier barrier{};
+      barrier.srcAccessMask = vk::AccessFlagBits::eTransferWrite;
+      barrier.dstAccessMask = vk::AccessFlagBits::eHostRead;
+      barrier.srcQueueFamilyIndex = barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+      barrier.buffer = readback.buffer;
+      barrier.size = readback.size;
+      scheduler.Current().Handle().pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
+          vk::PipelineStageFlagBits::eHost, {}, 0, nullptr, 1, &barrier, 0, nullptr);
+      scheduler.Finish();
+      const auto value = ReadBuffer(name, readback, 1)[0];
+      DestroyBuffer(&readback);
+      return value;
+    };
+
+    // Bit 0. A readback across a buffer's end downloads the part the buffer holds and creates
+    // nothing; the growth it used to make happens at the next request across the old end.
+    Access::SetRegrow(cache, 1, 0, 0);
+    (void)cache.FindBuffer(at(8), 2 * page);
+    gpu_fill(at(9) + 0x100, 0xa0000001u);
+    {
+      const auto id = owner_of(at(8));
+      const auto merges = cache.MergeCount();
+      context.UnmapMemory(at(9), 2 * page);
+      Require(name, "readback across a buffer's end",
+              owner_of(at(8)) == id && owns(8, 10) && !owner_of(at(10)) &&
+                  cache.MergeCount() == merges && backing(at(9) + 0x100) == 0xa0000001u &&
+                  !cache.IsRegionGpuModified(at(9), 2 * page),
+              "the walk created a buffer, or did not publish the bytes its buffer holds");
+      context.MapMemory(at(9), 2 * page);
+      const auto grown = cache.FindBuffer(at(10) - 8, 16);
+      Require(name, "binding across the old end",
+              cache.MergeCount() == merges + 1 && owns(8, 11) && owner_of(at(10)) == grown,
+              "the request after the walk did not create the union the readback left out");
+      Require(name, "contents after the late union",
+              read_native(cache.GetBuffer(grown), at(9) + 0x100 - at(8)) == 0xa0000001u,
+              "the late union lost the GPU-written bytes");
+    }
+
+    // Two GPU-written buffers with an unowned page between them, one invalidation over all.
+    (void)cache.FindBuffer(at(16), page);
+    (void)cache.FindBuffer(at(18), page);
+    gpu_fill(at(16) + 0x100, 0xb0000001u);
+    gpu_fill(at(18) + 0x100, 0xb0000002u);
+    {
+      const auto low = owner_of(at(16));
+      const auto high = owner_of(at(18));
+      const auto merges = cache.MergeCount();
+      context.UnmapMemory(at(16), 3 * page);
+      Require(name, "readback over two buffers and a gap",
+              low != high && owner_of(at(16)) == low && owner_of(at(18)) == high &&
+                  owns(16, 17) && owns(18, 19) && !owner_of(at(17)) &&
+                  cache.MergeCount() == merges && backing(at(16) + 0x100) == 0xb0000001u &&
+                  backing(at(18) + 0x100) == 0xb0000002u &&
+                  !cache.IsRegionGpuModified(at(16), 3 * page),
+              "the walk joined the buffers, registered the gap or left a part unpublished");
+      context.MapMemory(at(16), 3 * page);
+    }
+
+    // Adjacent buffers, the lower one written in the newer tick: the pending tick is the newest
+    // over the parts, and a read (not a write fault) across the boundary publishes both.
+    (void)cache.FindBuffer(at(24), page);
+    (void)cache.FindBuffer(at(25), page);
+    {
+      const auto low = owner_of(at(24));
+      const auto high = owner_of(at(25));
+      gpu_fill(at(25) + 4, 0xc0000002u);
+      scheduler.Flush();
+      gpu_fill(at(25) - 8, 0xc0000001u);
+      const auto newest = scheduler.CurrentTick();
+      const auto merges = cache.MergeCount();
+      uint64_t pending = 0;
+      context.GetGpu().SendCommandSync(
+          [&] { pending = cache.PendingReadbackTick(at(25) - 8, 16, false); });
+      Require(name, "pending tick over adjacent buffers",
+              low != high && pending == newest && scheduler.CurrentTick() > newest &&
+                  cache.MergeCount() == merges && owner_of(at(24)) == low &&
+                  owner_of(at(25)) == high,
+              "the pending tick created a buffer or is not the newest write of the parts");
+      cache.ReadMemory(at(25) - 8, 16);
+      Require(name, "read across adjacent buffers",
+              cache.MergeCount() == merges && owner_of(at(24)) == low &&
+                  owner_of(at(25)) == high && owns(24, 25) && owns(25, 26) &&
+                  backing(at(25) - 8) == 0xc0000001u && backing(at(25) + 4) == 0xc0000002u &&
+                  !cache.IsRegionGpuModified(at(25) - 8, 16),
+              "a read across two buffers joined them or left a part unpublished");
+    }
+
+    // The same with the upper buffer written in the newer tick: the tick of the first part
+    // alone would be the older one, which the case above cannot tell from the newest.
+    (void)cache.FindBuffer(at(28), page);
+    (void)cache.FindBuffer(at(29), page);
+    {
+      const auto low = owner_of(at(28));
+      const auto high = owner_of(at(29));
+      gpu_fill(at(29) - 8, 0xc0000003u);
+      const auto older = scheduler.CurrentTick();
+      scheduler.Flush();
+      gpu_fill(at(29) + 4, 0xc0000004u);
+      const auto newest = scheduler.CurrentTick();
+      const auto merges = cache.MergeCount();
+      uint64_t pending = 0;
+      context.GetGpu().SendCommandSync(
+          [&] { pending = cache.PendingReadbackTick(at(29) - 8, 16, false); });
+      Require(name, "pending tick over adjacent buffers, upper newer",
+              low != high && newest > older && pending == newest &&
+                  scheduler.CurrentTick() > newest && cache.MergeCount() == merges &&
+                  owner_of(at(28)) == low && owner_of(at(29)) == high,
+              "the pending tick created a buffer, or is the tick of the first part and not "
+              "the newest write of the parts");
+      cache.ReadMemory(at(29) - 8, 16);
+      Require(name, "read across adjacent buffers, upper newer",
+              cache.MergeCount() == merges && owner_of(at(28)) == low &&
+                  owner_of(at(29)) == high && owns(28, 29) && owns(29, 30) &&
+                  backing(at(29) - 8) == 0xc0000003u && backing(at(29) + 4) == 0xc0000004u &&
+                  !cache.IsRegionGpuModified(at(29) - 8, 16),
+              "a read across two buffers joined them or left a part unpublished");
+    }
+
+    // Without a bit nothing changes, whatever the tunables hold: a readback across a buffer's
+    // end creates the hull, and a request across a base the exact union. The create line runs.
+    Access::SetRegrow(cache, 0, 8 * page, 4 * page);
+    (void)cache.FindBuffer(at(32), 2 * page);
+    gpu_fill(at(33) + 0x100, 0xd0000001u);
+    {
+      const auto merges = cache.MergeCount();
+      Access::SetRegrowLog(cache, page);
+      context.UnmapMemory(at(33), 2 * page);
+      Access::SetRegrowLog(cache, 0);
+      Require(name, "hull without the bit",
+              cache.MergeCount() == merges + 1 && owns(32, 35) &&
+                  backing(at(33) + 0x100) == 0xd0000001u &&
+                  !cache.IsRegionGpuModified(at(33), 2 * page),
+              "a readback without bit 0 did not create the hull of its range");
+      context.MapMemory(at(33), 2 * page);
+    }
+    (void)cache.FindBuffer(at(144), 4 * page);
+    {
+      const auto merges = cache.MergeCount();
+      (void)cache.FindBuffer(at(144) - 8, 16);
+      Require(name, "exact union without the bit",
+              cache.MergeCount() == merges + 1 && owns(143, 148),
+              "the tunables alone padded a growing buffer");
+    }
+
+    // Bit 1, with a leap of 8 pages for buffers of at least 4. Growth below the base pads below:
+    // requests inside the padding find the buffer, one across the padded base pads again.
+    Access::SetRegrow(cache, 2, 8 * page, 4 * page);
+    (void)cache.FindBuffer(at(64), 4 * page);
+    gpu_fill(at(64) + 0x100, 0xe0000001u);
+    {
+      const auto merges = cache.MergeCount();
+      Access::SetRegrowLog(cache, page);
+      const auto grown = cache.FindBuffer(at(64) - 8, 16);
+      Access::SetRegrowLog(cache, 0);
+      Require(name, "leap below",
+              cache.MergeCount() == merges + 1 && owns(55, 68) && owner_of(at(55)) == grown,
+              "the first growth of a large buffer did not pad below its base");
+      Require(name, "request inside the padding",
+              cache.FindBuffer(at(58), 16) == grown && cache.MergeCount() == merges + 1,
+              "a request inside the padding re-created the buffer");
+      const auto again = cache.FindBuffer(at(55) - 8, 16);
+      Require(name, "leap across the padded base",
+              cache.MergeCount() == merges + 2 && owns(46, 68) && owner_of(at(46)) == again,
+              "a request across the padded base did not re-create and pad again");
+      Require(name, "contents across two leaps",
+              read_native(cache.GetBuffer(again), at(64) + 0x100 - at(46)) == 0xe0000001u,
+              "the leaps lost the GPU-written bytes");
+    }
+    // Growth past the end pads above.
+    (void)cache.FindBuffer(at(96), 4 * page);
+    {
+      const auto merges = cache.MergeCount();
+      const auto grown = cache.FindBuffer(at(100) - 8, 16);
+      Require(name, "leap above",
+              cache.MergeCount() == merges + 1 && owns(96, 109) &&
+                  owner_of(at(108)) == grown && !owner_of(at(109)),
+              "the first growth of a large buffer did not pad above its end");
+      Require(name, "request inside the padding above",
+              cache.FindBuffer(at(105), 16) == grown && cache.MergeCount() == merges + 1,
+              "a request inside the padding re-created the buffer");
+    }
+    // A buffer below the minimum size grows by the request only.
+    (void)cache.FindBuffer(at(128), 3 * page);
+    {
+      const auto merges = cache.MergeCount();
+      (void)cache.FindBuffer(at(128) - 8, 16);
+      Require(name, "no leap below the minimum size",
+              cache.MergeCount() == merges + 1 && owns(127, 131),
+              "a buffer below the minimum size took the leap");
+    }
+    // A smaller buffer inside the padding is joined, with its GPU-written bytes.
+    (void)cache.FindBuffer(at(172), page);
+    gpu_fill(at(172) + 0x100, 0xe0000002u);
+    (void)cache.FindBuffer(at(176), 4 * page);
+    {
+      const auto merges = cache.MergeCount();
+      const auto grown = cache.FindBuffer(at(176) - 8, 16);
+      Require(name, "neighbour inside the padding",
+              cache.MergeCount() == merges + 2 && owns(167, 180) && owner_of(at(172)) == grown,
+              "the padding did not join the buffer it covers");
+      Require(name, "neighbour contents",
+              read_native(cache.GetBuffer(grown), at(172) + 0x100 - at(167)) == 0xe0000002u,
+              "joining the neighbour lost its GPU-written bytes");
+    }
+    // The limit of bit 1, pinned here and stated in bufferCache.h: the leap needs a direction,
+    // which is the side where the old buffer reaches past the request. A request that holds
+    // the whole buffer grows it by the exact union, as without the bit.
+    (void)cache.FindBuffer(at(220), 4 * page);
+    {
+      const auto merges = cache.MergeCount();
+      (void)cache.FindBuffer(at(220), 4 * page + 16);
+      Require(name, "no leap for a request from the base past the end",
+              cache.MergeCount() == merges + 1 && owns(220, 225) && !owner_of(at(219)) &&
+                  !owner_of(at(225)),
+              "a request that holds the whole large buffer padded it, or did not grow it");
+      (void)cache.FindBuffer(at(220) - 8, 5 * page + 16);
+      Require(name, "no leap for a request past both ends",
+              cache.MergeCount() == merges + 2 && owns(219, 226) && !owner_of(at(218)) &&
+                  !owner_of(at(226)),
+              "a request past both ends of a large buffer padded it, or did not grow it");
+    }
+    // A leap that is not a multiple of the caching page is rounded up: 100 KiB is 7 pages.
+    Access::SetRegrow(cache, 2, 100 * 1024, 4 * page);
+    (void)cache.FindBuffer(at(200), 4 * page);
+    Require(name, "leap rounding", Access::RegrowLeap(cache) == 7 * page,
+            "the leap was not rounded up to the caching page");
+    (void)cache.FindBuffer(at(200) - 8, 16);
+    Require(name, "aligned base", owns(192, 204), "growth across the base left it unaligned");
+    (void)cache.FindBuffer(at(204) - 8, 16);
+    Require(name, "aligned end", owns(192, 212), "growth across the end left it unaligned");
+
+    // The leap stops at the address-space floor (two caching pages).
+    Access::SetRegrow(cache, 2, 8 * page, 4 * page);
+    (void)cache.FindBuffer(4 * page, 4 * page);
+    {
+      const auto &lowest = cache.GetBuffer(cache.FindBuffer(4 * page - 8, 16));
+      Require(name, "leap clamped at the floor",
+              lowest.CpuAddress() == 2 * page && lowest.Size() == 6 * page,
+              "the leap below was not clamped to the lowest buffer address");
+    }
+
+    // The parser's values: a leap of 100 KiB and a minimum of 0 are clamped to 2 MiB and
+    // 16 MiB. A 16 MiB buffer 4 GiB from the fixture grows across its base, then its end.
+    Access::ApplyRegrow(cache, Access::ParseRegrow("2", "100", "0", nullptr));
+    {
+      const uint64_t distance = uint64_t{1} << 32;
+      const uint64_t large = GuestRange{base + distance - 4 * mib, 64 * mib}.Valid()
+                                 ? base + distance
+                                 : base - distance;
+      (void)cache.FindBuffer(large, 16 * mib);
+      const auto merges = cache.MergeCount();
+      (void)cache.FindBuffer(large - 8, 16);
+      const auto &below = cache.GetBuffer(owner_of(large));
+      Require(name, "parsed leap below",
+              cache.MergeCount() == merges + 1 &&
+                  below.CpuAddress() == large - page - 2 * mib &&
+                  below.Size() == 16 * mib + page + 2 * mib,
+              "a 16 MiB buffer did not take the clamped 2 MiB leap below its base");
+      (void)cache.FindBuffer(large + 16 * mib - 8, 16);
+      const auto &both = cache.GetBuffer(owner_of(large));
+      Require(name, "parsed leap above",
+              cache.MergeCount() == merges + 2 &&
+                  both.CpuAddress() == large - page - 2 * mib &&
+                  both.Size() == 16 * mib + 2 * page + 4 * mib &&
+                  both.CpuAddress() % page == 0 && both.Size() % page == 0,
+              "the grown buffer did not take the clamped 2 MiB leap above its end");
+    }
+
+    // Bit 0 with KYTY_STAGE_LARGE_INVALIDATION_READBACKS=1. That switch decides its 1 MiB
+    // threshold, its submit and its wait once per request, over the hull; the walk would decide
+    // them per part, and two buffers with 600 KiB of GPU-written bytes each would both stay
+    // below the threshold. So the bit is not applied while the switch is on: one invalidation
+    // over both buffers creates the hull and takes one staged copy, with one submit.
+    Access::SetRegrow(cache, 1, 0, 0);
+    Access::SetRegrowLog(cache, 0);
+    {
+      constexpr uint64_t fill_bytes = 600 * 1024;
+      // Without a staged copy in place of a flush (AbSwitch READBACK_COPY_WHEN_FLUSHING): where
+      // the device maps its buffers, the staged path below is then the switch's decision alone.
+      const struct StagingPolicy {
+        uint64_t previous = Common::AbSwitch::Mask();
+        StagingPolicy() {
+          using namespace Common::AbSwitch;
+          g_mask.store(previous & ~Bit(READBACK_COPY_WHEN_FLUSHING), std::memory_order_relaxed);
+        }
+        ~StagingPolicy() {
+          Common::AbSwitch::g_mask.store(previous, std::memory_order_relaxed);
+        }
+      } staging_policy;
+      const auto fill_range = [&](uint64_t address, u32 value) {
+        const auto bound = cache.ObtainBuffer(address, fill_bytes, true, false);
+        Require(name, "written binding", bound.first != nullptr, "written binding failed");
+        cache.FillBuffer(address, fill_bytes, value, false);
+      };
+      (void)cache.FindBuffer(at(256), 38 * page);
+      (void)cache.FindBuffer(at(320), 38 * page);
+      fill_range(at(256), 0xf0000001u);
+      fill_range(at(320), 0xf0000002u);
+      scheduler.Finish();
+      Require(name, "walk without the staging switch",
+              Access::WalkReadbacks(cache) && owns(256, 294) && owns(320, 358) &&
+                  cache.IsRegionGpuModified(at(256), 128 * page),
+              "bit 0 is not applied without the staging switch, or the fixture did not arise");
+      Access::SetStageLargeInvalidations(cache, true);
+      const bool walks = Access::WalkReadbacks(cache);
+      const auto merges = cache.MergeCount();
+      const auto open = scheduler.CurrentTick();
+      // The download reports its path, its bytes and its tick through the fault record of the
+      // thread it runs on (KYTY_UCONFIG_FAULT_TRACE), which is the GPU thread, as for an unmap.
+      Libs::Graphics::UconfigReadbackProbe::Fault record;
+      record.address = at(256);
+      context.GetGpu().SendCommandSync([&] {
+        Libs::Graphics::UconfigReadbackProbe::current_fault = &record;
+        cache.InvalidateMemory(at(256), 128 * page);
+        Libs::Graphics::UconfigReadbackProbe::current_fault = nullptr;
+      });
+      Access::SetStageLargeInvalidations(cache, false);
+      Require(name, "hull while the staging switch is on",
+              !walks && cache.MergeCount() == merges + 2 && owns(256, 384) &&
+                  record.window_begin == at(256) && record.window_size == 128 * page,
+              "bit 0 was applied beside the staging switch: the invalidation did not create "
+              "the hull of its range and download it as one window");
+      Require(name, "one staged download over both buffers",
+              record.path == 'S' && record.copy_bytes == 2 * fill_bytes &&
+                  record.wait_tick == open && scheduler.CurrentTick() == open + 1,
+              "1.2 MiB of GPU-written bytes under one invalidation were not staged as one "
+              "copy with one submit");
+      Require(name, "staged publication",
+              backing(at(256)) == 0xf0000001u &&
+                  backing(at(256) + fill_bytes - sizeof(u32)) == 0xf0000001u &&
+                  backing(at(320)) == 0xf0000002u &&
+                  backing(at(320) + fill_bytes - sizeof(u32)) == 0xf0000002u &&
+                  backing(at(256) + fill_bytes) == 0x57a1e000u &&
+                  !cache.IsRegionGpuModified(at(256), 128 * page),
+              "the staged download left GPU-written bytes unpublished, or published others");
+    }
+
+    // Every GPU-written page lies under a cached buffer, so the walk over the whole fixture
+    // publishes the rest and leaves no GPU-modified page behind, without creating its hull.
+    Access::SetRegrow(cache, 1, 0, 0);
+    Access::SetRegrowLog(cache, 0);
+    {
+      const auto merges = cache.MergeCount();
+      context.UnmapMemory(base, pages * page);
+      Require(name, "whole-range walk",
+              cache.MergeCount() == merges && !cache.IsRegionGpuModified(base, pages * page) &&
+                  backing(at(64) + 0x100) == 0xe0000001u &&
+                  backing(at(172) + 0x100) == 0xe0000002u,
+              "the walk over every buffer joined them or left GPU-written bytes unpublished");
+    }
+    scheduler.Finish();
+    Require(name, "release",
+            LibKernel::Memory::KernelMunmap(base, pages * page) == 0 &&
+                LibKernel::Memory::KernelReleaseDirectMemory(direct, pages * page) == 0,
+            "guest allocation release failed");
+    std::printf("[gpu]     %-32s ok\n", name);
+  }
+
+  // KYTY_UPLOAD_CHUNK_MIB: a BDA synchronization larger than the staging ring goes through the
+  // ring in batches with a submit between them, instead of through a temporary upload buffer of
+  // the whole size. Only SynchronizeBda's upload does; SynchronizeBuffer's keeps the temporary
+  // buffer, and with the switch off, or below the ring, nothing changes.
+  void CheckChunkedBdaUpload() {
+    constexpr const char *name = "ChunkedBdaUpload";
+    constexpr uint64_t page = BufferCache::CACHING_PAGESIZE;
+    constexpr uint64_t kib = 1024;
+    constexpr uint64_t pages = 10;
+    // 96 KiB at page 0 and 48 KiB at page 7; no buffer holds page 6.
+    constexpr uint64_t first_size = 6 * page;
+    constexpr uint64_t second_offset = 7 * page;
+    constexpr uint64_t second_size = 3 * page;
+    constexpr uint64_t total = first_size + second_size;
+    constexpr uint64_t first_words = first_size / sizeof(u32);
+    constexpr uint64_t second_words = second_size / sizeof(u32);
+    constexpr uint64_t second_word = second_offset / sizeof(u32);
+    constexpr u32 initial = 0x10000000u;
+    constexpr u32 rewritten = 0x20000000u;
+    using Access = BufferCacheTestAccess;
+
+    // The parser the constructor runs on the variable. Off is unset, zero or no number; any
+    // other value is clamped to 16-256 MiB.
+    {
+      constexpr uint64_t mib = 1024 * kib;
+      Require(name, "parser off",
+              Access::ParseUploadChunk(nullptr) == 0 && Access::ParseUploadChunk("") == 0 &&
+                  Access::ParseUploadChunk("0") == 0 && Access::ParseUploadChunk("x") == 0 &&
+                  Access::ParseUploadChunk("-1") == 0 && Access::ParseUploadChunk("on") == 0,
+              "an unset or zero switch, or a value that is no number, turned the chunks on");
+      Require(name, "parser values",
+              Access::ParseUploadChunk("1") == 16 * mib &&
+                  Access::ParseUploadChunk("8") == 16 * mib &&
+                  Access::ParseUploadChunk("16") == 16 * mib &&
+                  Access::ParseUploadChunk("17") == 17 * mib &&
+                  Access::ParseUploadChunk("64") == 64 * mib &&
+                  Access::ParseUploadChunk("256") == 256 * mib &&
+                  Access::ParseUploadChunk("257") == 256 * mib &&
+                  Access::ParseUploadChunk("1000") == 256 * mib &&
+                  Access::ParseUploadChunk("99999999999999999999999") == 256 * mib,
+              "a chunk size is not its value in MiB clamped to 16-256 MiB");
+    }
+    EnsureRuntimeContext();
+
+    const auto run = [&](uint64_t ring, uint64_t chunk) {
+      int64_t direct = -1;
+      void *mapped = nullptr;
+      Require(name, "allocation",
+              LibKernel::Memory::KernelAllocateDirectMemory(
+                  0, LibKernel::Memory::KernelGetDirectMemorySize(), pages * page, page, 0,
+                  &direct) == 0 &&
+                  LibKernel::Memory::KernelMapDirectMemory(&mapped, pages * page, 0x3, 0, direct,
+                                                           page) == 0,
+              "guest allocation failed");
+      const auto base = reinterpret_cast<uint64_t>(mapped);
+      auto *words = static_cast<u32 *>(mapped);
+      for (uint64_t index = 0; index < pages * page / sizeof(u32); ++index) {
+        words[index] = initial + static_cast<u32>(index);
+      }
+      RenderContext context(m_runtime_context);
+      auto &scheduler = context.GetCommandScheduler();
+      auto &cache = context.GetBufferCache();
+      HW::Context registers{};
+      HW::UserConfig user_config{};
+      HW::Shader shaders{};
+      scheduler.Begin(registers, user_config, shaders);
+      // A small real ring, replaced before its first reservation.
+      Access::SetUnusedStagingBufferSize(cache, ring);
+      Access::SetUploadChunkBytes(cache, chunk);
+      context.InitializeGpu(nullptr);
+      context.MapMemory(base, pages * page);
+      const auto first = cache.FindBuffer(base, first_size);
+      const auto second = cache.FindBuffer(base + second_offset, second_size);
+      auto readback = CreateHostBuffer(name, 2 * total,
+                                       vk::BufferUsageFlagBits::eTransferDst, {});
+      const auto snapshot = [&](uint64_t destination) {
+        const vk::BufferCopy low{0, destination, first_size};
+        const vk::BufferCopy high{0, destination + first_size, second_size};
+        scheduler.Current().Handle().copyBuffer(cache.GetBuffer(first).Handle(),
+                                                readback.buffer, 1, &low);
+        scheduler.Current().Handle().copyBuffer(cache.GetBuffer(second).Handle(),
+                                                readback.buffer, 1, &high);
+      };
+      // The batch size UploadCopies derives: at most a quarter of the ring, whole tracker pages.
+      const uint64_t limit = std::max<uint64_t>(
+          TRACKER_PAGE_SIZE, std::min(chunk, ring / 4) / TRACKER_PAGE_SIZE * TRACKER_PAGE_SIZE);
+      const auto expect = [&](const char *stage, uint64_t bytes, uint64_t first_bytes,
+                              uint64_t batches_before, uint64_t temporaries_before,
+                              uint64_t tick_before) {
+        // One copy command per batch and buffer: one more than the batches when a batch holds
+        // the end of the first buffer and the start of the second.
+        const bool chunked = chunk != 0 && bytes > ring;
+        const uint64_t batches = chunked ? (bytes + limit - 1) / limit : 0;
+        const uint64_t copy_calls =
+            chunked ? batches + (first_bytes % limit != 0 ? 1 : 0) : 2;
+        Require(name, stage,
+                Access::ChunkedUploadBatches(cache) == batches_before + batches &&
+                    Access::TemporaryUploads(cache) ==
+                        temporaries_before + (!chunked && bytes > ring ? 1 : 0) &&
+                    RecordedCommandCounter::copies == copy_calls &&
+                    (chunked ? RecordedCommandCounter::barriers >= 2 * batches &&
+                                   scheduler.CurrentTick() >= tick_before + batches - 1
+                             : RecordedCommandCounter::barriers == 2),
+                "the upload's batches, copy commands, barrier pairs, submits or temporary "
+                "upload buffer differ from the geometry's");
+      };
+
+      // GPU writes of the destinations recorded before the synchronization, and a GPU read
+      // recorded after it: the submits between the batches must keep both in order.
+      cache.GetBuffer(first).Fill(0, TRACKER_PAGE_SIZE, 0xdeadbeefu);
+      cache.GetBuffer(second).Fill(second_size - TRACKER_PAGE_SIZE, TRACKER_PAGE_SIZE,
+                                   0xdeadbeefu);
+      {
+        const auto batches = Access::ChunkedUploadBatches(cache);
+        const auto temporaries = Access::TemporaryUploads(cache);
+        const auto tick = scheduler.CurrentTick();
+        const RecordedCommandCounter counter;
+        context.RequestBdaSync();
+        context.PrepareBda();
+        expect("first synchronization", total, first_size, batches, temporaries, tick);
+      }
+      Require(name, "consumed dirtiness",
+              !cache.IsRegionCpuModified(base, first_size) &&
+                  cache.IsRegionCpuModified(base + first_size, page) &&
+                  !cache.IsRegionCpuModified(base + second_offset, second_size),
+              "the upload left a page of a buffer dirty or consumed the page no buffer holds");
+      snapshot(0);
+      {
+        const RecordedCommandCounter counter;
+        context.RequestBdaSync();
+        context.PrepareBda();
+        Require(name, "nothing left",
+                RecordedCommandCounter::barriers == 0 && RecordedCommandCounter::copies == 0,
+                "a second synchronization uploaded again");
+      }
+
+      // One tracker page of each buffer: below an 80 KiB ring the switch changes nothing.
+      cache.InvalidateMemory(base + 16, 1);
+      cache.InvalidateMemory(base + second_offset + 16, 1);
+      words[4] = 0x7e570001u;
+      words[second_word + 4] = 0x7e570002u;
+      {
+        const auto batches = Access::ChunkedUploadBatches(cache);
+        const auto temporaries = Access::TemporaryUploads(cache);
+        const auto tick = scheduler.CurrentTick();
+        const RecordedCommandCounter counter;
+        context.RequestBdaSync();
+        context.PrepareBda();
+        expect("two pages", 2 * TRACKER_PAGE_SIZE, TRACKER_PAGE_SIZE, batches, temporaries,
+               tick);
+      }
+
+      // A binding's upload above the ring keeps the temporary upload buffer, switch on or off.
+      cache.InvalidateMemory(base, first_size);
+      for (uint64_t index = 0; index < first_words; ++index) {
+        words[index] = rewritten + static_cast<u32>(index);
+      }
+      {
+        const auto batches = Access::ChunkedUploadBatches(cache);
+        const auto temporaries = Access::TemporaryUploads(cache);
+        const auto bound = cache.ObtainBuffer(base, first_size, false);
+        Require(name, "binding upload",
+                bound.first == &cache.GetBuffer(first) && bound.second == 0 &&
+                    Access::ChunkedUploadBatches(cache) == batches &&
+                    Access::TemporaryUploads(cache) == temporaries + 1,
+                "a binding's upload above the ring was chunked or made no temporary buffer");
+      }
+      snapshot(total);
+
+      vk::BufferMemoryBarrier barrier{};
+      barrier.srcAccessMask = vk::AccessFlagBits::eTransferWrite;
+      barrier.dstAccessMask = vk::AccessFlagBits::eHostRead;
+      barrier.srcQueueFamilyIndex = barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+      barrier.buffer = readback.buffer;
+      barrier.size = readback.size;
+      scheduler.Current().Handle().pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
+          vk::PipelineStageFlagBits::eHost, {}, 0, nullptr, 1, &barrier, 0, nullptr);
+      scheduler.Finish();
+      const auto result = ReadBuffer(name, readback, 2 * total / sizeof(u32));
+      const uint64_t half = total / sizeof(u32);
+      bool uploaded = true;
+      bool updated = true;
+      for (uint64_t index = 0; index < first_words; ++index) {
+        uploaded = uploaded && result[index] == initial + static_cast<u32>(index);
+        updated = updated && result[half + index] == rewritten + static_cast<u32>(index);
+      }
+      for (uint64_t index = 0; index < second_words; ++index) {
+        const u32 word = initial + static_cast<u32>(second_word + index);
+        uploaded = uploaded && result[first_words + index] == word;
+        updated = updated &&
+                  result[half + first_words + index] == (index == 4 ? 0x7e570002u : word);
+      }
+      Require(name, "uploaded contents", uploaded,
+              "the first synchronization lost bytes, or ran before the fill or after the read");
+      Require(name, "updated contents", updated,
+              "the two-page synchronization or the binding's upload left stale bytes");
+      context.UnmapMemory(base, pages * page);
+      scheduler.Finish();
+      DestroyBuffer(&readback);
+      Require(name, "release",
+              LibKernel::Memory::KernelMunmap(base, pages * page) == 0 &&
+                  LibKernel::Memory::KernelReleaseDirectMemory(direct, pages * page) == 0,
+              "guest allocation release failed");
+    };
+    // An 80 KiB ring and 20 KiB batches: eight batches, the fifth with the end of the first
+    // buffer and the start of the second, the last with 4 KiB.
+    run(80 * kib, 20 * kib);
+    // A chunk of the whole ring is clamped to a quarter of it: the same eight batches.
+    run(80 * kib, 80 * kib);
+    // A 4 KiB ring: every batch is the whole ring and waits for the batch before it.
+    run(4 * kib, 16 * kib);
+    // Off: one temporary upload buffer behind one barrier pair, as before.
+    run(80 * kib, 0);
     std::printf("[gpu]     %-32s ok\n", name);
   }
 
@@ -8153,6 +15727,1108 @@ public:
     Require(name, "release physical pages",
         LibKernel::Memory::KernelReleaseDirectMemory(direct, 3u * page) == 0,
         "sparse physical release failed");
+    std::printf("[gpu]     %-32s ok\n", name);
+  }
+
+  // KYTY_STALE_REFRESH=census (2026-12-23; handoff/2026-12-23/fix-designs/stale-refresh). A render
+  // target bound for the first time at the address of a live target of another extent (a DRS
+  // twin) is refreshed from stale guest bytes. The census classifies that refresh by the skip
+  // predicate P and changes nothing. Each case has its own 1 MiB region; the cases are the
+  // review's minimum tests in their census form (the verdict: no refresh is ever skipped):
+  //   D4: mode off and census give the twin the same texels and the same upload bytes, and the
+  //       off run leaves the new Image fields untouched;
+  //   D2: an older owner's tick does not count when the newest owner covers the range; more than
+  //       a ring of unrelated writes, re-tagged or not, leaves the answer as it is; a write
+  //       inside the range after the owner's write is found; behind a flooded ring the block
+  //       history finds a write re-tagged to the owner's tick, lets it go once the owner is
+  //       written again, and stays unknown for a write that another one displaced;
+  //   D1: an owner synchronized into a buffer is no owner, and a write that was downloaded to
+  //       guest memory since is still a write;
+  //   D6: a target the readback would queue is not a hit;
+  //   D7: same-pitch twins and first uses on other paths are counted apart.
+  void CheckStaleRefreshCensus() {
+    constexpr const char *name = "StaleRefreshCensus";
+    constexpr uintptr_t base = 0x000000020c400000ull;
+    constexpr uint64_t region = 0x100000;
+    constexpr uint64_t allocation_size = 16 * region;
+    constexpr uint64_t pattern_words = 0x1000;
+    using Access = TextureCacheTestAccess;
+    struct TwinResult {
+      std::vector<u32> texels;
+      uint64_t upload_bytes = 0;
+    };
+    std::vector<u32> pattern(pattern_words);
+    for (u32 index = 0; index < pattern_words; ++index) {
+      pattern[index] = 0x51000000u + index;
+    }
+    EnsureRuntimeContext();
+
+    const auto run = [&](bool census) {
+      TwinResult result;
+      RenderContext context(m_runtime_context);
+      auto &textures = context.GetTextureCache();
+      auto &buffers = context.GetBufferCache();
+      // Before anything records a GPU buffer write.
+      if (census) {
+        Access::EnableStaleCensus(textures, 1);
+      } else {
+        Access::DisableStaleCensus(textures);
+      }
+      Access::SetLinearReadback(textures, false);
+      auto &scheduler = context.GetCommandScheduler();
+      HW::Context registers{};
+      HW::UserConfig user_config{};
+      HW::Shader shaders{};
+      scheduler.Begin(registers, user_config, shaders);
+      context.InitializeGpu(nullptr);
+
+      int64_t direct_offset = -1;
+      Require(name, "direct allocation",
+              Libs::LibKernel::Memory::KernelAllocateDirectMemory(
+                  0, Libs::LibKernel::Memory::KernelGetDirectMemorySize(), allocation_size,
+                  region, 0, &direct_offset) == 0,
+              "stale-refresh direct-memory allocation failed");
+      void *mapped = reinterpret_cast<void *>(base);
+      Require(name, "direct mapping",
+              Libs::LibKernel::Memory::KernelMapDirectMemory(&mapped, allocation_size, 0x3, 0x10,
+                                                            direct_offset, region) == 0 &&
+                  mapped == reinterpret_cast<void *>(base),
+              "stale-refresh fixed direct-memory mapping failed");
+      auto *memory = static_cast<uint8_t *>(mapped);
+      for (uint64_t offset = 0; offset < allocation_size; offset += region) {
+        std::memcpy(memory + offset, pattern.data(), pattern.size() * sizeof(u32));
+      }
+      context.MapMemory(base, allocation_size);
+
+      // First bind as a colour attachment: FindImage creates the image at this extent and
+      // FindRenderTarget refreshes it from guest memory.
+      const auto bind = [&](uint64_t address, uint32_t width, uint32_t height) {
+        auto desc = MakeLinearDesc(address, uint64_t{width} * height * sizeof(u32),
+                                   vk::Format::eR32Uint, Prospero::BufferFormat::k32UInt,
+                                   Prospero::ImageType::kColor2D, {width, height, 1}, 1, 4,
+                                   1);
+        desc.type = BindingType::RenderTarget;
+        desc.view_info.usage = vk::ImageUsageFlagBits::eColorAttachment;
+        const auto id = textures.FindImage(desc);
+        (void)textures.FindRenderTarget(id, desc);
+        return id;
+      };
+      // A GPU write of the whole image, at a later tick than everything recorded so far.
+      const auto render = [&](ImageId id, u32 texel) {
+        scheduler.Finish();
+        vk::ClearColorValue clear{};
+        clear.uint32[0] = texel;
+        Access::ClearImage(textures, scheduler.Current(), id,
+                           {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1}, vk::ClearValue{clear});
+      };
+      // A written binding. RetagGpuWrites stands for the draw that is recorded with it.
+      const auto write = [&](uint64_t address, uint64_t size) {
+        Require(name, "written binding",
+                buffers.ObtainBuffer(address, size, true, false).first != nullptr,
+                "a written binding got no buffer");
+        buffers.RetagGpuWrites();
+      };
+      // The census verdict of the first refresh of `id`, which must be the last one evaluated.
+      const auto expect = [&](ImageId id, const char *stage, int rule) {
+        if (!census) {
+          return Access::StaleCensusState{};
+        }
+        const auto state = Access::StaleCensus(textures);
+        const auto *image = Access::Owner(textures, id);
+        const bool evaluated = image != nullptr && state.serial == image->serial;
+        if (!evaluated || state.rule != rule) {
+          std::printf("[gpu]     %s: %s: evaluated %d, outcome %d (expected %d), owners %u, "
+                      "cover %u, twin %d, twin flaw %d, write site %s\n",
+                      name, stage, evaluated ? 1 : 0, state.rule, rule, state.owners,
+                      state.cover_owners, state.twin_found ? 1 : 0, state.twin_flaw,
+                      state.write_site);
+        }
+        Require(name, stage, evaluated && state.rule == rule,
+                "the census did not evaluate the first refresh or classified it differently");
+        return state;
+      };
+
+      // D4: the twin. A 64x32 target is bound and rendered; a 48x24 target at its address is a
+      // new image, and its refresh uploads the guest bytes the first one never wrote back.
+      const auto first = bind(base, 64, 32);
+      expect(first, "a target without an owner", Access::StaleNoOwner);
+      render(first, 0x0a0a0a0au);
+      Common::DebugCounters::SetEnabled(true);
+      const auto uploaded =
+          Common::DebugCounters::Get(Common::DebugCounters::Counter::TextureUploadBytes);
+      const auto twin = bind(base, 48, 24);
+      result.upload_bytes =
+          Common::DebugCounters::Get(Common::DebugCounters::Counter::TextureUploadBytes) -
+          uploaded;
+      Common::DebugCounters::SetEnabled(false);
+      result.texels = ReadCachedTexel(name, context, twin, {}, {48, 24, 1});
+      {
+        const auto *owner = Access::Owner(textures, first);
+        const auto *created = Access::Owner(textures, twin);
+        Require(name, "twin images", owner != nullptr && created != nullptr && twin != first,
+                "the second extent did not create a second image");
+        if (census) {
+          const auto state = expect(twin, "twin of another extent", Access::StaleHit);
+          Require(name, "twin attribution",
+                  state.owners == 1 && state.cover_owners == 1 && state.twin_found &&
+                      !state.same_pitch && state.hits == 1 && state.evaluated == 2 &&
+                      owner->gpu_write_tick != 0 && !owner->fresh && !owner->exported &&
+                      !created->fresh,
+                  "the census lost the twin's owner, cover or bookkeeping");
+        } else {
+          Require(name, "off leaves the bookkeeping alone",
+                  owner->gpu_write_tick == 0 && owner->fresh && !owner->exported &&
+                      created->gpu_write_tick == 0 && created->fresh && !created->exported &&
+                      Access::StaleCensus(textures).first_uses == 0,
+                  "the mode off wrote the census fields");
+        }
+      }
+
+      if (census) {
+        // D7/D8: a twin of the same pitch is a hit that is counted apart.
+        const uint64_t same_pitch = base + region;
+        render(bind(same_pitch, 64, 32), 1u);
+        Require(name, "same-pitch twin",
+                expect(bind(same_pitch, 64, 24), "same-pitch twin", Access::StaleHit).same_pitch,
+                "a twin of the same pitch was not marked as one");
+
+        // D2: a write inside the range after the owner's write, at a later tick.
+        const uint64_t inner = base + 2 * region;
+        render(bind(inner, 64, 32), 2u);
+        scheduler.Finish();
+        write(inner + 0x400, 0x100);
+        {
+          const auto state =
+              expect(bind(inner, 48, 24), "write inside the range", Access::StaleWriteNewer);
+          Require(name, "write attribution",
+                  std::strcmp(state.write_site, "gpu-write") == 0 && !state.write_at_base &&
+                      !state.write_covers,
+                  "the newer write lost its origin or its place in the image");
+        }
+
+        // D1, scenario B: the same write, downloaded to guest memory before the bind. Its range
+        // is not GPU-modified any more; the write history still holds it.
+        const uint64_t downloaded = base + 3 * region;
+        render(bind(downloaded, 64, 32), 3u);
+        write(downloaded + 0x400, 0x100);
+        buffers.ReadMemory(downloaded + 0x400, 0x100);
+        Require(name, "downloaded write",
+                !buffers.IsRegionGpuModified(downloaded + 0x400, 0x100),
+                "the readback left the written range GPU-modified");
+        expect(bind(downloaded, 48, 24), "write downloaded before the bind",
+               Access::StaleWriteNewer);
+
+        // D2: three generations. A write inside the range lies between the second and the
+        // third; the third alone covers the new target, so the older ticks do not count.
+        const uint64_t generations = base + 4 * region;
+        render(bind(generations, 64, 32), 4u);
+        expect(bind(generations, 60, 30), "second generation", Access::StaleHit);
+        write(generations + 0x400, 0x100);
+        scheduler.Finish();
+        expect(bind(generations, 56, 28), "third generation after the write",
+               Access::StaleWriteNewer);
+        {
+          const auto state = expect(bind(generations, 48, 24), "newest owner covers alone",
+                                    Access::StaleHit);
+          Require(name, "newest-first cover", state.owners == 3 && state.cover_owners == 1,
+                  "the cover did not stop at the newest owner");
+        }
+
+        // D2: more than a ring (2048) of unrelated writes after the owner's write. The ring has
+        // forgotten that tick; the block history answers.
+        const uint64_t evicted = base + 5 * region;
+        const uint64_t elsewhere = base + 14 * region;
+        render(bind(evicted, 64, 32), 5u);
+        for (u32 index = 0; index < 2100; ++index) {
+          Require(name, "unrelated write",
+                  buffers.ObtainBuffer(elsewhere, 0x40, true, false).first != nullptr,
+                  "an unrelated written binding got no buffer");
+          if (index % 100 == 99) {
+            buffers.RetagGpuWrites();
+          }
+        }
+        buffers.RetagGpuWrites();
+        Require(name, "block history",
+                !expect(bind(evicted, 48, 24), "a ring of unrelated writes", Access::StaleHit)
+                     .write_exact,
+                "the ring answered for a tick it had evicted");
+        // The same without a re-tag: the writes leave the ring before their ticks are final.
+        for (u32 index = 0; index < 2100; ++index) {
+          Require(name, "pending unrelated write",
+                  buffers.ObtainBuffer(elsewhere, 0x40, true, false).first != nullptr,
+                  "an unrelated written binding got no buffer");
+        }
+        expect(bind(evicted, 40, 20), "a ring of pending writes", Access::StaleHit);
+        buffers.RetagGpuWrites();
+        expect(bind(evicted, 32, 16), "a ring re-tagged late", Access::StaleHit);
+
+        // The block history where its answer decides: a write over the target's range, and
+        // then more than a ring of unrelated writes at the same tick, re-tagged as draws
+        // re-tag them, so that the ring no longer answers for that tick.
+        const auto flood = [&] {
+          for (u32 index = 0; index < 2100; ++index) {
+            Require(name, "unrelated write",
+                    buffers.ObtainBuffer(elsewhere, 0x40, true, false).first != nullptr,
+                    "an unrelated written binding got no buffer");
+            if (index % 100 == 99) {
+              buffers.RetagGpuWrites();
+            }
+          }
+          buffers.RetagGpuWrites();
+        };
+        // A write inside the range that is recorded before the owner's last write and re-tagged
+        // after it carries the owner's tick: a write at or after the owner's tick. A history
+        // that kept the tick of the recording, or took "at" for "before", would call it older.
+        const uint64_t retagged = base + 11 * region;
+        {
+          const auto owner = bind(retagged, 64, 32);
+          Require(name, "written binding before the owner's write",
+                  buffers.ObtainBuffer(retagged + 0x400, 0x100, true, false).first != nullptr,
+                  "a written binding got no buffer");
+          render(owner, 11u);
+          buffers.RetagGpuWrites();
+          flood();
+          const auto state = expect(bind(retagged, 48, 24),
+                                    "block history, write re-tagged to the owner's tick",
+                                    Access::StaleWriteNewer);
+          Require(name, "block history write attribution",
+                  !state.write_exact && std::strcmp(state.write_site, "gpu-write") == 0 &&
+                      !state.write_at_base && !state.write_covers,
+                  "the ring answered for a tick it had evicted, or the block history lost the "
+                  "write's origin or its place in the image");
+          // The owner written again, at a later tick: the same write is older than the content
+          // now, and the block history must not hold it against the owner for ever.
+          render(owner, 12u);
+          flood();
+          const auto later = expect(bind(retagged, 40, 20),
+                                    "block history, owner written after the write",
+                                    Access::StaleHit);
+          Require(name, "block history lets an older write go",
+                  !later.write_exact && later.cover_owners == 1,
+                  "the ring answered for a tick it had evicted, or the cover did not stop at "
+                  "the newest owner");
+        }
+        // Two writes in one 1 MiB block leave one entry there: the newer write, outside the
+        // range, displaced the older one inside it. The block history can no longer tell
+        // whether a write met the range, and must not answer that none did.
+        const uint64_t displaced = base + 12 * region;
+        render(bind(displaced, 64, 32), 13u);
+        write(displaced + 0x400, 0x100);
+        write(displaced + 0x80000, 0x100);
+        flood();
+        Require(name, "block history keeps a displaced write open",
+                !expect(bind(displaced, 48, 24), "block history, displaced write inside the range",
+                        Access::StaleWriteUnknown)
+                     .write_exact,
+                "the ring answered for a tick it had evicted");
+
+        // D1, scenario A: the owner's pixels were synchronized into a buffer. It is no owner
+        // any more, and the history holds the copy as a write over its range.
+        const uint64_t synchronized = base + 6 * region;
+        constexpr uint64_t owner_size = 64 * 32 * sizeof(u32);
+        const auto exported = bind(synchronized, 64, 32);
+        render(exported, 6u);
+        {
+          Libs::Graphics::Buffer copy(m_runtime_context, scheduler, MemoryUsage::DeviceLocal,
+                                      synchronized, AllFlags, owner_size);
+          Require(name, "image-to-buffer sync",
+                  BufferCacheTestAccess::SynchronizeBufferFromImage(buffers, copy, synchronized,
+                                                                    owner_size),
+                  "the owner was not synchronized into the buffer");
+          scheduler.Finish();
+        }
+        {
+          BufferCache::GpuWriteSince since;
+          const auto *owner = Access::Owner(textures, exported);
+          Require(name, "synchronized owner state",
+                  owner != nullptr && owner->exported && owner->SafeToDownload() &&
+                      buffers.MayHaveGpuWriteSince(synchronized, 48 * 24 * sizeof(u32), 1,
+                                                   &since) &&
+                      since.state == BufferCache::GpuWriteSince::State::Known &&
+                      std::strcmp(since.site, "image-download") == 0,
+                  "the synchronization left no export mark or no write in the history");
+          const auto state =
+              expect(bind(synchronized, 48, 24), "synchronized owner", Access::StaleNoOwner);
+          Require(name, "exported twin",
+                  state.twin_found && state.twin_flaw == Access::StaleFlawExported,
+                  "the synchronized owner was not rejected as exported");
+        }
+
+        // D6: a target that the linear readback queues for a guest download is not a hit.
+        const uint64_t readback = base + 7 * region;
+        render(bind(readback, 64, 32), 7u);
+        scheduler.Finish();
+        Access::SetLinearReadback(textures, true);
+        const auto queued = bind(readback, 48, 24);
+        expect(queued, "queued for readback", Access::StaleReadback);
+        textures.ProcessDownloadImages();
+        Access::SetLinearReadback(textures, false);
+        scheduler.Finish();
+        scheduler.DrainPriorityOperations();
+        // D1 for a texture download, which records no buffer write: guest memory now holds the
+        // pixels of the queued target, which is newer than the first one. The first one still
+        // covers a third extent, and is no reason to call the guest bytes stale.
+        {
+          const auto *downloaded_twin = Access::Owner(textures, queued);
+          Require(name, "downloaded target",
+                  downloaded_twin != nullptr && downloaded_twin->exported &&
+                      downloaded_twin->gpu_write_tick != 0,
+                  "the guest download left no export mark");
+          const auto state = expect(bind(readback, 40, 20), "newer twin was downloaded",
+                                    Access::StaleExportNewer);
+          Require(name, "older owner still counted", state.owners == 1 && state.twin_found,
+                  "the first target was not kept as the covering owner");
+        }
+
+        // Rule 4: a target larger than its only owner has bytes no owner covers.
+        const uint64_t uncovered = base + 8 * region;
+        render(bind(uncovered, 48, 24), 8u);
+        expect(bind(uncovered, 64, 32), "uncovered tail", Access::StaleUncovered);
+
+        // Rule 2: a guest CPU write to the owner makes guest memory the newer copy.
+        const uint64_t cpu_written = base + 9 * region;
+        render(bind(cpu_written, 64, 32), 9u);
+        textures.InvalidateMemory(cpu_written + 0x10, sizeof(u32));
+        {
+          const auto state =
+              expect(bind(cpu_written, 48, 24), "CPU-written owner", Access::StaleNoOwner);
+          Require(name, "CPU-dirty twin",
+                  state.twin_found && state.twin_flaw == Access::StaleFlawCpuDirty,
+                  "the CPU-written owner was not rejected as CPU-dirty");
+        }
+
+        // D7: a first use on another path is counted with its path and not evaluated.
+        const auto before = Access::StaleCensus(textures);
+        auto sampled = MakeLinearDesc(base + 10 * region, 16 * 16 * sizeof(u32),
+                                      vk::Format::eR32Uint, Prospero::BufferFormat::k32UInt,
+                                      Prospero::ImageType::kColor2D, {16, 16, 1}, 1, 4, 1);
+        const auto sampled_id = textures.FindImage(sampled);
+        (void)textures.FindTexture(sampled_id, sampled);
+        const auto after = Access::StaleCensus(textures);
+        Require(name, "first use as a texture",
+                after.first_uses == before.first_uses + 1 &&
+                    after.texture_uses == before.texture_uses + 1 &&
+                    after.evaluated == before.evaluated,
+                "a sampled first use was not counted by its path, or was evaluated");
+        // The line a live run prints once per second, for the log of this case.
+        Access::PrintStaleCensus(textures);
+      }
+
+      context.UnmapMemory(base, allocation_size);
+      scheduler.Finish();
+      context.ShutdownGpu();
+      Require(name, "release",
+              Libs::LibKernel::Memory::KernelMunmap(base, allocation_size) == 0 &&
+                  Libs::LibKernel::Memory::KernelReleaseDirectMemory(direct_offset,
+                                                                     allocation_size) == 0,
+              "stale-refresh direct-memory release failed");
+      return result;
+    };
+
+    const auto off = run(false);
+    const auto on = run(true);
+    const std::vector<u32> expected(pattern.begin(), pattern.begin() + 48 * 24);
+    Require(name, "off refreshes the twin from guest memory",
+            off.texels == expected && off.upload_bytes != 0,
+            "the twin's first refresh did not upload the guest bytes");
+    Require(name, "census changes neither texels nor upload bytes",
+            on.texels == off.texels && on.upload_bytes == off.upload_bytes,
+            "the census changed the twin's refresh");
+    std::printf("[gpu]     %-32s ok\n", name);
+  }
+
+  // KYTY_REFRESH_CENSUS (2026-12-24): for every refresh of an image from guest data the census
+  // names the image, who asks for it and what the write ring holds about the GPU writes into its
+  // range since its previous refresh, and it changes nothing:
+  //   R1: an image's first refresh is counted as such (after CPU data: "cpu");
+  //   R2: one written binding over the whole image is "bind1": hull and union are the image, the
+  //       writer is the binding's shader;
+  //   R3: one over its first half: hull 50 %. A target counts as GPU-written since its previous
+  //       refresh (FindRenderTarget acquires it for writing), a sampled image does not;
+  //   R4: one GPU fill of the whole image is "fill1" with its value, and the texels are the fill;
+  //   R5: a fill and two overlapping bindings are "mixed": 3 writes, hull and exact union;
+  //   R6: more writes than the ring holds since the previous refresh are "lost";
+  //   R7: a sampled lookup carries the shader and access RebindImages noted, a target none, and
+  //       a writer that is a proven uniform fill carries its words and value;
+  //   R8: another image at the same address is counted as a view of the same bytes;
+  //   R9: off, nothing is allocated or noted; texels and upload bytes are the same with it on.
+  // KYTY_REFRESH_SKIP (build 3 of pkg-gpu): the decision in TextureCache::InitializeImage, with
+  // the cover hint given as RenderExecutor::RebindImages gives it. A full-image clear stands for
+  // the dispatch that stores every texel.
+  void CheckRefreshSkip() {
+    constexpr const char *name = "RefreshSkip";
+    constexpr uintptr_t base = 0x000000020f400000ull;
+    constexpr uint64_t region = 0x100000;
+    constexpr uint64_t allocation_size = 8 * region;
+    constexpr uint32_t width = 64;
+    constexpr uint32_t height = 32;
+    constexpr uint64_t image_size = uint64_t{width} * height * sizeof(u32);
+    constexpr u32 fill_value = 0x3f800000u;   // What the refresh uploads after a GPU fill.
+    constexpr u32 stale_texel = 0xff0000ffu;  // (1, 0, 0, 1) as R8G8B8A8.
+    constexpr u32 stored_texel = 0xff00ff00u; // (0, 1, 0, 1): what the "dispatch" stores.
+    constexpr u32 magenta = 0xffff00ffu;      // (1, 0, 1, 1): the alias poison.
+    using Access = TextureCacheTestAccess;
+    using Counter = Common::DebugCounters::Counter;
+    struct Result {
+      std::vector<u32> cover_lookup;    // After the lookup of a cover dispatch's image,
+      std::vector<u32> cover_done;      // and after its stores.
+      std::vector<u32> small_grid;      // The grid is smaller than the image.
+      std::vector<u32> no_hint;         // A storage lookup without the hint, by a writer...
+      std::vector<u32> no_hint_rw;      // ... and by a program that reads the image too.
+      std::vector<u32> not_stored;      // A cover lookup whose dispatch stores nothing.
+      std::vector<u32> target;          // A color target after binding writes,
+      std::vector<u32> target_fill;     // after a binding write and a fill,
+      std::vector<u32> target_ufill;    // after a proven uniform fill program's binding,
+      std::vector<u32> target_first;    // and one that was never rendered into.
+      uint64_t upload_bytes = 0;  // TextureUploadBytes
+      uint64_t refresh_bytes = 0; // Guest bytes of the refreshes after GPU and CPU writes.
+      uint64_t cover_bytes = 0;
+      uint64_t alias_target_bytes = 0;
+      uint64_t alias_storage_bytes = 0;
+      uint64_t skips = 0;
+      uint64_t verified = 0;
+      uint64_t verify_bad = 0;
+    };
+    std::vector<u32> pattern(region / sizeof(u32));
+    for (u32 index = 0; index < pattern.size(); ++index) {
+      pattern[index] = 0x62000000u + index;
+    }
+    EnsureRuntimeContext();
+
+    const auto run = [&](int mode, bool alias) {
+      Result result;
+      RenderContext context(m_runtime_context);
+      auto &textures = context.GetTextureCache();
+      auto &buffers = context.GetBufferCache();
+      Access::DisableRefreshCensus(textures);
+      Access::DisableStaleCensus(textures);
+      Access::SetRefreshSkip(textures, mode, alias);
+      Access::SetLinearReadback(textures, false);
+      Access::SetStorageReadback(textures, false);
+      Require(name, "switch state",
+              TextureCache::refresh_skip_on == (mode != Access::RefreshSkipOff) &&
+                  Access::PathScopes(textures) == (alias && mode != Access::RefreshSkipOff),
+              "the switch did not set its flag or the path scopes as its mode asks");
+      auto &scheduler = context.GetCommandScheduler();
+      HW::Context registers{};
+      HW::UserConfig user_config{};
+      HW::Shader shaders{};
+      scheduler.Begin(registers, user_config, shaders);
+      context.InitializeGpu(nullptr);
+
+      int64_t direct_offset = -1;
+      Require(name, "direct allocation",
+              Libs::LibKernel::Memory::KernelAllocateDirectMemory(
+                  0, Libs::LibKernel::Memory::KernelGetDirectMemorySize(), allocation_size,
+                  region, 0, &direct_offset) == 0,
+              "refresh-skip direct-memory allocation failed");
+      void *mapped = reinterpret_cast<void *>(base);
+      Require(name, "direct mapping",
+              Libs::LibKernel::Memory::KernelMapDirectMemory(&mapped, allocation_size, 0x3, 0x10,
+                                                            direct_offset, region) == 0 &&
+                  mapped == reinterpret_cast<void *>(base),
+              "refresh-skip fixed direct-memory mapping failed");
+      auto *memory = static_cast<uint8_t *>(mapped);
+      for (uint64_t offset = 0; offset < allocation_size; offset += region) {
+        std::memcpy(memory + offset, pattern.data(), pattern.size() * sizeof(u32));
+      }
+      context.MapMemory(base, allocation_size);
+      Common::DebugCounters::SetEnabled(true);
+      const auto counter = [](Counter which) { return Common::DebugCounters::Get(which); };
+      const auto uploaded = counter(Counter::TextureUploadBytes);
+      const auto refreshed =
+          counter(Counter::TextureRefreshesGpu) + counter(Counter::TextureRefreshesCpu);
+      const auto cover_bytes = counter(Counter::RefreshSkipCoverBytes);
+      const auto alias_target = counter(Counter::RefreshSkipAliasTargetBytes);
+      const auto alias_storage = counter(Counter::RefreshSkipAliasStorageBytes);
+      const auto skips = counter(Counter::RefreshSkips);
+      const auto verified = counter(Counter::RefreshSkipVerified);
+      const auto verify_bad = counter(Counter::RefreshSkipVerifyBad);
+
+      const auto make_desc = [&](uint64_t address, BindingType type) {
+        auto desc = MakeLinearDesc(address, image_size, vk::Format::eR8G8B8A8Unorm,
+                                   Prospero::BufferFormat::k8_8_8_8UNorm,
+                                   Prospero::ImageType::kColor2D, {width, height, 1}, 1, 4, 1);
+        desc.type = type;
+        desc.view_info.usage = type == BindingType::Storage
+                                   ? vk::ImageUsageFlagBits::eStorage
+                                   : vk::ImageUsageFlagBits::eColorAttachment;
+        return desc;
+      };
+      // A GPU write of the whole image: a render, or the stores of a cover dispatch.
+      const auto store = [&](ImageId id, std::array<float, 4> color) {
+        scheduler.Finish();
+        Access::ClearImage(textures, scheduler.Current(), id,
+                           {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1},
+                           vk::ClearValue{vk::ClearColorValue{color}});
+      };
+      constexpr std::array<float, 4> red{1.0f, 0.0f, 0.0f, 1.0f};
+      constexpr std::array<float, 4> green{0.0f, 1.0f, 0.0f, 1.0f};
+      // A written buffer binding at the image's address, as NativeStorageBuffer records one.
+      const auto write = [&](uint64_t address, uint8_t source = TextureCache::GpuSourceBinding) {
+        static constexpr BufferWriteOrigin origin{.site = "shader-binding"};
+        Require(name, "written binding",
+                buffers.ObtainBuffer(address, image_size, true, false, {}, &origin).first !=
+                    nullptr,
+                "a written binding got no buffer");
+        (void)textures.InvalidateMemoryFromGPU(address, image_size, source);
+        buffers.RetagGpuWrites();
+      };
+      // The same, then a GPU fill: the buffer copy of the range holds fill_value everywhere.
+      const auto write_fill = [&](uint64_t address) {
+        write(address);
+        buffers.FillBuffer(address, image_size, fill_value, false);
+        buffers.RetagGpuWrites();
+      };
+      const auto read = [&](ImageId id) {
+        return ReadCachedTexel(name, context, id, {}, {width, height, 1});
+      };
+      // The lookup of a storage image as RebindImages does it for a program that writes it and
+      // (`reads`) reads it, with the cover hint of a grid of cover_w x cover_h texels (0: none).
+      const auto lookup = [&](ImageId id, const TextureCache::ImageDesc &desc, uint32_t cover_w,
+                              uint32_t cover_h, bool reads = false) {
+        TextureCache::refresh_user = {
+            0x0123456789abcdefull, static_cast<uint8_t>(ShaderType::Compute),
+            static_cast<uint8_t>(TextureCache::RefreshWritten |
+                                 (reads ? TextureCache::RefreshRead : 0))};
+        if (cover_w != 0) {
+          Access::SetCoverHint(textures, id, cover_w, cover_h);
+        }
+        (void)textures.FindTexture(id, desc);
+        Access::ClearCoverHint(textures);
+        TextureCache::refresh_user = {};
+      };
+      const auto after_dispatch = [&] {
+        if (textures.RefreshCoverVerifyPending()) {
+          textures.VerifyRefreshCover();
+        }
+        scheduler.Finish();
+        scheduler.PopPendingOperations();
+      };
+
+      // The storage image of a cover dispatch.
+      const uint64_t storage_address = base;
+      auto storage_desc = make_desc(storage_address, BindingType::Storage);
+      const auto storage = textures.FindImage(storage_desc);
+      lookup(storage, storage_desc, 0, 0);
+      store(storage, red);
+      Require(name, "rendered", read(storage) == std::vector<u32>(width * height, stale_texel),
+              "the clear that stands for a render did not reach the image");
+
+      // C1: GPU buffer writes over it, then the dispatch that stores all of it.
+      write_fill(storage_address);
+      lookup(storage, storage_desc, width, height);
+      result.cover_lookup = read(storage);
+      store(storage, green);
+      after_dispatch();
+      result.cover_done = read(storage);
+
+      // C2: the dispatch's grid is one group short of the image.
+      write_fill(storage_address);
+      lookup(storage, storage_desc, width - 8, height);
+      result.small_grid = read(storage);
+      store(storage, green);
+      after_dispatch();
+
+      // C3: no hint: a writer of the image that is not a cover dispatch (alias: storage).
+      write(storage_address);
+      lookup(storage, storage_desc, 0, 0);
+      result.no_hint = read(storage);
+      store(storage, green);
+      // C4: the same by a program that also reads the image.
+      write(storage_address);
+      lookup(storage, storage_desc, 0, 0, true);
+      result.no_hint_rw = read(storage);
+      store(storage, green);
+
+      // C5: a cover lookup whose "dispatch" stores nothing: verify must say so.
+      write_fill(storage_address);
+      lookup(storage, storage_desc, width, height);
+      after_dispatch();
+      result.not_stored = read(storage);
+      store(storage, green);
+
+      // T1: a color target that was rendered into; only bindings wrote its range since.
+      const uint64_t target_address = base + region;
+      auto target_desc = make_desc(target_address, BindingType::RenderTarget);
+      const auto target = textures.FindImage(target_desc);
+      (void)textures.FindRenderTarget(target, target_desc);
+      store(target, red);
+      write(target_address);
+      (void)textures.FindRenderTarget(target, target_desc);
+      result.target = read(target);
+      // T2: a fill wrote it too: its bytes are the image's new content.
+      store(target, red);
+      write_fill(target_address);
+      (void)textures.FindRenderTarget(target, target_desc);
+      result.target_fill = read(target);
+      // T3: the binding of a proven uniform fill program.
+      store(target, red);
+      write(target_address, TextureCache::GpuSourceUniformFill);
+      (void)textures.FindRenderTarget(target, target_desc);
+      result.target_ufill = read(target);
+      // T4: a target that nothing rendered into: its first refresh.
+      const uint64_t fresh_address = base + 2 * region;
+      auto fresh_desc = make_desc(fresh_address, BindingType::RenderTarget);
+      const auto fresh = textures.FindImage(fresh_desc);
+      write(fresh_address);
+      (void)textures.FindRenderTarget(fresh, fresh_desc);
+      result.target_first = read(fresh);
+
+      result.upload_bytes = counter(Counter::TextureUploadBytes) - uploaded;
+      result.refresh_bytes = counter(Counter::TextureRefreshesGpu) +
+                             counter(Counter::TextureRefreshesCpu) - refreshed;
+      result.cover_bytes = counter(Counter::RefreshSkipCoverBytes) - cover_bytes;
+      result.alias_target_bytes = counter(Counter::RefreshSkipAliasTargetBytes) - alias_target;
+      result.alias_storage_bytes = counter(Counter::RefreshSkipAliasStorageBytes) - alias_storage;
+      result.skips = counter(Counter::RefreshSkips) - skips;
+      result.verified = counter(Counter::RefreshSkipVerified) - verified;
+      result.verify_bad = counter(Counter::RefreshSkipVerifyBad) - verify_bad;
+      Common::DebugCounters::SetEnabled(false);
+
+      context.UnmapMemory(base, allocation_size);
+      scheduler.Finish();
+      context.ShutdownGpu();
+      Require(name, "release",
+              Libs::LibKernel::Memory::KernelMunmap(base, allocation_size) == 0 &&
+                  Libs::LibKernel::Memory::KernelReleaseDirectMemory(direct_offset,
+                                                                     allocation_size) == 0,
+              "refresh-skip direct-memory release failed");
+      return result;
+    };
+
+    const std::vector<u32> filled(uint64_t{width} * height, fill_value);
+    const std::vector<u32> stale(uint64_t{width} * height, stale_texel);
+    const std::vector<u32> stored(uint64_t{width} * height, stored_texel);
+    const std::vector<u32> loud(uint64_t{width} * height, magenta);
+    const std::vector<u32> cleared(uint64_t{width} * height, 0u);
+    const auto same_texels = [](const Result &a, const Result &b) {
+      return a.cover_lookup == b.cover_lookup && a.cover_done == b.cover_done &&
+             a.small_grid == b.small_grid && a.no_hint == b.no_hint &&
+             a.no_hint_rw == b.no_hint_rw && a.not_stored == b.not_stored &&
+             a.target == b.target && a.target_fill == b.target_fill &&
+             a.target_ufill == b.target_ufill && a.target_first == b.target_first;
+    };
+    const auto none_counted = [](const Result &r) {
+      return r.cover_bytes == 0 && r.alias_target_bytes == 0 && r.alias_storage_bytes == 0 &&
+             r.skips == 0 && r.verified == 0 && r.verify_bad == 0;
+    };
+
+    const auto off = run(Access::RefreshSkipOff, false);
+    Require(name, "off: every refresh uploads",
+            off.cover_lookup == filled && off.cover_done == stored && off.small_grid == filled &&
+                off.not_stored == filled && off.target_fill == filled &&
+                off.target != stale && off.no_hint != stored && off.no_hint_rw != stored &&
+                off.target_ufill != stale && none_counted(off),
+            "with the switch off a refresh did not upload the guest range's bytes");
+
+    const auto on = run(Access::RefreshSkipOn, false);
+    Require(name, "cover: the upload is left out and the result is the same",
+            on.cover_lookup == stale && on.cover_done == off.cover_done &&
+                // C5: without its stores the image keeps what C2's dispatch stored.
+                on.not_stored == stored && on.cover_bytes == 2 * image_size && on.skips == 2 &&
+                on.refresh_bytes + 2 * image_size == off.refresh_bytes &&
+                on.upload_bytes < off.upload_bytes && on.verified == 0,
+            "the cover class did not leave out exactly the two uploads of the cover lookups");
+    Require(name, "cover: nothing else changes",
+            on.small_grid == off.small_grid && on.no_hint == off.no_hint &&
+                on.no_hint_rw == off.no_hint_rw && on.target == off.target &&
+                on.target_fill == off.target_fill && on.target_ufill == off.target_ufill &&
+                on.target_first == off.target_first && on.alias_target_bytes == 0 &&
+                on.alias_storage_bytes == 0,
+            "without \",alias\" a refresh outside the cover class was left out");
+
+    const auto alias = run(Access::RefreshSkipOn, true);
+    Require(name, "alias: a rendered target and a write-only storage image keep their texels",
+            alias.target == stale && alias.no_hint == stored &&
+                alias.alias_target_bytes == image_size &&
+                alias.alias_storage_bytes == image_size && alias.cover_bytes == 2 * image_size &&
+                alias.skips == 4 && alias.refresh_bytes + 4 * image_size == off.refresh_bytes,
+            "the alias class did not leave out the two uploads it is defined for");
+    Require(name, "alias: fills, uniform fills, readers and first refreshes upload",
+            alias.target_fill == filled && alias.target_ufill == off.target_ufill &&
+                alias.no_hint_rw == off.no_hint_rw && alias.target_first == off.target_first &&
+                alias.small_grid == filled && alias.cover_done == stored,
+            "the alias class left out an upload whose bytes are the image's content");
+
+    const auto verify = run(Access::RefreshSkipVerify, false);
+    Require(name, "verify: uploads, clears, and reads back what the dispatch stored",
+            verify.cover_lookup == cleared && verify.cover_done == stored &&
+                verify.not_stored == cleared && verify.verified == 2 && verify.verify_bad == 1 &&
+                verify.cover_bytes == 0 && verify.skips == 0 &&
+                verify.upload_bytes == off.upload_bytes &&
+                verify.refresh_bytes == off.refresh_bytes,
+            "verify did not upload as off, or did not find the dispatch that stored nothing");
+    Require(name, "verify: nothing else changes",
+            verify.small_grid == off.small_grid && verify.no_hint == off.no_hint &&
+                verify.no_hint_rw == off.no_hint_rw && verify.target == off.target &&
+                verify.target_fill == off.target_fill && verify.target_first == off.target_first,
+            "verify changed a refresh outside the cover class");
+
+    const auto verify_alias = run(Access::RefreshSkipVerify, true);
+    Require(name, "verify with alias: the poison color in place of the upload",
+            verify_alias.target == loud && verify_alias.no_hint == loud &&
+                verify_alias.target_fill == filled &&
+                verify_alias.alias_target_bytes == image_size &&
+                verify_alias.alias_storage_bytes == image_size && verify_alias.verify_bad == 1,
+            "verify did not poison exactly the alias events");
+
+    // ab: the carrier is AbSwitch bit 4, whose own reader is off in this mode.
+    const auto previous = Common::AbSwitch::Mask();
+    const auto carrier = uint64_t{1} << Common::AbSwitch::PARTIAL_IMAGE_WRITES;
+    Common::AbSwitch::g_mask.store(previous & ~carrier, std::memory_order_relaxed);
+    const auto ab_clear = run(Access::RefreshSkipAb, true);
+    Common::AbSwitch::g_mask.store(previous | carrier, std::memory_order_relaxed);
+    const auto ab_set = run(Access::RefreshSkipAb, true);
+    Common::AbSwitch::g_mask.store(previous, std::memory_order_relaxed);
+    Require(name, "ab: off while the carrier bit is clear",
+            same_texels(ab_clear, off) && none_counted(ab_clear) &&
+                ab_clear.upload_bytes == off.upload_bytes &&
+                ab_clear.refresh_bytes == off.refresh_bytes,
+            "ab with the carrier bit clear differs from off");
+    Require(name, "ab: on while the carrier bit is set",
+            same_texels(ab_set, alias) && ab_set.skips == alias.skips &&
+                ab_set.cover_bytes == alias.cover_bytes &&
+                ab_set.upload_bytes == alias.upload_bytes &&
+                ab_set.refresh_bytes == alias.refresh_bytes,
+            "ab with the carrier bit set differs from the switch on");
+    Require(name, "the switch ends with its cache", !TextureCache::refresh_skip_on,
+            "the switch flag outlived its cache");
+    std::printf("[gpu]     %-32s ok\n", name);
+  }
+
+  void CheckRefreshCensus() {
+    constexpr const char *name = "RefreshCensus";
+    constexpr uintptr_t base = 0x000000020e400000ull;
+    constexpr uint64_t region = 0x100000;
+    constexpr uint64_t allocation_size = 8 * region;
+    constexpr uint32_t width = 64;
+    constexpr uint32_t height = 32;
+    constexpr uint64_t image_size = uint64_t{width} * height * sizeof(u32);
+    constexpr uint64_t writer_whole = 0x1111222233334444ull;
+    constexpr uint64_t writer_half = 0x5555666677778888ull;
+    constexpr uint64_t writer_mixed = 0x9999aaaabbbbccccull;
+    constexpr uint64_t user_shader = 0x0123456789abcdefull;
+    constexpr u32 fill_value = 0x3f800000u;
+    using Access = TextureCacheTestAccess;
+    struct Result {
+      std::vector<u32> filled;
+      std::vector<u32> final_texels;
+      uint64_t upload_bytes = 0;
+    };
+    std::vector<u32> pattern(region / sizeof(u32));
+    for (u32 index = 0; index < pattern.size(); ++index) {
+      pattern[index] = 0x61000000u + index;
+    }
+    EnsureRuntimeContext();
+
+    const auto run = [&](bool census) {
+      Result result;
+      RenderContext context(m_runtime_context);
+      auto &textures = context.GetTextureCache();
+      auto &buffers = context.GetBufferCache();
+      // Before anything records a GPU buffer write.
+      if (census) {
+        Access::EnableRefreshCensus(textures, 2);
+      } else {
+        Access::DisableRefreshCensus(textures);
+      }
+      Access::DisableStaleCensus(textures);
+      Access::SetLinearReadback(textures, false);
+      auto &scheduler = context.GetCommandScheduler();
+      HW::Context registers{};
+      HW::UserConfig user_config{};
+      HW::Shader shaders{};
+      scheduler.Begin(registers, user_config, shaders);
+      context.InitializeGpu(nullptr);
+
+      int64_t direct_offset = -1;
+      Require(name, "direct allocation",
+              Libs::LibKernel::Memory::KernelAllocateDirectMemory(
+                  0, Libs::LibKernel::Memory::KernelGetDirectMemorySize(), allocation_size,
+                  region, 0, &direct_offset) == 0,
+              "refresh-census direct-memory allocation failed");
+      void *mapped = reinterpret_cast<void *>(base);
+      Require(name, "direct mapping",
+              Libs::LibKernel::Memory::KernelMapDirectMemory(&mapped, allocation_size, 0x3, 0x10,
+                                                            direct_offset, region) == 0 &&
+                  mapped == reinterpret_cast<void *>(base),
+              "refresh-census fixed direct-memory mapping failed");
+      auto *memory = static_cast<uint8_t *>(mapped);
+      for (uint64_t offset = 0; offset < allocation_size; offset += region) {
+        std::memcpy(memory + offset, pattern.data(), pattern.size() * sizeof(u32));
+      }
+      context.MapMemory(base, allocation_size);
+      Common::DebugCounters::SetEnabled(true);
+      const auto uploaded =
+          Common::DebugCounters::Get(Common::DebugCounters::Counter::TextureUploadBytes);
+
+      const auto target_desc = [&](uint64_t address, uint32_t w, uint32_t h) {
+        auto desc = MakeLinearDesc(address, uint64_t{w} * h * sizeof(u32), vk::Format::eR32Uint,
+                                   Prospero::BufferFormat::k32UInt,
+                                   Prospero::ImageType::kColor2D, {w, h, 1}, 1, 4, 1);
+        desc.type = BindingType::RenderTarget;
+        desc.view_info.usage = vk::ImageUsageFlagBits::eColorAttachment;
+        return desc;
+      };
+      // A GPU write of the whole image.
+      const auto render = [&](ImageId id, u32 texel) {
+        scheduler.Finish();
+        vk::ClearColorValue clear{};
+        clear.uint32[0] = texel;
+        Access::ClearImage(textures, scheduler.Current(), id,
+                           {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1}, vk::ClearValue{clear});
+      };
+      // A written binding of the shader `writer`, as NativeStorageBuffer records one: the buffer
+      // write, then the mark of the images that start at its address. RetagGpuWrites stands for
+      // the draw or dispatch that is recorded with it.
+      // `fill_words` != 0: the writer is a proven uniform fill, as RebindBuffers notes it.
+      const auto write = [&](uint64_t address, uint64_t size, uint64_t writer,
+                             uint32_t fill_words = 0, uint32_t fill_word = 0) {
+        static constexpr BufferWriteOrigin origin{.site = "shader-binding"};
+        BufferCache::diag_writer = writer;
+        BufferCache::diag_fill_words = fill_words;
+        BufferCache::diag_fill_value = fill_word;
+        Require(name, "written binding",
+                buffers.ObtainBuffer(address, size, true, false, {}, &origin).first != nullptr,
+                "a written binding got no buffer");
+        BufferCache::diag_writer = 0;
+        BufferCache::diag_fill_words = 0;
+        BufferCache::diag_fill_value = 0;
+        (void)textures.InvalidateMemoryFromGPU(address, size);
+        buffers.RetagGpuWrites();
+      };
+      // The event the census recorded last; `stage` names the step in a failure line.
+      const auto last = [&](const char *stage, ImageId id, int kind) {
+        Access::RefreshEvent event;
+        if (!census) {
+          return event;
+        }
+        const auto state = Access::RefreshCensus(textures);
+        const auto *image = Access::Owner(textures, id);
+        event = state.last;
+        const bool recorded = image != nullptr && event.serial == image->serial;
+        if (!recorded || event.key.kind != kind) {
+          std::printf("[gpu]     %s: %s: recorded %d, kind %d (expected %d), writes %u (fills %u, "
+                      "bindings %u, copies %u, others %u), downloads %u, merges %u, lost %d\n",
+                      name, stage, recorded ? 1 : 0, static_cast<int>(event.key.kind), kind,
+                      event.content, event.fills, event.bindings, event.copies, event.others,
+                      event.downloads, event.merges, event.lost ? 1 : 0);
+        }
+        Require(name, stage, recorded && event.key.kind == kind,
+                "the census did not record the refresh or named another kind");
+        return event;
+      };
+      const auto events = [&] { return Access::RefreshCensus(textures).events; };
+
+      // R1: the first bind of a colour target refreshes it from guest memory.
+      const uint64_t address = base;
+      auto desc = target_desc(address, width, height);
+      const auto id = textures.FindImage(desc);
+      (void)textures.FindRenderTarget(id, desc);
+      {
+        const auto event = last("first refresh", id, Access::RefreshCpu);
+        Require(name, "first refresh attribution",
+                !census || (event.first && !event.key.from_gpu && event.size == image_size &&
+                            event.key.address == address && event.key.width == width &&
+                            event.key.height == height &&
+                            event.key.path == Access::RefreshPathTarget &&
+                            event.key.user_shader == 0 && event.content == 0 && events() == 1),
+                "the first refresh was not counted as a first one after CPU data");
+      }
+      // A second lookup without a write refreshes nothing.
+      (void)textures.FindRenderTarget(id, desc);
+      Require(name, "no refresh without a write", !census || events() == 1,
+              "a lookup of an unchanged image was counted as a refresh");
+
+      // R2: one written binding over the whole image.
+      write(address, image_size, writer_whole);
+      (void)textures.FindRenderTarget(id, desc);
+      {
+        const auto event = last("whole binding", id, Access::RefreshBind1);
+        Require(name, "whole binding attribution",
+                !census || (!event.first && event.key.from_gpu && event.content == 1 &&
+                            event.bindings == 1 && event.hull_lo == address &&
+                            event.hull_hi == address + image_size &&
+                            event.union_bytes == image_size && event.whole && !event.lost &&
+                            event.key.writer == writer_whole && event.write_size == image_size &&
+                            event.key.fill_words == 0 && event.image_written &&
+                            event.downloads == 0 && events() == 2),
+                "the census lost the writer, the hull or the union of one whole binding");
+      }
+
+      // R3: the image is rendered to, then a binding over its first half is written.
+      render(id, 0x0b0b0b0bu);
+      write(address, image_size / 2, writer_half);
+      (void)textures.FindRenderTarget(id, desc);
+      {
+        const auto event = last("half binding", id, Access::RefreshBind1);
+        Require(name, "half binding attribution",
+                !census || (event.content == 1 && event.hull_lo == address &&
+                            event.hull_hi == address + image_size / 2 &&
+                            event.union_bytes == image_size / 2 && !event.whole &&
+                            event.key.writer == writer_half && event.image_written),
+                "the census lost the hull of a half binding or the image's own GPU write");
+      }
+
+      // R4: one GPU fill of the whole image (the range is GPU-modified, so the fill runs on the
+      // GPU). Its value reaches the image through the refresh.
+      buffers.FillBuffer(address, image_size, fill_value, false);
+      buffers.RetagGpuWrites();
+      (void)textures.FindRenderTarget(id, desc);
+      {
+        const auto event = last("whole fill", id, Access::RefreshFill1);
+        Require(name, "whole fill attribution",
+                !census || (event.content == 1 && event.fills == 1 && event.whole &&
+                            event.union_bytes == image_size && event.key.input == fill_value &&
+                            event.key.writer == 0),
+                "the census lost the value or the cover of one whole fill");
+      }
+      result.filled = ReadCachedTexel(name, context, id, {}, {width, height, 1});
+
+      // R5: a fill of the first half, a binding over the second and third quarter (it does not
+      // start at the image, so it marks nothing), and one more over the second quarter.
+      buffers.FillBuffer(address, image_size / 2, fill_value + 1, false);
+      write(address + image_size / 4, image_size / 2, writer_mixed);
+      write(address + image_size / 4, image_size / 4, writer_mixed);
+      (void)textures.FindRenderTarget(id, desc);
+      {
+        const auto event = last("fill and bindings", id, Access::RefreshMixed);
+        Require(name, "mixed attribution",
+                !census || (event.content == 3 && event.fills == 1 && event.bindings == 2 &&
+                            event.hull_lo == address &&
+                            event.hull_hi == address + image_size * 3 / 4 &&
+                            event.union_bytes == image_size * 3 / 4 && !event.whole &&
+                            !event.approximate && event.key.writer == writer_mixed &&
+                            event.write_size == image_size / 4),
+                "the census lost a write, the hull or the union of overlapping writes");
+      }
+
+      // R6: more writes elsewhere than the ring holds, then a whole binding.
+      for (uint32_t index = 0; index < 2100; ++index) {
+        static constexpr BufferWriteOrigin origin{.site = "shader-binding"};
+        Require(name, "filler binding",
+                buffers.ObtainBuffer(base + 5 * region, 64, true, false, {}, &origin).first !=
+                    nullptr,
+                "a filler binding got no buffer");
+      }
+      write(address, image_size, writer_whole);
+      (void)textures.FindRenderTarget(id, desc);
+      {
+        const auto event = last("ring overflow", id, Access::RefreshLost);
+        Require(name, "ring overflow attribution", !census || (event.lost && event.content >= 1),
+                "writes beyond the ring were not reported as lost");
+      }
+
+      // R7: a sampled image; the shader and the access are what RebindImages notes.
+      const uint64_t sampled_address = base + 2 * region;
+      auto sampled = MakeLinearDesc(sampled_address, image_size, vk::Format::eR32Uint,
+                                    Prospero::BufferFormat::k32UInt,
+                                    Prospero::ImageType::kColor2D, {width, height, 1}, 1, 4, 1);
+      const auto sampled_id = textures.FindImage(sampled);
+      (void)textures.FindTexture(sampled_id, sampled);
+      (void)last("sampled first refresh", sampled_id, Access::RefreshCpu);
+      write(sampled_address, image_size, writer_whole, 1, 0x00c0ffeeu);
+      TextureCache::refresh_user = {user_shader, static_cast<uint8_t>(ShaderType::Compute),
+                                    TextureCache::RefreshRead};
+      (void)textures.FindTexture(sampled_id, sampled);
+      TextureCache::refresh_user = {};
+      {
+        const auto event = last("sampled binding", sampled_id, Access::RefreshBind1);
+        Require(name, "sampled attribution",
+                !census || (event.key.path == Access::RefreshPathTexture &&
+                            event.key.user_shader == user_shader &&
+                            event.key.user_stage == static_cast<uint8_t>(ShaderType::Compute) &&
+                            event.key.user_access == TextureCache::RefreshRead &&
+                            event.key.writer == writer_whole && event.key.fill_words == 1 &&
+                            event.key.fill_value == 0x00c0ffeeu && event.other_images == 0 &&
+                            !event.image_written),
+                "the census lost the shader that asked for a sampled image or the writer's fill");
+      }
+
+      // R8: a second target at the first one's address, at another extent.
+      auto twin_desc = target_desc(address, 48, 24);
+      const auto twin = textures.FindImage(twin_desc);
+      (void)textures.FindRenderTarget(twin, twin_desc);
+      if (census) {
+        const auto state = Access::RefreshCensus(textures);
+        const auto *created = Access::Owner(textures, twin);
+        Require(name, "twin attribution",
+                twin != id && created != nullptr && state.last.serial == created->serial &&
+                    state.last.first && state.last.other_images == 1 &&
+                    state.last.same_base == 1,
+                "the census did not count the other image over a new image's range");
+      }
+
+      // The rows, the flips and the lines of a window.
+      if (census) {
+        const auto before = Access::RefreshCensus(textures);
+        const auto whole = Access::RefreshRowTotal(textures, address, Access::RefreshBind1);
+        Require(name, "rows",
+                before.events == 9 && before.window_rows == before.total_rows &&
+                    before.total_rows == 9 && whole.first == 2 &&
+                    whole.second == 2 * image_size &&
+                    // Six refreshes of the two 64x32 images after GPU writes, and the twin's first
+                    // one: its range holds GPU-written buffer bytes.
+                    before.gpu_bytes == 6 * image_size + 48 * 24 * sizeof(u32) &&
+                    before.cpu_bytes == 2 * image_size && before.images == 3 &&
+                    before.flips == 0 && before.lines == 0,
+                "the census rows do not add up to the refreshes of this case");
+        textures.NoteRefreshCensusFlip();
+        textures.NoteRefreshCensusFlip();
+        // The lines a live run prints per window, for the log of this case.
+        Access::PrintRefreshCensus(textures);
+        const auto after = Access::RefreshCensus(textures);
+        Require(name, "window",
+                after.flips == 2 && after.lines == 1 && after.window_rows == 0 &&
+                    after.total_rows == 9 && after.events == 9,
+                "printing the window did not start a new one or lost the totals");
+        Require(name, "on notes the writes",
+                TextureCache::RefreshCensusActive() &&
+                    BufferCacheTestAccess::WriteNotesOn(buffers) &&
+                    BufferCacheTestAccess::WriteExtrasOn(buffers),
+                "the census did not turn the write notes on");
+      } else {
+        textures.NoteRefreshCensusFlip();
+        const auto state = Access::RefreshCensus(textures);
+        // With the variable set for the whole process the constructor has turned the notes on.
+        const char *variable = std::getenv("KYTY_REFRESH_CENSUS");
+        const bool by_variable = variable != nullptr && variable[0] == '1';
+        Require(name, "off allocates and notes nothing",
+                !state.on && !TextureCache::RefreshCensusActive() &&
+                    (by_variable || (!BufferCacheTestAccess::WriteNotesOn(buffers) &&
+                                     !BufferCacheTestAccess::WriteExtrasOn(buffers))),
+                "the census off allocated its state or the write notes");
+      }
+
+      result.final_texels = ReadCachedTexel(name, context, id, {}, {width, height, 1});
+      result.upload_bytes =
+          Common::DebugCounters::Get(Common::DebugCounters::Counter::TextureUploadBytes) -
+          uploaded;
+      Common::DebugCounters::SetEnabled(false);
+
+      context.UnmapMemory(base, allocation_size);
+      scheduler.Finish();
+      context.ShutdownGpu();
+      Require(name, "release",
+              Libs::LibKernel::Memory::KernelMunmap(base, allocation_size) == 0 &&
+                  Libs::LibKernel::Memory::KernelReleaseDirectMemory(direct_offset,
+                                                                     allocation_size) == 0,
+              "refresh-census direct-memory release failed");
+      return result;
+    };
+
+    const auto off = run(false);
+    const auto on = run(true);
+    const std::vector<u32> filled(uint64_t{width} * height, fill_value);
+    Require(name, "off: the fill reaches the image", off.filled == filled && off.upload_bytes != 0,
+            "the refresh after a GPU fill did not upload the filled bytes");
+    Require(name, "census changes neither texels nor upload bytes",
+            on.filled == off.filled && on.final_texels == off.final_texels &&
+                on.upload_bytes == off.upload_bytes,
+            "the census changed a refresh");
+    Require(name, "the census ends with its cache", !TextureCache::RefreshCensusActive(),
+            "the census flag outlived its cache");
     std::printf("[gpu]     %-32s ok\n", name);
   }
 
@@ -9407,6 +18083,16 @@ public:
                   ReadCachedTexel(name, context, prefix_id, {}, {1, 1, 1}, htile_layers - 1) ==
                       std::vector<u32>{std::bit_cast<u32>(0.25f)},
               "rebinding a depth prefix discarded the remaining storage layers");
+      {
+        // KYTY_META_CLEAR_GUARD=4: the bind of two slices records one slice's HTile.
+        const auto note = texture_cache.DescribeMeta(base + 0x2a00000);
+        Require(name, "HTile slice size registered",
+                note.found && note.size >= 2 * 0x8000 && note.slice == 0x8000 &&
+                    note.layers == prefix_owner.info.resources.layers,
+                "the depth prefix did not record its per-slice HTile size, got size " +
+                    Hex(static_cast<u32>(note.size)) + " slice " +
+                    Hex(static_cast<u32>(note.slice)) + " layers " + std::to_string(note.layers));
+      }
       Require(name, "HTile array clear pending", texture_cache.ClearMeta(base + 0x2a00000),
               "the depth prefix did not register its HTile range");
       const auto prefix_alias = texture_cache.FindImage(htile_storage);
@@ -14307,6 +22993,24 @@ public:
       constexpr uint64_t register_offset = 176;
       const auto *option = std::getenv("KYTY_NARROW_ZERO_STRIDE_WRITE");
       const bool narrowing = option != nullptr && std::string_view(option) == "1";
+      // KYTY_CPU_FILL_DWORD (pkg-exactread, 2026-12-24): 1 carries the proven one-DWORD fill out
+      // on the CPU; verify leaves it to the GPU and reads its DWORD back at once.
+      const auto *dword_option = std::getenv("KYTY_CPU_FILL_DWORD");
+      const std::string_view dword_mode = dword_option != nullptr ? dword_option : "";
+      // ab (integrated build 8): on while its carrier bit and the bit that keeps the carrier's
+      // own reader off are both set (cpuGather.h); the dispatches are counted as seen either way.
+      const bool dword_ab = dword_mode == "ab";
+      const bool dword_on =
+          dword_mode == "1" ||
+          (dword_ab && Common::AbSwitch::Enabled(Libs::Graphics::CpuGather::FILL_DWORD_AB_BIT) &&
+           Common::AbSwitch::Enabled(Libs::Graphics::CpuGather::FILL_DWORD_AB_INERT_BIT));
+      const bool dword_verify = dword_mode == "verify";
+      const auto dword_note = [](std::string_view wanted) {
+        for (u32 note = 0; note < Libs::Graphics::FILL_DWORD_NOTES; ++note)
+          if (wanted == Libs::Graphics::FillDwordNoteName(note))
+            return Libs::Graphics::FillDwordNoteCount(note);
+        return ~uint64_t{0};
+      };
       std::array<std::vector<u32>, 2> fill_codes;
       for (const bool proven_fill : {false, true}) {
         auto &code = fill_codes[proven_fill];
@@ -14344,7 +23048,20 @@ public:
         (void)narrowing;
         const bool first_dirty = cache.HasGpuDirtyBytes(fill_address, 4);
         const bool pair_dirty = cache.HasGpuDirtyBytes(fill_address + register_offset, 8);
-        Require(name, "uniform write tracking", first_dirty && pair_dirty == !reduced,
+        // Carried out on the CPU, or read back by the verify mode: no GPU-written byte is left.
+        const bool dword_done = proven_fill && (dword_on || dword_verify);
+        if (proven_fill && dword_on) {
+          u32 now{};
+          Require(name, "one-DWORD fill on the CPU",
+                  LibKernel::Memory::TryReadBacking(fill_address, &now, sizeof(now)) &&
+                      now == 42 && !cache.IsRegionGpuModified(fill_address, 4) &&
+                      dword_note("memory") == 1 && dword_note("seen") == 1,
+                  "the proven zero-stride fill was not stored by the command processor (value " +
+                      std::to_string(now) + " memory=" + std::to_string(dword_note("memory")) +
+                      " seen=" + std::to_string(dword_note("seen")) + ")");
+        }
+        Require(name, "uniform write tracking",
+                first_dirty == !dword_done && pair_dirty == !reduced,
                 "tracked write range does not match the bound fill and proof (proof=" +
                     std::to_string(proven_fill ? 1 : 0) + " narrowing=" +
                     std::to_string(narrowing ? 1 : 0) + " first_dirty=" +
@@ -14361,6 +23078,113 @@ public:
                     pair == std::array<u32, 2>{0x242, 6},
                 "the dispatch changed the neighboring register pair or failed to write the first DWORD");
       }
+      // KYTY_CPU_FILL_DWORD, the other two paths; with the switch off the same dispatches run on
+      // the GPU and must leave the same bytes.
+      std::array<std::vector<u32>, 2> dword_codes;
+      constexpr std::array<u32, 2> dword_values{7, 9};
+      for (u32 i = 0; i < dword_codes.size(); ++i) {
+        auto &code = dword_codes[i];
+        AppendVop3(&code, 0x346u, 0, 4, InlineU32(6), Vgpr(0));
+        code.push_back(EncodeVop1(0x01u, 1, InlineU32(dword_values[i])));
+        code.push_back(EncodeMubuf0(0x04u, 0, true, false));
+        code.push_back(EncodeMubuf1(1, 0, 0));
+        AppendEnd(&code);
+        ShaderMapUserData(reinterpret_cast<uint64_t>(code.data()),
+            {.type = Prospero::ShaderBinaryType::kCs,
+             .code_size_bytes = static_cast<u32>(code.size() * sizeof(u32))});
+      }
+      const auto dispatch_fill = [&](const std::vector<u32> &code,
+                                     const ShaderBufferResource &descriptor, u32 mode) {
+        shaders.SetCsShader({.data_addr = reinterpret_cast<uint64_t>(code.data()),
+            .num_thread_x = 64, .num_thread_y = 1, .num_thread_z = 1,
+            .wave_size = 64, .user_sgpr = 4, .tgid_x_en = true});
+        for (u32 i = 0; i < 4; ++i) {
+          shaders.SetCsUserSgpr(i, descriptor.fields[i]);
+        }
+        processor.DispatchDirect(1, 1, 1, mode);
+      };
+      const auto backing_dword = [&](uint64_t address) {
+        u32 word = 0xdeadbeefu;
+        (void)LibKernel::Memory::TryReadBacking(address, &word, sizeof(word));
+        return word;
+      };
+      ShaderBufferResource zero_stride{};
+      zero_stride.UpdateAddress48(fill_address);
+      zero_stride.fields[2] = binding_size;
+      zero_stride.fields[3] = DstSel(4, 5, 6, 7) |
+          (static_cast<u32>(Prospero::BufferFormat::k32UInt) << 12u) | (2u << 28u);
+      // 1. In order: the unproven dispatch leaves the whole binding GPU-written, with 42 in the
+      // first DWORD on the GPU only; the proven fill of 7 follows without a readback between.
+      cache.FillBuffer(fill_address, binding_size, fill, false);
+      cache.FillBuffer(fill_address + register_offset, 4, 0x242, false);
+      cache.FillBuffer(fill_address + register_offset + 4, 4, 6, false);
+      dispatch_fill(fill_codes[0], zero_stride, 0x41u);
+      Require(name, "one-DWORD fill in order, before", cache.HasGpuDirtyBytes(fill_address, 4),
+              "the unproven dispatch left no GPU-written byte");
+      dispatch_fill(dword_codes[0], zero_stride, 0x41u);
+      if (dword_on) {
+        Require(name, "one-DWORD fill in order",
+                !cache.HasGpuDirtyBytes(fill_address, 4) &&
+                    cache.HasGpuDirtyBytes(fill_address + 4, 4) &&
+                    backing_dword(fill_address) == 7 && dword_note("in-order") == 1,
+                "the fill was not stored in command order beside GPU-written bytes (value " +
+                    std::to_string(backing_dword(fill_address)) + " in-order=" +
+                    std::to_string(dword_note("in-order")) + " store=" +
+                    std::to_string(dword_note("store")) + ")");
+      }
+      cache.ReadMemory(fill_address, binding_size);
+      Require(name, "one-DWORD fill in order, after the download",
+              backing_dword(fill_address) == 7 &&
+                  backing_dword(fill_address + 4) == fill &&
+                  backing_dword(fill_address + register_offset) == 0x242 &&
+                  backing_dword(fill_address + register_offset + 4) == 6,
+              "the download changed the fill's DWORD or the bytes beside it (value " +
+                  std::to_string(backing_dword(fill_address)) + ")");
+      // 2. One record of four bytes, one thread with thread dimensions: ResolveComputeBufferFill
+      // leaves it to the GPU because one thread is not a whole workgroup.
+      ShaderBufferResource one_record{};
+      one_record.UpdateAddress48(fill_address);
+      one_record.fields[1] |= 4u << 16u;
+      one_record.fields[2] = 1;
+      one_record.fields[3] = DstSel(4, 5, 6, 7) |
+          (static_cast<u32>(Prospero::BufferFormat::k32UInt) << 12u);
+      cache.FillBuffer(fill_address, binding_size, fill, false);
+      dispatch_fill(dword_codes[1], one_record, 0x61u);
+      const bool record_dirty = cache.HasGpuDirtyBytes(fill_address, 4);
+      if (dword_on) {
+        Require(name, "one-record fill on the CPU",
+                !record_dirty && backing_dword(fill_address) == 9 && dword_note("memory") == 2,
+                "the one-record fill was not stored by the command processor (value " +
+                    std::to_string(backing_dword(fill_address)) + " memory=" +
+                    std::to_string(dword_note("memory")) + " form=" +
+                    std::to_string(dword_note("form")) + " dispatch=" +
+                    std::to_string(dword_note("dispatch")) + " seen=" +
+                    std::to_string(dword_note("seen")) + ")");
+      }
+      cache.ReadMemory(fill_address, binding_size);
+      Require(name, "one-record fill",
+              backing_dword(fill_address) == 9 && backing_dword(fill_address + 4) == fill &&
+                  !cache.HasGpuDirtyBytes(fill_address, binding_size),
+              "the one-record fill did not leave 9 in its DWORD alone (value " +
+                  std::to_string(backing_dword(fill_address)) + " next " +
+                  std::to_string(backing_dword(fill_address + 4)) + " dirty before " +
+                  std::to_string(record_dirty ? 1 : 0) + ")");
+      std::string dword_notes;
+      for (u32 note = 0; note < Libs::Graphics::FILL_DWORD_NOTES; ++note) {
+        dword_notes += std::string(" ") + Libs::Graphics::FillDwordNoteName(note) + "=" +
+            std::to_string(Libs::Graphics::FillDwordNoteCount(note));
+      }
+      std::printf("[gpu]     %-32s KYTY_CPU_FILL_DWORD=%s:%s\n", name,
+                  dword_option != nullptr ? dword_option : "(unset)", dword_notes.c_str());
+      const uint64_t seen = dword_on || dword_verify || dword_ab ? 3 : 0;
+      Require(name, "one-DWORD fill outcomes",
+              dword_note("seen") == seen && dword_note("mismatch") == 0 &&
+                  dword_note("verified") == (dword_verify ? 3u : 0u) &&
+                  dword_note("memory") == (dword_on ? 2u : 0u) &&
+                  dword_note("in-order") == (dword_on ? 1u : 0u) &&
+                  dword_note("form") + dword_note("dispatch") + dword_note("sources") +
+                      dword_note("unmapped") + dword_note("image") + dword_note("store") == 0,
+              "outcomes:" + dword_notes);
       context.UnmapMemory(base, size);
       context.GetCommandScheduler().Finish();
     });
@@ -15236,6 +24060,1991 @@ public:
                 direct_offset, allocation_size) == 0,
             "indirect argument allocation release failed");
     std::printf("[gpu]     %-32s ok\n", name);
+  }
+
+  // KYTY_DISPATCH_DIMS_GPU: a DISPATCH_INDIRECT with thread dimensions whose arguments a compute
+  // shader wrote. On the CPU path the command processor reads the arguments (and waits for the
+  // writer); on the GPU path a host step converts them and the dispatch reads them from GPU
+  // memory. Both must leave the same output, for thread counts that are and are not a multiple
+  // of the group size, for a zero dimension, and for group sizes of 1 to 4 threads.
+  void CheckDispatchDimsGpu() {
+    constexpr const char *name = "DispatchDimsGpu";
+    namespace DD = Common::DispatchDims;
+    constexpr uintptr_t base = 0x0000000220000000ull;
+    constexpr uint64_t slot_size = 0x10000;
+    constexpr uint64_t allocation_size = 64 * slot_size;
+    constexpr uint32_t sentinel = 0xa5a5a5a5u;
+    constexpr u32 words = 16;
+    constexpr u32 thread_mode = 0x41u | Pm4::COMPUTE_DISPATCH_INITIATOR_USE_THREAD_DIMENSIONS;
+    struct DispatchCase {
+      std::array<u32, 3> threads; // The arguments: thread counts.
+      std::array<u32, 3> local;   // NUM_THREAD_X/Y/Z of the dispatched shader.
+    };
+    constexpr std::array cases{
+        DispatchCase{{8, 1, 1}, {4, 1, 1}},  // Two full groups.
+        DispatchCase{{7, 1, 1}, {4, 1, 1}},  // Two groups, the last thread masked.
+        DispatchCase{{1, 1, 1}, {4, 1, 1}},  // One group, three threads masked.
+        DispatchCase{{13, 1, 1}, {4, 1, 1}}, // Four groups, three threads masked.
+        DispatchCase{{0, 1, 1}, {4, 1, 1}},  // A zero dimension on each axis: nothing runs.
+        DispatchCase{{3, 0, 1}, {4, 1, 1}},
+        DispatchCase{{3, 1, 0}, {4, 1, 1}},
+        DispatchCase{{5, 1, 1}, {2, 1, 1}},  // Three groups of two threads.
+        DispatchCase{{3, 1, 1}, {1, 1, 1}},  // Groups of one thread: the counts are equal.
+        DispatchCase{{6, 3, 2}, {4, 2, 1}},  // Every axis converted: 2x2x2 groups.
+    };
+    // First dispatched on the GPU path, which then creates the program; the CPU path follows.
+    constexpr DispatchCase first_use{{7, 1, 1}, {3, 1, 1}};
+    static_assert(cases.size() * 3 + 8 <= allocation_size / slot_size);
+
+    // Stores its three user values into three DWORD buffers: the arguments.
+    std::vector<u32> writer;
+    for (u32 i = 0; i < 3; i++) {
+      writer.push_back(EncodeVop1(0x01u, 1, 12u + i));
+      writer.push_back(EncodeMubuf0(0x1cu, 0, false, false));
+      writer.push_back(EncodeMubuf1(1, i, 0));
+    }
+    AppendEnd(&writer);
+    // output[(group x << 2) + thread x in the group] = that index + 1.
+    std::vector<u32> consumer;
+    AppendVop3(&consumer, 0x346u, 1, 4, InlineU32(2), Vgpr(0));
+    consumer.push_back(EncodeVop2(0x25u, 2, InlineU32(1), 1));
+    consumer.push_back(EncodeVop2(0x1au, 1, InlineU32(2), 1));
+    consumer.push_back(EncodeMubuf0(0x1cu));
+    consumer.push_back(EncodeMubuf1(2, 0, 1));
+    AppendEnd(&consumer);
+    // element[(group x << 6) + thread x in the group] = four user values, in a buffer of 16-byte
+    // elements: the shape the direct path's fill recogniser may replace with a buffer fill
+    // (CheckPs5GameExampleImageClearRuntimeShape).
+    std::vector<u32> fill;
+    AppendVop3(&fill, 0x346u, 4, 8, InlineU32(6), Vgpr(0));
+    for (u32 i = 0; i < 4; i++) {
+      fill.push_back(EncodeVop1(0x01u, i, i + 4u));
+    }
+    fill.push_back(EncodeMubuf0(0x07u, 0, true, false));
+    fill.push_back(EncodeMubuf1(0, 0, 4));
+    AppendEnd(&fill);
+    for (const auto *code : {&writer, &consumer, &fill}) {
+      ShaderMapUserData(reinterpret_cast<uint64_t>(code->data()),
+          {.type = Prospero::ShaderBinaryType::kCs,
+           .code_size_bytes = static_cast<uint32_t>(code->size() * sizeof(u32))});
+    }
+    // What the guest's dispatch leaves in the output, computed without the conversion under test:
+    // every thread below the thread counts runs, and no other.
+    const auto expected = [&](const DispatchCase &test) {
+      std::array<u32, words> output;
+      output.fill(sentinel);
+      if (test.threads[1] == 0 || test.threads[2] == 0) {
+        return output;
+      }
+      for (u32 thread = 0; thread < test.threads[0]; thread++) {
+        const u32 index = ((thread / test.local[0]) << 2u) + thread % test.local[0];
+        if (index < words) {
+          output[index] = index + 1u;
+        }
+      }
+      return output;
+    };
+
+    EnsureRuntimeContext();
+    int64_t direct_offset = -1;
+    Require(name, "direct allocation",
+            Libs::LibKernel::Memory::KernelAllocateDirectMemory(
+                0, Libs::LibKernel::Memory::KernelGetDirectMemorySize(),
+                allocation_size, slot_size, 0, &direct_offset) == 0,
+            "dispatch argument allocation failed");
+    void *mapped = reinterpret_cast<void *>(base);
+    Require(name, "direct mapping",
+            Libs::LibKernel::Memory::KernelMapDirectMemory(
+                &mapped, allocation_size, 0x3, 0x10, direct_offset, slot_size) == 0 &&
+                mapped == reinterpret_cast<void *>(base),
+            "dispatch argument mapping failed");
+    std::memset(mapped, 0xa5, allocation_size);
+    for (uint64_t slot = 0; slot < allocation_size / slot_size; slot++) {
+      std::memset(reinterpret_cast<void *>(base + slot * slot_size + 0x200u), 0, 12);
+    }
+
+    RenderContext context(m_runtime_context);
+    context.InitializeGpu(nullptr);
+    LibKernel::Memory::InstallGpuResources(&context);
+    context.GetGpu().SendCommandSync([&] {
+      CommandProcessor processor(context, 0);
+      processor.BufferInit();
+      auto &scheduler = context.GetCommandScheduler();
+      auto &cache = context.GetBufferCache();
+      auto &shaders = processor.GetShCtx();
+      auto &state = DD::g_state;
+      context.MapMemory(base, allocation_size);
+      const auto set_mode = [&](DD::Mode mode) { state.test_mode.store(static_cast<int>(mode)); };
+      // Only the dispatches below choose a mode; the environment's applies to none of them.
+      set_mode(DD::Mode::Off);
+      const auto count = [&](DD::Outcome outcome) {
+        return state.outcomes[static_cast<size_t>(outcome)].load();
+      };
+      const auto fallbacks = [&] {
+        uint64_t sum = 0;
+        for (auto i = static_cast<size_t>(DD::Outcome::Skipped) + 1; i < state.outcomes.size(); i++) {
+          sum += state.outcomes[i].load();
+        }
+        return sum;
+      };
+      const auto set_buffer = [&](u32 sgpr, uint64_t address, u32 records) {
+        ShaderBufferResource descriptor{};
+        descriptor.UpdateAddress48(address);
+        descriptor.fields[2] = records;
+        descriptor.fields[3] = DstSel(4, 5, 6, 7) |
+            (static_cast<u32>(Prospero::BufferFormat::k32UInt) << 12u);
+        for (u32 i = 0; i < 4; i++) {
+          shaders.SetCsUserSgpr(sgpr + i, descriptor.fields[i]);
+        }
+      };
+      u32 next_slot = 0;
+      struct Slot {
+        uint64_t args;
+        uint64_t output;
+      };
+      const auto new_slot = [&] {
+        const auto address = base + next_slot++ * slot_size;
+        Require(name, "slot", next_slot <= allocation_size / slot_size, "out of test slots");
+        return Slot{address + 0x200u, address + 0x8000u};
+      };
+      const auto backing = [&](uint64_t args) {
+        std::array<u32, 3> value{~0u, ~0u, ~0u};
+        Require(name, "argument backing",
+                LibKernel::Memory::TryReadBacking(args, value.data(), sizeof(value)),
+                "the arguments' CPU backing could not be read");
+        return value;
+      };
+      // A compute shader writes the arguments: GPU-written, not downloaded.
+      const auto write_args = [&](uint64_t args, const std::array<u32, 3> &threads) {
+        shaders.SetCsShader({.data_addr = reinterpret_cast<uint64_t>(writer.data()),
+                             .num_thread_x = 1, .num_thread_y = 1, .num_thread_z = 1,
+                             .wave_size = 64, .user_sgpr = 15});
+        for (u32 i = 0; i < 3; i++) {
+          set_buffer(i * 4u, args + i * 4u, 4);
+          shaders.SetCsUserSgpr(12u + i, threads[i]);
+        }
+        processor.DispatchDirect(1, 1, 1, 0x41u);
+        Require(name, "GPU-written arguments",
+                cache.HasGpuDirtyBytes(args, 12) && backing(args) == std::array<u32, 3>{},
+                "the arguments were visible to the CPU before the dispatch");
+      };
+      const auto set_consumer = [&](const DispatchCase &test, uint64_t output) {
+        shaders.SetCsShader({.data_addr = reinterpret_cast<uint64_t>(consumer.data()),
+                             .num_thread_x = test.local[0], .num_thread_y = test.local[1],
+                             .num_thread_z = test.local[2], .wave_size = 64, .user_sgpr = 4,
+                             .tgid_x_en = true});
+        set_buffer(0, output, words * sizeof(u32));
+      };
+      const auto dispatch = [&](uint64_t args, DD::Mode mode) {
+        const std::array<u32, 3> packet{static_cast<u32>(args), static_cast<u32>(args >> 32u),
+                                       thread_mode};
+        set_mode(mode);
+        Require(name, "indirect packet",
+                CpOpDispatchIndirect(processor, 0xc0021600u, packet.data(), 0, 0) == 3,
+                "the indirect packet was not consumed");
+        set_mode(DD::Mode::Off);
+      };
+      const auto check_output = [&](const std::string &what, uint64_t output,
+                                    const std::array<u32, words> &want) {
+        cache.ReadMemory(output, words * sizeof(u32));
+        std::array<u32, words> actual{};
+        Require(name, "output readback",
+                LibKernel::Memory::TryReadBacking(output, actual.data(), sizeof(actual)),
+                "consumer output could not be read back");
+        for (u32 i = 0; i < words; i++) {
+          Require(name, "thread coverage", actual[i] == want[i],
+                  what + " word " + std::to_string(i) + " expected " + Hex(want[i]) + ", got " +
+                      Hex(actual[i]));
+        }
+        return actual;
+      };
+      const auto describe = [](const DispatchCase &test, const char *path) {
+        return std::string(path) + " threads " + std::to_string(test.threads[0]) + "x" +
+            std::to_string(test.threads[1]) + "x" + std::to_string(test.threads[2]) + " local " +
+            std::to_string(test.local[0]) + "x" + std::to_string(test.local[1]) + "x" +
+            std::to_string(test.local[2]);
+      };
+
+      // A program whose first dispatch is on the GPU path is created there (a dispatch that is
+      // always empty never reaches the CPU path's program lookup), and the CPU path then uses the
+      // same program with a module of its own.
+      {
+        const auto want = expected(first_use);
+        for (const auto mode : {DD::Mode::On, DD::Mode::Off, DD::Mode::On}) {
+          const auto slot = new_slot();
+          write_args(slot.args, first_use.threads);
+          set_consumer(first_use, slot.output);
+          const auto tick = scheduler.CurrentTick();
+          const auto taken = count(DD::Outcome::Taken);
+          const auto fell = fallbacks();
+          dispatch(slot.args, mode);
+          const bool gpu = mode == DD::Mode::On;
+          Require(name, "program created on the GPU path",
+                  count(DD::Outcome::Taken) == taken + (gpu ? 1u : 0u) && fallbacks() == fell &&
+                      cache.HasGpuDirtyBytes(slot.args, 12) == gpu &&
+                      (scheduler.CurrentTick() == tick) == gpu,
+                  describe(first_use, gpu ? "gpu" : "cpu") +
+                      ": a program first dispatched on the GPU path took the wrong path");
+          check_output(describe(first_use, gpu ? "gpu first use" : "cpu after gpu"), slot.output,
+                       want);
+        }
+      }
+
+      for (size_t index = 0; index < cases.size(); index++) {
+        const auto &test = cases[index];
+        const auto want = expected(test);
+        const bool zero = test.threads[0] == 0 || test.threads[1] == 0 || test.threads[2] == 0;
+        std::array<u32, words> cpu_output{};
+        for (const auto mode : {DD::Mode::Off, DD::Mode::On, DD::Mode::Verify}) {
+          const auto slot = new_slot();
+          write_args(slot.args, test.threads);
+          set_consumer(test, slot.output);
+          const auto tick = scheduler.CurrentTick();
+          const auto attempts = state.attempts.load();
+          const auto taken = count(DD::Outcome::Taken);
+          const auto fell = fallbacks();
+          const auto verified = state.verified.load();
+          const auto zeros = state.zero.load();
+          dispatch(slot.args, mode);
+          if (mode == DD::Mode::Off) {
+            // Today's path: the command processor read the arguments, which waited for the
+            // writer and downloaded them.
+            Require(name, "CPU path reads the arguments",
+                    state.attempts.load() == attempts && scheduler.CurrentTick() > tick &&
+                        !cache.HasGpuDirtyBytes(slot.args, 12) &&
+                        backing(slot.args) == test.threads,
+                    describe(test, "cpu") + ": the switch-off dispatch did not read its arguments");
+            cpu_output = check_output(describe(test, "cpu"), slot.output, want);
+            continue;
+          }
+          Require(name, "GPU path taken",
+                  state.attempts.load() == attempts + 1 &&
+                      count(DD::Outcome::Taken) == taken + 1 && fallbacks() == fell,
+                  describe(test, "gpu") + ": the dispatch was not taken on the GPU path");
+          if (mode == DD::Mode::On) {
+            // Nothing was submitted or read back, and the CPU still does not hold the arguments.
+            Require(name, "GPU path does not read the arguments",
+                    scheduler.CurrentTick() == tick && cache.HasGpuDirtyBytes(slot.args, 12) &&
+                        backing(slot.args) == std::array<u32, 3>{} &&
+                        state.verified.load() == verified,
+                    describe(test, "gpu") + ": the dispatch submitted work or read its arguments");
+          } else {
+            // verify: the old read followed, and the comparison passed (it exits otherwise).
+            Require(name, "verified against the CPU read",
+                    state.verified.load() == verified + 1 &&
+                        state.zero.load() == zeros + (zero ? 1u : 0u) &&
+                        !cache.HasGpuDirtyBytes(slot.args, 12) &&
+                        backing(slot.args) == test.threads,
+                    describe(test, "verify") + ": the dispatch was not compared with the CPU read");
+          }
+          const auto actual = check_output(
+              describe(test, mode == DD::Mode::On ? "gpu" : "verify"), slot.output, want);
+          Require(name, "same output on both paths", actual == cpu_output,
+                  describe(test, "gpu") + ": the output differs from the CPU path's");
+        }
+      }
+
+      // Arguments the CPU holds never reach the GPU path: untracked memory, and GPU-written
+      // arguments that were downloaded before the dispatch.
+      for (const bool downloaded : {false, true}) {
+        const auto &test = cases[1];
+        const auto slot = new_slot();
+        if (downloaded) {
+          write_args(slot.args, test.threads);
+          cache.ReadMemory(slot.args, 12);
+        } else {
+          Require(name, "CPU-written arguments",
+                  LibKernel::Memory::TryWriteBacking(slot.args, test.threads.data(), 12),
+                  "the arguments could not be written");
+        }
+        Require(name, "clean arguments",
+                !cache.HasGpuDirtyBytes(slot.args, 12) && backing(slot.args) == test.threads,
+                "the clean-argument fixture is not clean");
+        set_consumer(test, slot.output);
+        const auto attempts = state.attempts.load();
+        dispatch(slot.args, DD::Mode::On);
+        Require(name, "clean arguments keep the CPU path", state.attempts.load() == attempts,
+                "a dispatch with CPU-held arguments reached the GPU path");
+        check_output(describe(test, downloaded ? "downloaded" : "cpu-written"), slot.output, expected(test));
+      }
+
+      // A dispatch the direct path may turn into a buffer fill needs its dimensions on the CPU:
+      // the GPU path refuses it before anything is recorded (uniform_fill), and the CPU path
+      // reads the arguments and fills or dispatches as it always did.
+      {
+        constexpr u32 records = 64;
+        constexpr u32 fill_value = 0xff000000u;
+        const std::array<u32, 3> threads{records, 1, 1};
+        const auto slot = new_slot();
+        write_args(slot.args, threads);
+        shaders.SetCsShader({.data_addr = reinterpret_cast<uint64_t>(fill.data()),
+                             .num_thread_x = 64, .num_thread_y = 1, .num_thread_z = 1,
+                             .wave_size = 64, .user_sgpr = 8, .tgid_x_en = true});
+        ShaderBufferResource descriptor{};
+        descriptor.UpdateAddress48(slot.output);
+        descriptor.fields[1] |= 16u << 16u;
+        descriptor.fields[2] = records;
+        descriptor.fields[3] = DstSel(4, 5, 6, 7) |
+            (static_cast<u32>(Prospero::BufferFormat::k32_32_32_32UInt) << 12u);
+        for (u32 i = 0; i < 4; i++) {
+          shaders.SetCsUserSgpr(i, descriptor.fields[i]);
+          shaders.SetCsUserSgpr(4u + i, fill_value);
+        }
+        const auto taken = count(DD::Outcome::Taken);
+        const auto refused = count(DD::Outcome::UniformFill);
+        const auto fell = fallbacks();
+        dispatch(slot.args, DD::Mode::On);
+        Require(name, "fill candidate falls back",
+                count(DD::Outcome::Taken) == taken &&
+                    count(DD::Outcome::UniformFill) == refused + 1 && fallbacks() == fell + 1 &&
+                    !cache.HasGpuDirtyBytes(slot.args, 12) && backing(slot.args) == threads,
+                "a fill candidate was not handed back to the CPU path with its arguments read");
+        cache.ReadMemory(slot.output, records * 16u);
+        std::array<u32, records * 4u> actual{};
+        Require(name, "fill readback",
+                LibKernel::Memory::TryReadBacking(slot.output, actual.data(), sizeof(actual)),
+                "the filled buffer could not be read back");
+        for (u32 i = 0; i < actual.size(); i++) {
+          Require(name, "fallback output", actual[i] == fill_value,
+                  "fill word " + std::to_string(i) + " expected " + Hex(fill_value) + ", got " +
+                      Hex(actual[i]));
+        }
+        u32 after = 0;
+        Require(name, "fallback bound",
+                LibKernel::Memory::TryReadBacking(slot.output + records * 16u, &after,
+                                                  sizeof(after)) &&
+                    after == sentinel,
+                "the fallback dispatch wrote past its 64 elements");
+      }
+
+      // No shader: the CPU path dispatches nothing whatever the arguments, so the GPU path
+      // records nothing either, and does not read them.
+      {
+        const auto slot = new_slot();
+        write_args(slot.args, {8, 1, 1});
+        shaders.SetCsShader({.data_addr = 0});
+        const auto tick = scheduler.CurrentTick();
+        const auto skipped = count(DD::Outcome::Skipped);
+        const auto taken = count(DD::Outcome::Taken);
+        const auto fell = fallbacks();
+        dispatch(slot.args, DD::Mode::On);
+        Require(name, "null shader is skipped",
+                count(DD::Outcome::Skipped) == skipped + 1 && count(DD::Outcome::Taken) == taken &&
+                    fallbacks() == fell && scheduler.CurrentTick() == tick &&
+                    cache.HasGpuDirtyBytes(slot.args, 12),
+                "a dispatch without a shader recorded work or read its arguments");
+      }
+
+      // ab: the GPU path while AbSwitch bit 53 is set (KYTY_AB), the CPU path while it is clear.
+      {
+        const auto &test = cases[1];
+        const auto slot = new_slot();
+        write_args(slot.args, test.threads);
+        set_consumer(test, slot.output);
+        const bool on = Common::AbSwitch::Enabled(DD::AB_BIT);
+        const auto attempts = state.attempts.load();
+        const auto taken = count(DD::Outcome::Taken);
+        dispatch(slot.args, DD::Mode::Ab);
+        Require(name, "ab follows the switch bit",
+                state.attempts.load() == attempts + (on ? 1u : 0u) &&
+                    count(DD::Outcome::Taken) == taken + (on ? 1u : 0u) &&
+                    cache.HasGpuDirtyBytes(slot.args, 12) == on,
+                "the ab mode did not follow AbSwitch bit 53");
+        check_output(describe(test, on ? "ab set" : "ab clear"), slot.output, expected(test));
+        std::printf("[gpu]     %s: ab, AbSwitch bit %u %s: %s path\n", name, DD::AB_BIT,
+                    on ? "set" : "clear", on ? "GPU" : "CPU");
+      }
+
+      std::printf("[gpu]     %s: %s\n", name, DD::Describe("test").c_str());
+      state.test_mode.store(-1);
+      context.UnmapMemory(base, allocation_size);
+      scheduler.Finish();
+    });
+    LibKernel::Memory::InstallGpuResources(nullptr);
+    context.ShutdownGpu();
+    Require(name, "unmap direct backing",
+            Libs::LibKernel::Memory::KernelMunmap(base, allocation_size) == 0,
+            "dispatch argument mapping release failed");
+    Require(name, "release direct backing",
+            Libs::LibKernel::Memory::KernelReleaseDirectMemory(
+                direct_offset, allocation_size) == 0,
+            "dispatch argument allocation release failed");
+    std::printf("[gpu]     %-32s ok\n", name);
+  }
+
+  // The programs the chain-class tests draw with: a triangle over the whole target from the
+  // vertex index, and a pixel program that exports (0.25, 0.25, 0.25, 1).
+  struct ChainClassPrograms {
+    uint64_t vertex = 0;
+    uint64_t pixel = 0;
+  };
+  static ChainClassPrograms MapChainClassPrograms() {
+    static const auto vertex_code = [] {
+      std::vector<u32> code;
+      AppendVMovLiteral(&code, 1, 0xbf800000u);
+      AppendVMovLiteral(&code, 2, 0x40400000u);
+      code.push_back(EncodeVopc(0xc2, InlineU32(1), 5));
+      code.push_back(EncodeVop2(0x01, 3, Vgpr(1), 2));
+      code.push_back(EncodeVopc(0xc2, InlineU32(2), 5));
+      code.push_back(EncodeVop2(0x01, 4, Vgpr(1), 2));
+      AppendVMovU32(&code, 0, 0);
+      AppendVMovLiteral(&code, 6, 0x3f800000u);
+      code.push_back(EncodeExp0(0x0c, 0xf));
+      code.push_back(EncodeExp1(3, 4, 0, 6));
+      for (u32 parameter = 0; parameter < 8; parameter++) {
+        code.push_back(EncodeExp0(0x20 + parameter, 0xf));
+        code.push_back(EncodeExp1(0, 0, 0, 0));
+      }
+      AppendEnd(&code);
+      return code;
+    }();
+    static const auto pixel_code = [] {
+      std::vector<u32> code;
+      AppendVMovU32(&code, 0, 0);
+      AppendSMovLiteral(&code, 107, 0x3e800000u);
+      code.push_back(EncodeVopc(0xc2, InlineU32(1), 0));
+      code.push_back(EncodeVop1(0x01, 1, 107));
+      AppendVMovLiteral(&code, 2, 0x3f800000u);
+      code.push_back(EncodeExp0(0x00, 0xf));
+      code.push_back(EncodeExp1(1, 1, 1, 2));
+      AppendEnd(&code);
+      return code;
+    }();
+    static ShaderUserData vertex_user_data{};
+    const ChainClassPrograms programs{reinterpret_cast<uint64_t>(vertex_code.data()),
+                                      reinterpret_cast<uint64_t>(pixel_code.data())};
+    ShaderMapUserData(programs.vertex,
+        {.type = Prospero::ShaderBinaryType::kGs,
+         .user_data = &vertex_user_data,
+         .code_size_bytes = static_cast<uint32_t>(vertex_code.size() * sizeof(u32))});
+    ShaderMapUserData(programs.pixel,
+        {.type = Prospero::ShaderBinaryType::kPs,
+         .code_size_bytes = static_cast<uint32_t>(pixel_code.size() * sizeof(u32))});
+    return programs;
+  }
+
+  // A 32-bit float depth target with a stencil plane and an HTile. The planes start on 64 KiB,
+  // the HTile on 32 KiB (MakeDepthTargetDesc).
+  static HW::DepthRenderTarget ChainClassDepthTarget(uint32_t extent, uint64_t depth_address,
+                                                     uint64_t stencil_address,
+                                                     uint64_t htile_address) {
+    HW::DepthRenderTarget depth_target{};
+    depth_target.z_info.format = Prospero::DepthFormat::kZ32F;
+    depth_target.z_info.texture_compatibility =
+        Prospero::TextureCompatiblePlaneCompression::kEnable;
+    depth_target.z_info.htile_acceleration = true;
+    depth_target.z_info.z_compare_base = Prospero::ZCompareBase::kZMax;
+    depth_target.stencil_info.format = Prospero::StencilFormat::k8UInt;
+    depth_target.stencil_info.texture_compatibility = Prospero::TextureCompatibleStencil::kEnable;
+    depth_target.z_read_base_addr = depth_target.z_write_base_addr = depth_address;
+    depth_target.stencil_read_base_addr = depth_target.stencil_write_base_addr = stencil_address;
+    depth_target.htile_data_base_addr = htile_address;
+    depth_target.size = {static_cast<uint16_t>(extent - 1), static_cast<uint16_t>(extent - 1),
+                         true};
+    return depth_target;
+  }
+
+  // A processor's own registers, as a guest queue has them, set behind the register handlers:
+  // one float color target of `extent` squared (its base is left to the caller), the depth
+  // target, a viewport and scissors over the whole target, and the two programs.
+  static void SetupChainClassRegisters(CommandProcessor &processor, uint32_t extent,
+                                       const ChainClassPrograms &programs,
+                                       const HW::DepthRenderTarget &depth_target,
+                                       float z_scale = 0.5f) {
+    auto &registers = processor.GetCtx();
+    registers.SetViewportTransformControl(0x300);
+    // Depth range 0..1 (scale and offset one half) by default: the harness device has no
+    // unrestricted depth range, and a viewport with a negative minimum would be a validation
+    // error.
+    registers.SetViewportScaleOffset(0, extent / 2, extent / 2, extent / 2, extent / 2, z_scale,
+                                     0.5f);
+    registers.SetViewportZMax(0, 1);
+    registers.SetScreenScissor(0, 0, extent, extent);
+    registers.SetWindowScissor(0, 0, extent, extent, false);
+    registers.SetGenericScissor(0, 0, extent, extent, false);
+    registers.SetRenderTargetMask(0xf);
+    registers.SetShaderMask(0xf);
+    registers.SetPsInControl(0x8000);
+    HW::ColorInfo color_info{};
+    color_info.format = Prospero::ChannelLayout::k32_32_32_32;
+    color_info.channel_type = Prospero::ChannelType::kFloat;
+    color_info.channel_order = Prospero::ChannelOrder::kStandard;
+    color_info.blend_bypass = false;
+    registers.SetColorInfo(0, color_info);
+    registers.SetColorAttrib2(0, {.height = extent - 1, .width = extent - 1});
+    registers.SetColorAttrib3(0, {.tile_mode = Prospero::TileMode::kLinear, .dimension = 1});
+    registers.SetTargetOutputMode(0, 4);
+    registers.SetDepthRenderTarget(depth_target);
+    registers.SetDepthClearValue(1.0f);
+    registers.SetStencilClearValue(0);
+    processor.GetUcfg().SetPrimitiveType(Prospero::PrimitiveType::kTriList);
+    processor.GetShCtx().SetEsShaderBase(programs.vertex);
+    processor.GetShCtx().SetPsShaderBase(programs.pixel);
+  }
+
+  // KYTY_CHAIN_CLASS (graphics/host_gpu/renderer/chainClass.h): one pass of real PM4 whose
+  // register writes change the scissor, the blend state, the cull mode, the color target, the
+  // depth write, the depth clear and the stencil reference between draws, some of them with the
+  // value the register already has, with a context push and pop, a pending HTile clear (once set
+  // through the texture cache, once by a dispatch packet that is consumed as that clear) and a
+  // second command processor with its own registers in it.
+  // Every mode must leave the pixels a per-draw recomputation leaves, and each draw must keep
+  // exactly the expected ones of its targets, dynamic state and pipeline: with the switch off
+  // the draws that follow another draw directly, with it on also those whose registers of that
+  // class did not change.
+  // `fault` names one serial move to leave out (a register loses its class, or a test fault of
+  // chainClass.h). The picture must then differ (`fault_verify` false: this function returns
+  // when it does) or =verify must exit (`fault_verify` true: this function must not return).
+  void CheckChainClassDraws(const char *fault = nullptr, bool fault_verify = false) {
+    constexpr const char *name = "ChainClassDraws";
+    namespace CC = ChainClass;
+    using Common::DebugCounters::Counter;
+    using Common::DebugCounters::Get;
+    constexpr uint32_t extent = 32;
+    constexpr uintptr_t base = 0x000000020a400000ull;
+    constexpr uint64_t allocation_size = 0x80000;
+    constexpr std::array<uint64_t, 2> target_address{base + 0x10000, base + 0x20000};
+    // Depth and stencil planes start on 64 KiB, HTile on 32 KiB (MakeDepthTargetDesc).
+    constexpr uint64_t depth_address = base + 0x30000;
+    constexpr uint64_t stencil_address = base + 0x40000;
+    constexpr uint64_t htile_address = base + 0x50000;
+    EnsureRuntimeContext();
+    RenderContext context(m_runtime_context);
+    auto &scheduler = context.GetCommandScheduler();
+    auto &cache = context.GetTextureCache();
+    auto &executor = context.GetRenderExecutor();
+    int64_t direct_offset = -1;
+    Require(name, "direct allocation",
+            Libs::LibKernel::Memory::KernelAllocateDirectMemory(
+                0, Libs::LibKernel::Memory::KernelGetDirectMemorySize(), allocation_size,
+                allocation_size, 0, &direct_offset) == 0,
+            "target allocation failed");
+    void *mapped = reinterpret_cast<void *>(base);
+    Require(name, "direct mapping",
+            Libs::LibKernel::Memory::KernelMapDirectMemory(&mapped, allocation_size, 0x3, 0x10,
+                                                           direct_offset, allocation_size) == 0 &&
+                mapped == reinterpret_cast<void *>(base),
+            "target mapping failed");
+    std::memset(mapped, 0, allocation_size);
+    context.MapMemory(base, allocation_size);
+
+    const auto programs = MapChainClassPrograms();
+    // The stores of a metadata clear, as CheckComputeMetaClearGuard has them: two DWORD stores
+    // of zero through a write-only buffer, which the dispatch of the pass binds to the HTile.
+    static const auto clear_code = [] {
+      std::vector<u32> code;
+      AppendVMovU32(&code, 1, 0);
+      for (const auto offset : {0u, 8u}) {
+        code.push_back(EncodeMubuf0(0x1cu, offset, false, false));
+        code.push_back(EncodeMubuf1(1, 0, 0));
+      }
+      AppendEnd(&code);
+      return code;
+    }();
+    const auto clear_address = reinterpret_cast<uint64_t>(clear_code.data());
+    ShaderMapUserData(clear_address,
+        {.type = Prospero::ShaderBinaryType::kCs,
+         .code_size_bytes = static_cast<uint32_t>(clear_code.size() * sizeof(u32))});
+
+    struct Restore {
+      uint64_t mask = Common::AbSwitch::Mask();
+      bool counters = Common::DebugCounters::Enabled();
+      CC::Mode mode = CC::SetModeForTest(CC::Mode::Off);
+      std::array<uint8_t, Pm4::CX_NUM> classes = CC::g_cx_class;
+      bool clear_diag = Common::MetaClearDiag::Enabled();
+      uint32_t clear_guard = Common::MetaClearDiag::GuardMode();
+      ~Restore() {
+        Common::AbSwitch::g_mask.store(mask, std::memory_order_relaxed);
+        Common::DebugCounters::SetEnabled(counters);
+        CC::g_test_fault = 0;
+        (void)CC::SetModeForTest(mode);
+        CC::g_cx_class = classes;
+        Common::MetaClearDiag::SetForTest(clear_diag, clear_guard);
+      }
+    } restore;
+    Common::DebugCounters::SetEnabled(true);
+    // As the fight runs (KYTY_META_CLEAR_GUARD=3): only a write of exactly the registered size
+    // is a clear of the metadata.
+    Common::MetaClearDiag::SetForTest(false, 3);
+
+    // The processors' own registers, as a guest queue has them. What the pass does not change
+    // is set here, behind the register handlers. The second processor has the same targets and
+    // programs and, from its first slice on, other values in the registers the pass writes.
+    const auto depth_target =
+        ChainClassDepthTarget(extent, depth_address, stencil_address, htile_address);
+    CommandProcessor processor(context, 0);
+    CommandProcessor second(context, 1);
+    SetupChainClassRegisters(processor, extent, programs, depth_target);
+    SetupChainClassRegisters(second, extent, programs, depth_target);
+    auto &registers = processor.GetCtx();
+    processor.BufferInit();
+    std::array<RenderColorInfo, 2> targets{};
+    for (uint32_t i = 0; i < targets.size(); i++) {
+      registers.SetColorBase(0, {.addr = target_address[i]});
+      RenderExecutorTestAccess::ResolveRenderColorTarget(executor, scheduler.Current(), targets[i],
+                                                         0);
+      Require(name, "color targets", static_cast<bool>(targets[i].image_id),
+              "a color target did not resolve");
+    }
+    Require(name, "color targets", targets[0].image_id != targets[1].image_id,
+            "both addresses resolved to one image");
+    RenderExecutorTestAccess::ResetBindings(executor);
+
+    // The pass. A scissor writes both of its registers, so one of them often repeats its value.
+    constexpr uint32_t T = CC::TARGETS, D = CC::DYNAMIC, P = CC::PIPELINE, TDP = CC::ALL;
+    constexpr uint32_t Z = 1u << Pm4::DB_DEPTH_CONTROL_Z_ENABLE_SHIFT;
+    constexpr uint32_t ZWRITE = 1u << Pm4::DB_DEPTH_CONTROL_Z_WRITE_ENABLE_SHIFT;
+    constexpr uint32_t ZALWAYS = 7u << Pm4::DB_DEPTH_CONTROL_ZFUNC_SHIFT;
+    constexpr uint32_t ZLESS = 1u << Pm4::DB_DEPTH_CONTROL_ZFUNC_SHIFT;
+    constexpr uint32_t STENCIL = 1u << Pm4::DB_DEPTH_CONTROL_STENCIL_ENABLE_SHIFT;
+    constexpr uint32_t SALWAYS = 7u << Pm4::DB_DEPTH_CONTROL_STENCILFUNC_SHIFT;
+    constexpr uint32_t SEQUAL = 2u << Pm4::DB_DEPTH_CONTROL_STENCILFUNC_SHIFT;
+    constexpr uint32_t CLEAR_DEPTH = 1u << Pm4::DB_RENDER_CONTROL_DEPTH_CLEAR_ENABLE_SHIFT;
+    constexpr uint32_t CLEAR_STENCIL = 1u << Pm4::DB_RENDER_CONTROL_STENCIL_CLEAR_ENABLE_SHIFT;
+    struct Op {
+      enum Kind {
+        Scissor,       // a, b: top left; c, d: bottom right
+        Blend,         // a: additive, or replace
+        Cull,          // a: both faces, or none
+        Target,        // a: which color target
+        Inert,         // a register whose handler stores nothing, and one only every draw reads
+        Quiet,         // the packets that write no register
+        DepthControl,  // a: DB_DEPTH_CONTROL
+        RenderControl, // a: DB_RENDER_CONTROL
+        StencilRef,    // a: the reference value
+        Context,       // a: ContextStateOperation
+        MetaClear,     // an HTile clear of the depth target becomes pending
+        MetaClearDispatch, // the same, by a dispatch packet that is consumed as the clear
+        Processor,     // a: the processor whose slice begins (BufferInit)
+        Draw,          // a: kept with the switch on (T, D, P); b: nothing but draws since the
+                       // previous draw, so kept with it off too; c: kept with =value
+      } kind;
+      uint32_t a = 0, b = 0, c = 0, d = 0;
+    };
+    constexpr uint32_t push = static_cast<uint32_t>(ContextStateOperation::Push);
+    constexpr uint32_t pop = static_cast<uint32_t>(ContextStateOperation::Pop);
+    const std::array ops{
+        Op{Op::Scissor, 0, 0, 32, 32}, Op{Op::Blend, 1}, Op{Op::Cull, 0}, Op{Op::Target, 0},
+        Op{Op::DepthControl, 0}, Op{Op::RenderControl, 0}, Op{Op::StencilRef, 0},
+        Op{Op::Draw, 0},                                                // 1
+        Op{Op::Draw, TDP, 1, 1},                                        // 2
+        Op{Op::Scissor, 0, 0, 16, 32}, Op{Op::Draw, T | P},             // 3: left half
+        Op{Op::Scissor, 0, 0, 16, 32}, Op{Op::Inert}, Op{Op::Draw, TDP}, // 4: equal values
+        Op{Op::Scissor, 0, 0, 32, 16}, Op{Op::Blend, 0}, Op{Op::Draw, T}, // 5: top half, replace
+        Op{Op::Blend, 1}, Op{Op::Draw, T | D},                          // 6
+        Op{Op::Cull, 1}, Op{Op::Draw, T},                               // 7: draws nothing
+        Op{Op::Cull, 0}, Op{Op::Scissor, 16, 0, 32, 32}, Op{Op::Draw, T}, // 8: right half
+        Op{Op::Target, 1}, Op{Op::Scissor, 0, 0, 32, 32}, Op{Op::Draw, 0}, // 9: the other target
+        Op{Op::Draw, TDP, 1, 1},                                        // 10
+        Op{Op::Target, 0}, Op{Op::Scissor, 16, 16, 32, 32}, Op{Op::Draw, 0}, // 11: first target
+        Op{Op::Scissor, 16, 16, 32, 32}, Op{Op::Draw, TDP, 0, 1},       // 12: equal values
+        Op{Op::Quiet}, Op{Op::Draw, TDP, 0, 1},                         // 13: no register written
+        Op{Op::Draw, TDP, 1, 1},                                        // 14
+        // Depth. The depth and stencil controls are the targets' registers: nothing is kept
+        // across a change. A draw that clears is not kept from either (KeepTargetMemo).
+        Op{Op::Scissor, 0, 0, 32, 32}, Op{Op::RenderControl, CLEAR_DEPTH | CLEAR_STENCIL},
+        Op{Op::DepthControl, Z | ZALWAYS | STENCIL | SALWAYS}, Op{Op::Draw, 0}, // 15: clears
+        Op{Op::RenderControl, 0}, Op{Op::DepthControl, Z | ZWRITE | ZALWAYS},
+        Op{Op::Scissor, 0, 0, 16, 32}, Op{Op::Draw, 0},                 // 16: writes depth, left
+        Op{Op::DepthControl, Z | ZLESS}, Op{Op::Scissor, 0, 0, 32, 32},
+        Op{Op::Draw, 0},                                                // 17: right half passes
+        Op{Op::RenderControl, CLEAR_DEPTH}, Op{Op::Scissor, 0, 0, 32, 16},
+        Op{Op::Draw, 0},                                                // 18: clears; top half
+        Op{Op::RenderControl, 0}, Op{Op::Scissor, 0, 0, 32, 32}, Op{Op::Draw, 0}, // 19: all pass
+        Op{Op::DepthControl, Z | ZALWAYS | STENCIL | SEQUAL}, Op{Op::Draw, 0}, // 20: stencil 0 = 0
+        Op{Op::StencilRef, 1}, Op{Op::Draw, 0},                         // 21: fails
+        Op{Op::StencilRef, 0}, Op{Op::Draw, 0},                         // 22: passes
+        // Context push, a change, pop: the registers come back without their handlers.
+        Op{Op::DepthControl, 0}, Op{Op::Context, push}, Op{Op::Scissor, 0, 0, 16, 32},
+        Op{Op::Draw, 0},                                                // 23: left half
+        Op{Op::Context, pop}, Op{Op::Draw, 0},                          // 24: the whole target
+        Op{Op::Scissor, 0, 0, 16, 32}, Op{Op::Draw, T | P},             // 25: left half again,
+                                                                        // the values of draw 23
+        // A pending HTile clear: the next draw applies it while acquiring its targets.
+        Op{Op::DepthControl, Z | ZWRITE | ZALWAYS}, Op{Op::Scissor, 0, 0, 32, 32},
+        Op{Op::Draw, 0},                                                // 26: writes depth
+        Op{Op::DepthControl, Z | ZLESS}, Op{Op::Draw, 0},               // 27: fails everywhere
+        Op{Op::Draw, TDP, 1, 1},                                        // 28: fails everywhere
+        Op{Op::MetaClear}, Op{Op::Draw, 0},                             // 29: cleared: passes
+        Op{Op::Draw, 0},                                                // 30: after a clear
+        Op{Op::Draw, TDP, 1, 1},                                        // 31
+        // The same clear through a real dispatch packet that is consumed as a clear of the HTile
+        // (RenderExecutor::TryConsumeComputeMetaClear). The rendering instance stays open, so
+        // only the serials tell the next draw to acquire its targets again.
+        Op{Op::DepthControl, Z | ZWRITE | ZALWAYS}, Op{Op::Draw, 0},    // 32: writes depth
+        Op{Op::DepthControl, Z | ZLESS}, Op{Op::Draw, 0},               // 33: fails everywhere
+        Op{Op::Draw, TDP, 1, 1},                                        // 34: fails everywhere
+        Op{Op::MetaClearDispatch}, Op{Op::Draw, 0},                     // 35: cleared: passes
+        Op{Op::Draw, 0},                                                // 36: after a clear
+        Op{Op::Draw, TDP, 1, 1},                                        // 37
+        // Two processors on one executor, each with its own registers and remembered values.
+        // After its first, every slice begins with writes of the values that processor wrote
+        // last: no serial moves for them, so only BufferInit tells the first draw of a slice
+        // that the kept results are another processor's.
+        Op{Op::Processor, 1}, Op{Op::Scissor, 0, 16, 16, 32}, Op{Op::Blend, 0}, Op{Op::Cull, 0},
+        Op{Op::Target, 1}, Op{Op::Draw, 0},                             // 38: bottom left, replace
+        Op{Op::Draw, TDP, 1, 1},                                        // 39
+        Op{Op::Processor, 0}, Op{Op::Scissor, 0, 0, 32, 32},
+        Op{Op::Draw, 0},                                                // 40: the first again
+        Op{Op::Draw, TDP, 1, 1},                                        // 41
+        Op{Op::Processor, 1}, Op{Op::Scissor, 0, 16, 16, 32},
+        Op{Op::Draw, 0},                                                // 42: the second again
+        Op{Op::Draw, TDP, 1, 1},                                        // 43
+    };
+    constexpr uint32_t draws_in_pass = 43;
+
+    constexpr uint32_t one = static_cast<uint32_t>(Prospero::BlendFactor::kOne);
+    constexpr uint32_t additive = (one << Pm4::CB_BLEND0_CONTROL_COLOR_SRCBLEND_SHIFT) |
+                                  (one << Pm4::CB_BLEND0_CONTROL_COLOR_DESTBLEND_SHIFT) |
+                                  (one << Pm4::CB_BLEND0_CONTROL_ALPHA_SRCBLEND_SHIFT) |
+                                  (one << Pm4::CB_BLEND0_CONTROL_ALPHA_DESTBLEND_SHIFT) |
+                                  (1u << Pm4::CB_BLEND0_CONTROL_ENABLE_SHIFT);
+    // What the registers of the pass hold (all of them context registers, so a context push
+    // saves exactly this), and the pixels they give.
+    struct Registers {
+      uint32_t left = 0, top = 0, right = 0, bottom = 0, target = 0;
+      bool blend = false, culled = false;
+      uint32_t depth_control = 0, render_control = 0, stencil_ref = 0;
+    };
+    struct Pixel {
+      float red = 0, alpha = 0;
+      bool operator==(const Pixel &) const = default;
+    };
+    struct Picture {
+      std::array<std::array<Pixel, extent * extent>, 2> color{};
+      std::array<bool, extent * extent> depth_written{}; // Else the clear value, 1.
+      bool clear_pending = false;
+    };
+    const auto draw_into = [&](Picture &picture, const Registers &state) {
+      const bool z_enable = (state.depth_control & Z) != 0;
+      const bool stencil_enable = (state.depth_control & STENCIL) != 0;
+      const bool clear = (state.render_control & CLEAR_DEPTH) != 0;
+      if (z_enable || stencil_enable || clear) {
+        if (clear || picture.clear_pending) {
+          picture.depth_written.fill(false);
+        }
+        picture.clear_pending = false;
+      }
+      if (state.culled) {
+        return;
+      }
+      const bool z_less = (state.depth_control & ZALWAYS) == ZLESS;
+      // The stencil buffer holds 0 and nothing writes it.
+      const bool stencil_pass = !stencil_enable || (state.depth_control & SALWAYS) == SALWAYS ||
+                                state.stencil_ref == 0;
+      for (uint32_t y = state.top; y < state.bottom; y++) {
+        for (uint32_t x = state.left; x < state.right; x++) {
+          const auto index = y * extent + x;
+          if (!stencil_pass || (z_enable && z_less && picture.depth_written[index])) {
+            continue;
+          }
+          if (z_enable && (state.depth_control & ZWRITE) != 0 && !clear) {
+            picture.depth_written[index] = true;
+          }
+          auto &pixel = picture.color[state.target][index];
+          pixel = state.blend ? Pixel{pixel.red + 0.25f, pixel.alpha + 1.0f} : Pixel{0.25f, 1.0f};
+        }
+      }
+    };
+
+    struct Kept {
+      uint64_t taken, dynamic, pipeline, class_targets, class_dynamic, class_pipeline, verified,
+          verified_targets, verified_dynamic, verified_pipeline;
+      bool operator==(const Kept &) const = default;
+      Kept operator-(const Kept &other) const {
+        return {taken - other.taken,
+                dynamic - other.dynamic,
+                pipeline - other.pipeline,
+                class_targets - other.class_targets,
+                class_dynamic - other.class_dynamic,
+                class_pipeline - other.class_pipeline,
+                verified - other.verified,
+                verified_targets - other.verified_targets,
+                verified_dynamic - other.verified_dynamic,
+                verified_pipeline - other.verified_pipeline};
+      }
+      Kept &operator+=(const Kept &other) {
+        *this = Kept{taken + other.taken,
+                     dynamic + other.dynamic,
+                     pipeline + other.pipeline,
+                     class_targets + other.class_targets,
+                     class_dynamic + other.class_dynamic,
+                     class_pipeline + other.class_pipeline,
+                     verified + other.verified,
+                     verified_targets + other.verified_targets,
+                     verified_dynamic + other.verified_dynamic,
+                     verified_pipeline + other.verified_pipeline};
+        return *this;
+      }
+    };
+    const auto kept_now = [] {
+      return Kept{Get(Counter::DrawChainTaken),
+                  Get(Counter::DrawChainDynKept),
+                  Get(Counter::DrawChainPipeKept),
+                  Get(Counter::ChainClassKeptTargets),
+                  Get(Counter::ChainClassKeptDynamic),
+                  Get(Counter::ChainClassKeptPipeline),
+                  Get(Counter::ChainClassVerified),
+                  Get(Counter::ChainClassVerifiedTargets),
+                  Get(Counter::ChainClassVerifiedDynamic),
+                  Get(Counter::ChainClassVerifiedPipeline)};
+    };
+    using Writes = std::array<uint64_t, 6>; // Serial moves T, D, P, all; equal; unclassed.
+    const auto writes_now = [] {
+      return Writes{Get(Counter::ChainClassBumpTargets), Get(Counter::ChainClassBumpDynamic),
+                    Get(Counter::ChainClassBumpPipeline), Get(Counter::ChainClassBumpAll),
+                    Get(Counter::ChainClassEqualWrites), Get(Counter::ChainClassNoneWrites)};
+    };
+
+    const auto follow_bit = Common::AbSwitch::Bit(Common::AbSwitch::RECORD_BINDINGS_PAYLOAD);
+    enum class Rule { Global, Class, Value };
+    struct Run {
+      const char *stage;
+      CC::Mode mode;
+      bool ab_bit;
+      Rule rule;
+    };
+    std::vector<Run> runs{
+        {"off", CC::Mode::Off, false, Rule::Global},
+        {"on", CC::Mode::On, false, Rule::Class},
+        {"verify", CC::Mode::Verify, false, Rule::Class},
+        {"ab, bit clear", CC::Mode::Ab, false, Rule::Global},
+        {"ab, bit set", CC::Mode::Ab, true, Rule::Class},
+        {"value", CC::Mode::Value, false, Rule::Value},
+        {"off again", CC::Mode::Off, false, Rule::Global},
+    };
+    uint32_t fault_register = Pm4::CX_NUM;
+    uint8_t fault_flag = 0;
+    // "dispatch": from the dispatch packet on, neither the packet nor the pending clear moves a
+    // serial (either alone is enough for the draw that follows).
+    bool fault_dispatch = false;
+    if (fault != nullptr) {
+      const std::string_view what = fault;
+      fault_register = what == "targets"          ? Pm4::CB_COLOR0_BASE
+                       : what == "dynamic"        ? Pm4::PA_SC_GENERIC_SCISSOR_BR
+                       : what == "pipeline"       ? Pm4::CB_BLEND0_CONTROL
+                       : what == "depth-control"  ? Pm4::DB_DEPTH_CONTROL
+                       : what == "render-control" ? Pm4::DB_RENDER_CONTROL
+                       : what == "stencil-ref"    ? Pm4::DB_STENCILREFMASK
+                                                  : Pm4::CX_NUM;
+      fault_flag = what == "context-state" ? CC::FAULT_CONTEXT_STATE
+                   : what == "meta-clear"  ? CC::FAULT_META_CLEAR
+                   : what == "buffer-init" ? CC::FAULT_BUFFER_INIT
+                                           : uint8_t{0};
+      fault_dispatch = what == "dispatch";
+      // "switch": the test leaves the tables alone; the fault is the one the emulator's own
+      // KYTY_CHAIN_CLASS_FAULT put into the table when the process started (the negative
+      // control of a live verify run). Without that variable this run must fail as "not
+      // noticed".
+      Require(name, "fault",
+              fault_register != Pm4::CX_NUM || fault_flag != 0 || fault_dispatch ||
+                  what == "switch",
+              "KYTY_CHAIN_CLASS_TEST_FAULT must be targets, dynamic, pipeline, depth-control, "
+              "render-control, stencil-ref, context-state, meta-clear, dispatch, buffer-init or "
+              "switch");
+      runs = {fault_verify ? Run{"verify with the fault", CC::Mode::Verify, false, Rule::Class}
+                           : Run{"on with the fault", CC::Mode::On, false, Rule::Class}};
+      std::printf("[gpu]     %-32s fault %s: %s\n", name, fault,
+                  fault_verify ? "a \"chain-class verify:\" exit must follow"
+                               : "the picture must differ");
+      std::fflush(stdout);
+    }
+
+    for (const auto &test : runs) {
+      (void)CC::SetModeForTest(test.mode);
+      if (fault_register != Pm4::CX_NUM) {
+        CC::g_cx_class[fault_register] = 0;
+      }
+      CC::g_test_fault = fault_flag;
+      Common::AbSwitch::g_mask.store(
+          (restore.mask & ~follow_bit) | (test.ab_bit ? follow_bit : uint64_t{0}),
+          std::memory_order_relaxed);
+      // The mode changed under the processors: what they remembered is not what was written.
+      second.NoteChainRegistersReplaced(CC::AllReason::Reset);
+      processor.NoteChainRegistersReplaced(CC::AllReason::Reset);
+      processor.BufferInit();
+      for (const auto &target : targets) {
+        TextureCacheTestAccess::ClearImage(cache, scheduler.Current(), target.image_id,
+                                           {vk::ImageAspectFlagBits::eColor, 0, 1, 0, 1}, {});
+      }
+      // The registers and the remembered raw values (a second time: what the writes of the pass
+      // must count) of the processor whose slice runs, and those of the other one.
+      Registers state, other_state;
+      std::map<uint32_t, uint32_t> remembered, other_remembered;
+      const std::array<CommandProcessor *, 2> processors{&processor, &second};
+      uint32_t active = 0;
+      std::optional<Registers> saved;
+      Picture picture;
+      Writes writes_expected{};
+      Kept kept_total{};
+      std::vector<std::string> keep_errors;
+      const auto writes_before = writes_now();
+      uint32_t draw = 0;
+      std::vector<uint32_t> packets;
+      const auto set = [&](uint32_t offset, uint32_t value) {
+        packets.insert(packets.end(),
+                       {KYTY_PM4(3, Pm4::IT_SET_CONTEXT_REG, Pm4::R_ZERO), offset, value});
+        const auto cls = restore.classes[offset];
+        const auto found = remembered.find(offset);
+        if (cls == 0) {
+          writes_expected[5]++;
+        } else if (found != remembered.end() && found->second == value) {
+          writes_expected[4]++;
+        } else {
+          remembered[offset] = value;
+          writes_expected[0] += (cls & CC::TARGETS) != 0;
+          writes_expected[1] += (cls & CC::DYNAMIC) != 0;
+          writes_expected[2] += (cls & CC::PIPELINE) != 0;
+        }
+      };
+      for (const auto &op : ops) {
+        packets.clear();
+        switch (op.kind) {
+          case Op::Scissor:
+            set(Pm4::PA_SC_GENERIC_SCISSOR_TL,
+                op.a | (op.b << 16u) |
+                    (1u << Pm4::PA_SC_GENERIC_SCISSOR_TL_WINDOW_OFFSET_DISABLE_SHIFT));
+            set(Pm4::PA_SC_GENERIC_SCISSOR_BR, op.c | (op.d << 16u));
+            state.left = op.a, state.top = op.b, state.right = op.c, state.bottom = op.d;
+            break;
+          case Op::Blend:
+            set(Pm4::CB_BLEND0_CONTROL, op.a != 0 ? additive : 0u);
+            state.blend = op.a != 0;
+            break;
+          case Op::Cull:
+            set(Pm4::PA_SU_SC_MODE_CNTL, op.a != 0 ? 3u : 0u);
+            state.culled = op.a != 0;
+            break;
+          case Op::Target:
+            set(Pm4::CB_COLOR0_BASE, static_cast<uint32_t>(target_address[op.a] >> 8u));
+            state.target = op.a;
+            break;
+          case Op::Inert:
+            set(Pm4::PA_SU_POINT_SIZE, 0x00080008u);
+            set(Pm4::PA_CL_UCP_0_X, 0x3f800000u);
+            break;
+          case Op::Quiet:
+            packets.insert(packets.end(),
+                           {KYTY_PM4(3, Pm4::IT_NOP, Pm4::R_ZERO), 0u, 0u,
+                            KYTY_PM4(3, Pm4::IT_NOP, Pm4::R_PUSH_MARKER), 0x00636261u, 0u,
+                            KYTY_PM4(2, Pm4::IT_NOP, Pm4::R_POP_MARKER), 0u,
+                            KYTY_PM4(4, Pm4::IT_SET_BASE, Pm4::R_ZERO), 1u, 0x1000u, 0u,
+                            0xc0004200u, 0u});
+            break;
+          case Op::DepthControl:
+            set(Pm4::DB_DEPTH_CONTROL, op.a);
+            state.depth_control = op.a;
+            break;
+          case Op::RenderControl:
+            set(Pm4::DB_RENDER_CONTROL, op.a);
+            state.render_control = op.a;
+            break;
+          case Op::StencilRef:
+            set(Pm4::DB_STENCILREFMASK,
+                (op.a << Pm4::DB_STENCILREFMASK_STENCILTESTVAL_SHIFT) |
+                    (0xffu << Pm4::DB_STENCILREFMASK_STENCILMASK_SHIFT));
+            state.stencil_ref = op.a;
+            break;
+          case Op::Context:
+            packets.insert(packets.end(),
+                           {KYTY_PM4(3, Pm4::IT_NOP, Pm4::R_CONTEXT_STATE), op.a, 0u});
+            if (op.a == push) {
+              saved = state;
+            } else {
+              state = saved.value();
+              saved.reset();
+            }
+            remembered.clear();
+            writes_expected[3] += 2; // The custom NOP, and the context-state operation.
+            break;
+          case Op::MetaClear:
+            // As a dispatch that is consumed as a clear of the HTile leaves it: the packet moves
+            // the global serial, the clear is pending in the texture cache.
+            Require(name, test.stage, cache.ClearMeta(htile_address),
+                    "the depth target's HTile metadata is not registered");
+            g_target_state_serial++;
+            picture.clear_pending = true;
+            writes_expected[0]++;
+            break;
+          case Op::MetaClearDispatch: {
+            const auto note = cache.DescribeMeta(htile_address);
+            Require(name, test.stage, note.found && note.kind == ImageMetadataKind::Htile,
+                    "the depth target's HTile metadata is not registered");
+            ShaderBufferResource descriptor{};
+            descriptor.UpdateAddress48(htile_address);
+            descriptor.fields[2] = note.size != 0 ? static_cast<uint32_t>(note.size) : 16u;
+            descriptor.fields[3] = DstSel(4, 5, 6, 7) |
+                (static_cast<u32>(Prospero::BufferFormat::k32UInt) << 12u);
+            Require(name, test.stage, note.size == 0 || descriptor.GetSize() == note.size,
+                    "the clear's descriptor does not bind the registered HTile size");
+            // The program and its buffer, as SET_SH_REG packets leave them (no serial moves for
+            // those under either rule).
+            auto &shaders = processors[active]->GetShCtx();
+            shaders.SetCsShader({.data_addr = clear_address,
+                                 .num_thread_x = 1, .num_thread_y = 1, .num_thread_z = 1,
+                                 .wave_size = 64, .user_sgpr = 4});
+            for (u32 i = 0; i < 4; i++) {
+              shaders.SetCsUserSgpr(i, descriptor.fields[i]);
+            }
+            packets.insert(packets.end(),
+                           {KYTY_PM4(5, Pm4::IT_DISPATCH_DIRECT, Pm4::R_ZERO), 1u, 1u, 1u, 0x41u});
+            picture.clear_pending = true;
+            writes_expected[3]++; // The packet.
+            writes_expected[0]++; // TextureCache::ClearMeta.
+            if (fault_dispatch) {
+              CC::g_test_fault = CC::FAULT_PACKET | CC::FAULT_META_CLEAR;
+            }
+            break;
+          }
+          case Op::Processor:
+            Require(name, test.stage, op.a != active, "the pass names the running processor");
+            active = op.a;
+            std::swap(state, other_state);
+            std::swap(remembered, other_remembered);
+            processors[active]->BufferInit();
+            writes_expected[3]++;
+            break;
+          case Op::Draw:
+            packets.insert(packets.end(), {0xc0012d00u, 3u, 0u});
+            draw++;
+            draw_into(picture, state);
+            break;
+        }
+        const auto before = kept_now();
+        if (!packets.empty()) {
+          Pm4Execution execution;
+          Require(name, test.stage,
+                  processors[active]->Process(execution, packets) == Pm4ProcessResult::Complete,
+                  "a packet of the pass did not complete");
+        }
+        if (op.kind == Op::MetaClearDispatch) {
+          Require(name, test.stage, cache.IsMetaCleared(htile_address, 0),
+                  "the dispatch was not consumed as a clear of the HTile");
+        }
+        if (op.kind != Op::Draw) {
+          continue;
+        }
+        const auto kept = kept_now() - before;
+        kept_total += kept;
+        if (fault != nullptr) {
+          continue;
+        }
+        const uint32_t keep = test.rule == Rule::Global  ? (op.b != 0 ? TDP : 0u)
+                              : test.rule == Rule::Value ? (op.c != 0 ? TDP : 0u)
+                                                         : op.a;
+        const uint32_t by_class = test.rule == Rule::Global || op.b != 0 ? 0u : keep;
+        const bool verifying = test.mode == CC::Mode::Verify;
+        const Kept expected{(keep & T) != 0,
+                            (keep & D) != 0,
+                            (keep & P) != 0,
+                            (by_class & T) != 0,
+                            (by_class & D) != 0,
+                            (by_class & P) != 0,
+                            verifying ? static_cast<uint64_t>(std::popcount(keep)) : 0u,
+                            verifying && (by_class & T) != 0,
+                            verifying && (by_class & D) != 0,
+                            verifying && (by_class & P) != 0};
+        if (!(kept == expected)) {
+          keep_errors.push_back(
+               "draw " + std::to_string(draw) + " kept targets/dynamic state/pipeline " +
+                   std::to_string(kept.taken) + "/" + std::to_string(kept.dynamic) + "/" +
+                   std::to_string(kept.pipeline) + " (beyond the global serial " +
+                   std::to_string(kept.class_targets) + "/" +
+                   std::to_string(kept.class_dynamic) + "/" +
+                   std::to_string(kept.class_pipeline) + ", verified " +
+                   std::to_string(kept.verified) + ": " + std::to_string(kept.verified_targets) +
+                   "/" + std::to_string(kept.verified_dynamic) + "/" +
+                   std::to_string(kept.verified_pipeline) + "), expected " +
+                   std::to_string(expected.taken) + "/" + std::to_string(expected.dynamic) + "/" +
+                   std::to_string(expected.pipeline) + " (" +
+                   std::to_string(expected.class_targets) + "/" +
+                   std::to_string(expected.class_dynamic) + "/" +
+                   std::to_string(expected.class_pipeline) + ", verified " +
+                   std::to_string(expected.verified) + ")");
+        }
+      }
+      Require(name, "pass", draw == draws_in_pass,
+              "the comments of the pass number forty-three draws");
+      Writes writes = writes_now();
+      for (size_t i = 0; i < writes.size(); i++) {
+        writes[i] -= writes_before[i];
+      }
+      std::string difference;
+      for (uint32_t i = 0; i < targets.size() && difference.empty(); i++) {
+        const auto pixels = ReadCachedTexel(name, context, targets[i].image_id, {},
+                                            {extent, extent, 1});
+        for (uint32_t pixel = 0; pixel < extent * extent; pixel++) {
+          const auto &want = picture.color[i][pixel];
+          const Pixel got{std::bit_cast<float>(pixels[pixel * 4]),
+                          std::bit_cast<float>(pixels[pixel * 4 + 3])};
+          if (!(got == want)) {
+            difference = "target " + std::to_string(i) + " pixel (" +
+                         std::to_string(pixel % extent) + "," + std::to_string(pixel / extent) +
+                         ") is " + std::to_string(got.red) + "/" + std::to_string(got.alpha) +
+                         ", expected " + std::to_string(want.red) + "/" +
+                         std::to_string(want.alpha);
+            break;
+          }
+        }
+      }
+      std::printf("[gpu]     %-32s %-13s kept targets/dynamic state/pipeline %llu/%llu/%llu of 43 "
+                  "draws; beyond the global serial %llu/%llu/%llu; verified %llu "
+                  "(%llu/%llu/%llu); serial moves T %llu D %llu P %llu all %llu; equal writes "
+                  "%llu, unclassed writes %llu\n",
+                  name, test.stage, static_cast<unsigned long long>(kept_total.taken),
+                  static_cast<unsigned long long>(kept_total.dynamic),
+                  static_cast<unsigned long long>(kept_total.pipeline),
+                  static_cast<unsigned long long>(kept_total.class_targets),
+                  static_cast<unsigned long long>(kept_total.class_dynamic),
+                  static_cast<unsigned long long>(kept_total.class_pipeline),
+                  static_cast<unsigned long long>(kept_total.verified),
+                  static_cast<unsigned long long>(kept_total.verified_targets),
+                  static_cast<unsigned long long>(kept_total.verified_dynamic),
+                  static_cast<unsigned long long>(kept_total.verified_pipeline),
+                  static_cast<unsigned long long>(writes[0]),
+                  static_cast<unsigned long long>(writes[1]),
+                  static_cast<unsigned long long>(writes[2]),
+                  static_cast<unsigned long long>(writes[3]),
+                  static_cast<unsigned long long>(writes[4]),
+                  static_cast<unsigned long long>(writes[5]));
+      std::fflush(stdout);
+      if (fault != nullptr) {
+        if (fault_verify || difference.empty()) {
+          Fail(name, test.stage,
+               std::string("fault ") + fault + " was not noticed: " +
+                   (difference.empty() ? "the picture is the expected one"
+                                       : "the verify mode let it pass, " + difference));
+        }
+        std::printf("[gpu]     %-32s fault %s: the picture differs, as it must: %s\n", name,
+                    fault, difference.c_str());
+        continue;
+      }
+      for (const auto &error : keep_errors) {
+        std::printf("[gpu]     %-32s %-13s %s\n", name, test.stage, error.c_str());
+      }
+      std::fflush(stdout);
+      if (!difference.empty()) {
+        Fail(name, test.stage,
+             difference + ": a draw used the state or the targets of another");
+      }
+      if (!keep_errors.empty()) {
+        Fail(name, test.stage,
+             std::to_string(keep_errors.size()) +
+                 " draws did not keep what was expected (the lines above); the first: " +
+                 keep_errors.front());
+      }
+      if (test.rule == Rule::Class || test.mode == CC::Mode::Ab) {
+        Require(name, test.stage, writes == writes_expected,
+                "the serial moves or the skipped writes are not the expected T " +
+                    std::to_string(writes_expected[0]) + " D " +
+                    std::to_string(writes_expected[1]) + " P " +
+                    std::to_string(writes_expected[2]) + " all " +
+                    std::to_string(writes_expected[3]) + ", equal " +
+                    std::to_string(writes_expected[4]) + ", unclassed " +
+                    std::to_string(writes_expected[5]));
+      } else if (test.mode == CC::Mode::Off) {
+        Require(name, test.stage, writes == Writes{},
+                "the switch counted register writes while it was off");
+      }
+      if (test.mode == CC::Mode::Verify) {
+        // The acquire work a kept draw defers (ChainClass::NoteVerifyAcquireWork), after the
+        // picture was read: a guest CPU write to the color target (the fault path's
+        // TextureCache::InvalidateMemory) between two draws that only a value-equal register
+        // write separates. The draw after it is kept by class; with =1 it would not look at the
+        // image, here the repeated acquire finds it untracked and the counter says so.
+        auto &running = *processors[active];
+        const std::array<uint32_t, 3> equal_write{
+            KYTY_PM4(3, Pm4::IT_SET_CONTEXT_REG, Pm4::R_ZERO), Pm4::PA_SC_GENERIC_SCISSOR_BR,
+            state.right | (state.bottom << 16u)};
+        const std::array<uint32_t, 3> draw_packet{0xc0012d00u, 3u, 0u};
+        const auto run = [&](std::span<const uint32_t> words) {
+          Pm4Execution execution;
+          Require(name, "acquire work",
+                  running.Process(execution, words) == Pm4ProcessResult::Complete,
+                  "a packet did not complete");
+        };
+        const auto counts = [] {
+          return std::array<uint64_t, 2>{Get(Counter::ChainClassVerifiedTargets),
+                                         Get(Counter::ChainClassVerifiedAcquireWork)};
+        };
+        running.BufferInit();
+        run(draw_packet);
+        run(equal_write);
+        const auto before = counts();
+        run(draw_packet);
+        auto now = counts();
+        Require(name, "acquire work", now[0] == before[0] + 1 && now[1] == before[1],
+                "a draw kept across a value-equal write counted acquire work, or was not kept");
+        cache.InvalidateMemory(target_address[state.target], sizeof(uint32_t));
+        run(equal_write);
+        run(draw_packet);
+        now = counts();
+        Require(name, "acquire work", now[0] == before[0] + 2 && now[1] == before[1] + 1,
+                "the draw kept across a guest write to its target counted " +
+                    std::to_string(now[1] - before[1]) + " repeated acquires with work (kept by "
+                    "class: " + std::to_string(now[0] - before[0]) + " draws), expected 1 (2)");
+        std::printf("[gpu]     %-32s %-13s a guest write to a kept target: the repeated acquire "
+                    "of the next kept draw had work, counted once\n",
+                    name, test.stage);
+      }
+    }
+
+    context.UnmapMemory(base, allocation_size);
+    scheduler.Finish();
+    Require(name, "release target memory",
+            Libs::LibKernel::Memory::KernelMunmap(base, allocation_size) == 0 &&
+                Libs::LibKernel::Memory::KernelReleaseDirectMemory(direct_offset,
+                                                                   allocation_size) == 0,
+            "target mapping or allocation release failed");
+    std::printf("[gpu]     %-32s ok\n", name);
+  }
+
+  // KYTY_CHAIN_CLASS: the class table against the consumers themselves (the register test
+  // compares getters that were listed by hand). For every context register with a handler whose
+  // class does not name the targets, and for a set of value pairs of it:
+  //   the registers go back to the fixture's, the first value is written and two draws form the
+  //   chain; the second value is written and a third draw runs in verify mode with the real
+  //   table. Whatever that draw keeps across the write (the consumers outside the register's
+  //   class) is worked out again by the consumer's own code and compared; a difference comes
+  //   here through ChainClass::g_verify_sink instead of ending the process, and fails the test:
+  //   the register lacks that consumer's class.
+  // A register that has a class is then drawn once more with class "none": what the verify mode
+  // reports there is the dependency this fixture can see, the measure of the test's reach (a
+  // register whose class the fixture never confirms is not shown to be over-classified: the
+  // fixture draws one viewport, without polygon offset, depth bounds or blending by constants).
+  // A targets-class register is not drawn: its write moves the targets' serial (register test,
+  // part 2), and no consumer keeps anything without the targets.
+  // Values: a float pair for the float registers, chosen to stay a valid viewport; for every
+  // other register the fixture's raw value (zero where it sets none) and that value with one bit
+  // flipped, for each of the 32 bits (one bit for a register whose handler stores nothing).
+  // `expect_fault`: KYTY_CHAIN_CLASS_FAULT narrowed a class when the process started, and the
+  // test must find it (the negative control; then it returns, else it fails).
+  // KYTY_CHAIN_CLASS_TABLE_STATE=<file> (finding the values the harness cannot draw with, which
+  // end the process in the draw path): the file names the candidate in progress; the next
+  // process records it, skips everything up to it and goes on. Such a run checks only what it
+  // draws; the values found are listed in `no_draw` below.
+  static inline uint8_t s_chain_reported = 0;
+  static inline std::string s_chain_report_text;
+  static void ChainClassVerifySink(uint8_t consumer, const char *text) {
+    s_chain_reported |= consumer;
+    if (s_chain_report_text.empty()) {
+      s_chain_report_text = text;
+    }
+  }
+
+  void CheckChainClassConsumers(bool expect_fault = false) {
+    constexpr const char *name = "ChainClassConsumers";
+    namespace CC = ChainClass;
+    using Common::DebugCounters::Counter;
+    using Common::DebugCounters::Get;
+    constexpr uint32_t extent = 32;
+    constexpr uintptr_t base = 0x000000020a500000ull;
+    constexpr uint64_t allocation_size = 0x80000;
+    constexpr uint64_t target_address = base + 0x10000;
+    constexpr uint64_t depth_address = base + 0x30000;
+    constexpr uint64_t stencil_address = base + 0x40000;
+    constexpr uint64_t htile_address = base + 0x50000;
+    EnsureRuntimeContext();
+    RenderContext context(m_runtime_context);
+    auto &scheduler = context.GetCommandScheduler();
+    int64_t direct_offset = -1;
+    Require(name, "direct allocation",
+            Libs::LibKernel::Memory::KernelAllocateDirectMemory(
+                0, Libs::LibKernel::Memory::KernelGetDirectMemorySize(), allocation_size,
+                allocation_size, 0, &direct_offset) == 0,
+            "target allocation failed");
+    void *mapped = reinterpret_cast<void *>(base);
+    Require(name, "direct mapping",
+            Libs::LibKernel::Memory::KernelMapDirectMemory(&mapped, allocation_size, 0x3, 0x10,
+                                                           direct_offset, allocation_size) == 0 &&
+                mapped == reinterpret_cast<void *>(base),
+            "target mapping failed");
+    std::memset(mapped, 0, allocation_size);
+    context.MapMemory(base, allocation_size);
+    const auto programs = MapChainClassPrograms();
+
+    struct Restore {
+      uint64_t mask = Common::AbSwitch::Mask();
+      bool counters = Common::DebugCounters::Enabled();
+      CC::Mode mode = CC::SetModeForTest(CC::Mode::Verify);
+      std::array<uint8_t, Pm4::CX_NUM> classes = CC::g_cx_class;
+      ~Restore() {
+        CC::g_verify_sink = nullptr;
+        Common::AbSwitch::g_mask.store(mask, std::memory_order_relaxed);
+        Common::DebugCounters::SetEnabled(counters);
+        (void)CC::SetModeForTest(mode);
+        CC::g_cx_class = classes;
+      }
+    } restore;
+    Common::DebugCounters::SetEnabled(true);
+    CC::g_verify_sink = &ChainClassVerifySink;
+
+    constexpr uint32_t T = CC::TARGETS, D = CC::DYNAMIC, P = CC::PIPELINE;
+    constexpr uint32_t depth_control = (1u << Pm4::DB_DEPTH_CONTROL_Z_ENABLE_SHIFT) |
+                                       (7u << Pm4::DB_DEPTH_CONTROL_ZFUNC_SHIFT);
+    CommandProcessor processor(context, 0);
+    auto &registers = processor.GetCtx();
+    const auto packet = [&](std::span<const uint32_t> words) {
+      Pm4Execution execution;
+      Require(name, "packet", processor.Process(execution, words) == Pm4ProcessResult::Complete,
+              "a packet did not complete");
+    };
+    const auto write = [&](uint32_t offset, uint32_t value) {
+      packet(std::array<uint32_t, 3>{KYTY_PM4(3, Pm4::IT_SET_CONTEXT_REG, Pm4::R_ZERO), offset,
+                                     value});
+    };
+    const auto draw = [&] { packet(std::array<uint32_t, 3>{0xc0012d00u, 3u, 0u}); };
+    // The fixture: the registers of the pass with the depth range 0.25..0.75 (so that the depth
+    // scale and offset can each change and stay inside 0..1) and an enabled depth test (so that
+    // the depth target is one of the kept targets).
+    SetupChainClassRegisters(
+        processor, extent, programs,
+        ChainClassDepthTarget(extent, depth_address, stencil_address, htile_address), 0.25f);
+    registers.SetColorBase(0, {.addr = target_address});
+    processor.BufferInit();
+    write(Pm4::DB_DEPTH_CONTROL, depth_control);
+    const HW::Context pristine = registers;
+    const auto pristine_raw = [&](uint32_t offset) -> uint32_t {
+      switch (offset) {
+        case Pm4::PA_CL_VTE_CNTL: return 0x300u;
+        case Pm4::PA_SC_SCREEN_SCISSOR_BR:
+        case Pm4::PA_SC_WINDOW_SCISSOR_BR:
+        case Pm4::PA_SC_GENERIC_SCISSOR_BR: return extent | (extent << 16u);
+        case Pm4::PA_SC_WINDOW_SCISSOR_TL:
+        case Pm4::PA_SC_GENERIC_SCISSOR_TL: return 1u << 31u; // Window offset disabled.
+        case Pm4::CB_SHADER_MASK: return 0xfu;
+        case Pm4::SPI_PS_IN_CONTROL: return 0x8000u;
+        case Pm4::DB_DEPTH_CONTROL: return depth_control;
+        default: return 0u;
+      }
+    };
+    // SPI_PS_INPUT_ENA and SPI_PS_INPUT_ADDR must hold one value (shader.cpp:283 ends the
+    // process otherwise): a write of one is followed by the same write of the other. Both are
+    // class "none".
+    const auto companion = [](uint32_t offset) -> uint32_t {
+      return offset == Pm4::SPI_PS_INPUT_ENA    ? Pm4::SPI_PS_INPUT_ADDR
+             : offset == Pm4::SPI_PS_INPUT_ADDR ? Pm4::SPI_PS_INPUT_ENA
+                                                : Pm4::CX_NUM;
+    };
+    struct Candidate {
+      uint32_t first, second;
+    };
+    const auto candidates = [&](uint32_t offset) {
+      std::vector<Candidate> list;
+      const auto pair = [&](float first, float second) {
+        list.push_back({std::bit_cast<uint32_t>(first), std::bit_cast<uint32_t>(second)});
+      };
+      if (offset >= Pm4::PA_CL_VPORT_XSCALE && offset <= Pm4::PA_CL_VPORT_ZOFFSET_15) {
+        const auto field = (offset - Pm4::PA_CL_VPORT_XSCALE) % 6u;
+        if (offset > Pm4::PA_CL_VPORT_ZOFFSET) {
+          pair(0.0f, 16.0f); // A viewport the vertex program does not select.
+        } else if (field == 4) {
+          pair(0.25f, 0.5f); // Scale: the depth range becomes 0..1.
+        } else if (field == 5) {
+          pair(0.5f, 0.75f); // Offset: 0.5..1.
+        } else {
+          pair(16.0f, 8.0f);
+        }
+      } else if (offset >= Pm4::PA_SC_VPORT_ZMIN_0 && offset <= Pm4::PA_SC_VPORT_ZMAX_15) {
+        (offset - Pm4::PA_SC_VPORT_ZMIN_0) % 2u == 0 ? pair(0.0f, 0.25f) : pair(1.0f, 0.75f);
+      } else if (offset >= Pm4::PA_CL_GB_VERT_CLIP_ADJ && offset <= Pm4::PA_CL_GB_HORZ_DISC_ADJ) {
+        pair(1.0f, 2.0f);
+      } else if (offset >= Pm4::CB_BLEND_RED && offset <= Pm4::CB_BLEND_ALPHA) {
+        pair(0.0f, 0.5f);
+      } else if (offset == Pm4::DB_DEPTH_BOUNDS_MIN) {
+        pair(0.0f, 0.25f);
+      } else if (offset == Pm4::DB_DEPTH_BOUNDS_MAX) {
+        pair(1.0f, 0.75f);
+      } else if ((offset >= Pm4::PA_SU_POLY_OFFSET_CLAMP &&
+                  offset <= Pm4::PA_SU_POLY_OFFSET_BACK_OFFSET) ||
+                 (offset >= Pm4::PA_CL_UCP_0_X && offset <= Pm4::PA_CL_UCP_5_W)) {
+        pair(0.0f, 1.0f);
+      } else {
+        const bool stores_nothing =
+            g_hw_ctx_indirect_func[offset] == g_hw_ctx_indirect_func[Pm4::PA_SU_POINT_SIZE];
+        const auto first = pristine_raw(offset);
+        for (uint32_t bit = 0; bit < (stores_nothing ? 1u : 32u); bit++) {
+          list.push_back({first, first ^ (1u << bit)});
+        }
+      }
+      return list;
+    };
+    // The values the harness cannot draw with: the draw path ends the process (found with
+    // KYTY_CHAIN_CLASS_TABLE_STATE). {offset, second value, whether the first value already
+    // ends it: then the whole register is left out}.
+    struct NoDraw {
+      uint32_t offset, second;
+      bool whole = false;
+    };
+    static const std::vector<NoDraw> no_draw{
+        // SPI_PS_INPUT_ENA bits 16-31: pixel inputs the recompiler does not support
+        // (shader.cpp:281).
+        {0x1b3, 0x00010000}, {0x1b3, 0x00020000}, {0x1b3, 0x00040000}, {0x1b3, 0x00080000},
+        {0x1b3, 0x00100000}, {0x1b3, 0x00200000}, {0x1b3, 0x00400000}, {0x1b3, 0x00800000},
+        {0x1b3, 0x01000000}, {0x1b3, 0x02000000}, {0x1b3, 0x04000000}, {0x1b3, 0x08000000},
+        {0x1b3, 0x10000000}, {0x1b3, 0x20000000}, {0x1b3, 0x40000000}, {0x1b3, 0x80000000},
+        // SPI_PS_INPUT_ADDR bits 16-31: as SPI_PS_INPUT_ENA (they change together).
+        {0x1b4, 0x00010000}, {0x1b4, 0x00020000}, {0x1b4, 0x00040000}, {0x1b4, 0x00080000},
+        {0x1b4, 0x00100000}, {0x1b4, 0x00200000}, {0x1b4, 0x00400000}, {0x1b4, 0x00800000},
+        {0x1b4, 0x01000000}, {0x1b4, 0x02000000}, {0x1b4, 0x04000000}, {0x1b4, 0x08000000},
+        {0x1b4, 0x10000000}, {0x1b4, 0x20000000}, {0x1b4, 0x40000000}, {0x1b4, 0x80000000},
+        // PA_CL_CLIP_CNTL: clip-plane modes, vertex kill and the other fields debug.cpp:262 rejects.
+        {0x204, 0x00002000}, {0x204, 0x00004000}, {0x204, 0x00008000}, {0x204, 0x00020000},
+        {0x204, 0x00100000}, {0x204, 0x00200000}, {0x204, 0x02000000},
+        // PA_SU_SC_MODE_CNTL: polygon mode (pipelineCache.cpp:97), perspective correction off
+        // (debug.cpp:316).
+        {0x205, 0x00000010}, {0x205, 0x00100000},
+        // PA_SC_MODE_CNTL_0: line stipple (debug.cpp:534).
+        {0x292, 0x00000004},
+        // VGT_SHADER_STAGES_EN: a stage layout the fixture has no program for (shader.cpp:653).
+        {0x2d5, 0x00000020},
+    };
+    std::vector<NoDraw> found = no_draw;
+    const char *state_path = std::getenv("KYTY_CHAIN_CLASS_TABLE_STATE");
+    std::optional<NoDraw> resume_after;
+    const auto save_state = [&](const NoDraw *pending, int phase) {
+      if (state_path == nullptr) {
+        return;
+      }
+      std::FILE *file = std::fopen(state_path, "w");
+      Require(name, "state file", file != nullptr, "the state file cannot be written");
+      for (size_t i = no_draw.size(); i < found.size(); i++) {
+        std::fprintf(file, "exit %x %x %d\n", found[i].offset, found[i].second,
+                     found[i].whole ? 1 : 0);
+      }
+      if (pending != nullptr) {
+        std::fprintf(file, "pending %x %x %d\n", pending->offset, pending->second, phase);
+      } else if (phase == 3) {
+        std::fprintf(file, "complete 0 0 0\n");
+      }
+      std::fclose(file);
+    };
+    bool discovery_complete = false;
+    if (state_path != nullptr) {
+      if (std::FILE *file = std::fopen(state_path, "r"); file != nullptr) {
+        char word[16];
+        unsigned offset = 0, second = 0;
+        int phase = 0;
+        char line[96];
+        while (std::fgets(line, sizeof(line), file) != nullptr) {
+          const int fields = std::sscanf(line, "%15s %x %x %d", word, &offset, &second, &phase);
+          if (fields == 4 && std::strcmp(word, "exit") == 0) {
+            found.push_back({offset, second, phase != 0});
+          } else if (fields == 4 && std::strcmp(word, "complete") == 0) {
+            discovery_complete = true;
+          } else if (fields == 4 && std::strcmp(word, "pending") == 0) {
+            resume_after = NoDraw{offset, second};
+            // Phase 1: the first value already ended the process: the whole register.
+            found.push_back({offset, second, phase == 1});
+            std::printf("[gpu]     %-32s the previous process ended at register 0x%03x, value "
+                        "0x%08x, phase %d: recorded; this run goes on after it and checks only "
+                        "what it draws\n",
+                        name, offset, second, phase);
+          }
+        }
+        std::fclose(file);
+      }
+      save_state(nullptr, discovery_complete ? 3 : 0);
+    }
+    const auto excluded = [&](uint32_t offset, const Candidate &candidate) {
+      return std::ranges::any_of(found, [&](const NoDraw &entry) {
+        return entry.offset == offset && (entry.whole || entry.second == candidate.second);
+      });
+    };
+
+    struct KeptCount {
+      uint64_t targets, dynamic, pipeline;
+    };
+    const auto kept_now = [] {
+      return KeptCount{Get(Counter::DrawChainTaken), Get(Counter::DrawChainDynKept),
+                       Get(Counter::DrawChainPipeKept)};
+    };
+    const auto kept_since = [&](const KeptCount &before) {
+      const auto now = kept_now();
+      return static_cast<uint8_t>((now.targets != before.targets ? T : 0u) |
+                                  (now.dynamic != before.dynamic ? D : 0u) |
+                                  (now.pipeline != before.pipeline ? P : 0u));
+    };
+    struct Outcome {
+      bool formed = false;   // The second draw kept all three results.
+      uint8_t second_kept = 0; // What it kept.
+      bool unprovoked = false; // A kept result differed before the value changed.
+      uint8_t kept = 0;      // What the third draw kept.
+      uint8_t reported = 0;  // Which of those differed from what was worked out again.
+      std::string text;
+    };
+    const auto step = [&](uint32_t offset, const Candidate &candidate, bool declassified) {
+      const NoDraw pending{offset, candidate.second};
+      Outcome outcome;
+      registers = pristine;
+      processor.NoteChainRegistersReplaced(CC::AllReason::Reset);
+      s_chain_reported = 0;
+      s_chain_report_text.clear();
+      save_state(&pending, 1);
+      write(offset, candidate.first);
+      if (companion(offset) != Pm4::CX_NUM) {
+        write(companion(offset), candidate.first);
+      }
+      draw();
+      auto before = kept_now();
+      draw();
+      outcome.second_kept = kept_since(before);
+      outcome.formed = outcome.second_kept == CC::ALL;
+      outcome.unprovoked = s_chain_reported != 0;
+      const auto cls = CC::g_cx_class[offset];
+      if (declassified) {
+        CC::g_cx_class[offset] = 0;
+      }
+      s_chain_reported = 0;
+      s_chain_report_text.clear();
+      save_state(&pending, 2);
+      write(offset, candidate.second);
+      if (companion(offset) != Pm4::CX_NUM) {
+        write(companion(offset), candidate.second);
+      }
+      before = kept_now();
+      draw();
+      CC::g_cx_class[offset] = cls;
+      outcome.kept = kept_since(before);
+      outcome.reported = s_chain_reported;
+      outcome.text = s_chain_report_text;
+      return outcome;
+    };
+    const auto class_name = [](uint8_t cls) {
+      static constexpr std::array<const char *, 8> names{"none", "T", "D", "T+D",
+                                                         "P", "T+P", "D+P", "all"};
+      return names[cls & 7u];
+    };
+    const auto hex = [](uint32_t value, int digits) {
+      char text[16];
+      std::snprintf(text, sizeof(text), "0x%0*x", digits, value);
+      return std::string(text);
+    };
+
+    // The chain forms in the fixture at all (the first draw of a depth target clears).
+    draw();
+    draw();
+    {
+      const auto before = kept_now();
+      draw();
+      Require(name, "fixture", kept_since(before) == CC::ALL && s_chain_reported == 0,
+              "the third draw of the fixture did not keep all three results");
+    }
+
+    struct Row {
+      uint32_t offset = 0;
+      uint8_t cls = 0;
+      uint32_t candidates = 0, not_formed = 0, kept_all = 0;
+      uint32_t declassified_kept_all = 0;
+      uint8_t depends = 0; // The consumers seen to depend on the register.
+      std::string unformed; // The pairs without a chain: second value and what draw 2 kept.
+    };
+    std::vector<Row> rows;
+    std::vector<std::string> failures;
+    uint32_t handled = 0, targets_class = 0, skipped = 0, steps = 0;
+    bool resumed = !resume_after.has_value();
+    if (discovery_complete) {
+      std::printf("[gpu]     %-32s the state file says the search is complete (%zu values "
+                  "found): nothing drawn\n",
+                  name, found.size() - no_draw.size());
+    }
+    for (uint32_t offset = 0; offset < Pm4::CX_NUM && !discovery_complete; offset++) {
+      if (g_hw_ctx_indirect_func[offset] == nullptr) {
+        continue;
+      }
+      handled++;
+      const auto cls = CC::g_cx_class[offset];
+      if (cls == CC::ALL || (cls & T) != 0) {
+        targets_class++;
+        continue;
+      }
+      // A new command buffer for each register: the sweep records some twenty thousand draws.
+      scheduler.Finish();
+      processor.BufferInit();
+      Row row{offset, cls};
+      for (const auto &candidate : candidates(offset)) {
+        if (!resumed) {
+          resumed = offset == resume_after->offset && candidate.second == resume_after->second;
+          continue;
+        }
+        if (excluded(offset, candidate)) {
+          skipped++;
+          continue;
+        }
+        row.candidates++;
+        const auto real = step(offset, candidate, false);
+        steps++;
+        row.not_formed += real.formed ? 0u : 1u;
+        if (!real.formed) {
+          row.unformed += " " + hex(offset, 3) + ":" + hex(candidate.second, 8) + "(" +
+                          class_name(real.second_kept) + ")";
+        }
+        row.kept_all += real.kept == CC::ALL ? 1u : 0u;
+        row.depends |= real.reported;
+        if (real.unprovoked) {
+          failures.push_back("context register " + hex(offset, 3) + " at " +
+                             hex(candidate.first, 8) +
+                             ": a kept result differs between two draws with nothing written");
+        }
+        if (real.reported != 0) {
+          failures.push_back("context register " + hex(offset, 3) + " (class " + class_name(cls) +
+                             "), " + hex(candidate.first, 8) + " -> " +
+                             hex(candidate.second, 8) + ": the draw kept " +
+                             class_name(real.kept) + " and what it kept of " +
+                             class_name(real.reported) + " differs: " + real.text);
+        }
+        if (cls != 0) {
+          const auto bare = step(offset, candidate, true);
+          row.depends |= bare.reported;
+          row.declassified_kept_all += bare.kept == CC::ALL ? 1u : 0u;
+          steps++;
+        }
+      }
+      rows.push_back(row);
+    }
+    save_state(nullptr, 3);
+    CC::g_verify_sink = nullptr;
+
+    std::printf("[gpu]     %-32s %u registers with a handler: %u of a targets class (not drawn), "
+                "%zu drawn in %u steps of three draws; %u value pairs left out (the harness "
+                "cannot draw them)\n",
+                name, handled, targets_class, rows.size(), steps, skipped);
+    for (const uint8_t cls : {uint8_t{0}, uint8_t{D}, uint8_t{P}, uint8_t{D | P}}) {
+      uint32_t count = 0, pairs = 0, not_formed = 0, exposed = 0;
+      std::array<uint32_t, 3> depends{};
+      std::string seen, unformed, unexposed;
+      for (const auto &row : rows) {
+        if (row.cls != cls) {
+          continue;
+        }
+        count++;
+        pairs += row.candidates;
+        not_formed += row.not_formed;
+        const bool row_exposed = (cls == 0 ? row.kept_all : row.declassified_kept_all) != 0;
+        exposed += row_exposed ? 1u : 0u;
+        if (!row_exposed && row.candidates != 0) {
+          unexposed += " " + hex(row.offset, 3);
+        }
+        for (uint32_t i = 0; i < 3; i++) {
+          depends[i] += (row.depends >> i) & 1u;
+        }
+        if (row.depends != 0) {
+          seen += " " + hex(row.offset, 3) + ":" + class_name(row.depends);
+        }
+        unformed += row.unformed;
+      }
+      std::printf("[gpu]     %-32s class %-4s: %u registers, %u value pairs (%u without a chain "
+                  "before the write); %u registers had a draw keep all three results across "
+                  "their write%s; consumers seen to depend on the register%s: targets %u, "
+                  "dynamic state %u, pipeline %u%s%s%s%s%s%s\n",
+                  name, class_name(cls), count, pairs, not_formed, exposed,
+                  cls != 0 ? " once it has no class" : "",
+                  cls != 0 ? " once it has no class" : "", depends[0], depends[1], depends[2],
+                  seen.empty() ? "" : ";", seen.c_str(),
+                  unexposed.empty() ? "" : "; no draw kept all three across:",
+                  unexposed.c_str(),
+                  unformed.empty()
+                      ? ""
+                      : "; no chain before the write (register:second value(what the second "
+                        "draw kept)):",
+                  unformed.c_str());
+    }
+    std::fflush(stdout);
+
+    context.UnmapMemory(base, allocation_size);
+    scheduler.Finish();
+    Require(name, "release target memory",
+            Libs::LibKernel::Memory::KernelMunmap(base, allocation_size) == 0 &&
+                Libs::LibKernel::Memory::KernelReleaseDirectMemory(direct_offset,
+                                                                   allocation_size) == 0,
+            "target mapping or allocation release failed");
+    for (size_t i = 0; i < failures.size() && i < 24; i++) {
+      std::printf("[gpu]     %-32s %s%s\n", name, expect_fault ? "noticed: " : "",
+                  failures[i].c_str());
+    }
+    std::fflush(stdout);
+    if (expect_fault) {
+      if (failures.empty()) {
+        Fail(name, "fault", "the fault of KYTY_CHAIN_CLASS_FAULT was not noticed: no kept result "
+                            "differs");
+      }
+      std::printf("[gpu]     %-32s the narrowed class was noticed in %zu value pairs, as it "
+                  "must\n",
+                  name, failures.size());
+      return;
+    }
+    if (!failures.empty()) {
+      Fail(name, "class table",
+           std::to_string(failures.size()) +
+               " value pairs changed a result that a draw kept (the lines above): the register "
+               "lacks that consumer's class; the first: " + failures.front());
+    }
+    std::printf("[gpu]     %-32s ok\n", name);
+  }
+
+  // KYTY_CX_REGS_CLEAN (CpOpIndirectCxRegs). A CPU-authored SET_CONTEXT_REG_INDIRECT table
+  // shares its page with a GPU fill recorded in the open tick, and a priority operation of
+  // that tick blocks until the packet has returned: whoever waits for the fill enters it.
+  // Unset, the table's load faults and waits. Set, a table without GPU-written bytes is
+  // copied from the backing store and the packet returns with the tick still open; a table
+  // the fill covers, a pending image publication and CP_READ_BACKING off keep the mapped
+  // load, and a table on a page the GPU never wrote moves no counter.
+  void CheckCxRegsCleanTable() {
+    constexpr const char *name = "CxRegsCleanTable";
+    constexpr uintptr_t base = 0x0000000208400000ull;
+    constexpr uint64_t allocation_size = 0x10000;
+    constexpr uint64_t page_size = TRACKER_PAGE_SIZE;
+    constexpr uint64_t table_offset = 0x100;
+    constexpr uint64_t fill_offset = 0x800;
+    constexpr uint32_t pairs = 2;
+    constexpr uint64_t table_bytes = pairs * 2u * sizeof(uint32_t);
+    using Counted = std::array<uint64_t, 4>; // hit, table_dirty, publish_pending, other
+    struct TableCase {
+      const char *stage;
+      CxRegsCleanMode mode;
+      bool cp_read_backing; // AbSwitch CP_READ_BACKING
+      bool ab_bit;          // AbSwitch bit 39, which =ab follows
+      bool gpu_written;     // the GPU fill covers the first pair's value
+      bool pending_publish; // an image publication into guest memory is pending
+      bool waits;           // the packet waits for the fill's tick
+      Counted counted;
+    };
+    constexpr std::array cases{
+        // Unset: the table's load faults and waits, and nothing is counted.
+        TableCase{"off", CxRegsCleanMode::Off, true, false, false, false, true, {0, 0, 0, 0}},
+        TableCase{"clean table", CxRegsCleanMode::Read, true, false, false, false, false,
+                  {1, 0, 0, 0}},
+        TableCase{"GPU-written table", CxRegsCleanMode::Read, true, false, true, false, true,
+                  {0, 1, 0, 0}},
+        TableCase{"pending publication", CxRegsCleanMode::Read, true, false, false, true, true,
+                  {0, 0, 1, 0}},
+        TableCase{"CP_READ_BACKING off", CxRegsCleanMode::Read, false, false, false, false, true,
+                  {0, 0, 0, 1}},
+        TableCase{"ab, bit 39 clear", CxRegsCleanMode::Ab, true, false, false, false, true,
+                  {0, 0, 0, 0}},
+        TableCase{"ab, bit 39 set", CxRegsCleanMode::Ab, true, true, false, false, false,
+                  {1, 0, 0, 0}},
+        // The copy is compared with the mapped load, which faults and waits as before.
+        TableCase{"verify", CxRegsCleanMode::Verify, true, false, false, false, true,
+                  {1, 0, 0, 0}},
+    };
+    // One tracker page a case, and one more for the table the GPU never wrote beside.
+    static_assert((cases.size() + 1) * page_size <= allocation_size);
+
+    Require(name, "mode values",
+            ParseCxRegsCleanMode(nullptr) == CxRegsCleanMode::Off &&
+                ParseCxRegsCleanMode("") == CxRegsCleanMode::Off &&
+                ParseCxRegsCleanMode("0") == CxRegsCleanMode::Off &&
+                ParseCxRegsCleanMode("1") == CxRegsCleanMode::Read &&
+                ParseCxRegsCleanMode("ab") == CxRegsCleanMode::Ab &&
+                ParseCxRegsCleanMode("verify") == CxRegsCleanMode::Verify &&
+                ParseCxRegsCleanMode("2") == CxRegsCleanMode::Off &&
+                ParseCxRegsCleanMode("on") == CxRegsCleanMode::Off,
+            "KYTY_CX_REGS_CLEAN is not off when unset, or took a value other than 1, ab, verify");
+
+    EnsureRuntimeContext();
+    int64_t direct_offset = -1;
+    Require(name, "direct allocation",
+            Libs::LibKernel::Memory::KernelAllocateDirectMemory(
+                0, Libs::LibKernel::Memory::KernelGetDirectMemorySize(),
+                allocation_size, allocation_size, 0, &direct_offset) == 0,
+            "CX table allocation failed");
+    void *mapped = reinterpret_cast<void *>(base);
+    Require(name, "direct mapping",
+            Libs::LibKernel::Memory::KernelMapDirectMemory(
+                &mapped, allocation_size, 0x3, 0x10, direct_offset, allocation_size) == 0 &&
+                mapped == reinterpret_cast<void *>(base),
+            "CX table mapping failed");
+    std::memset(mapped, 0, allocation_size);
+
+    // The switch and the two AbSwitch bits it depends on are set per case and restored at
+    // the end, whatever the environment of this process holds.
+    struct Restore {
+      uint64_t mask = Common::AbSwitch::Mask();
+      CxRegsCleanMode mode = SetCxRegsCleanModeForTest(CxRegsCleanMode::Off);
+      ~Restore() {
+        Common::AbSwitch::g_mask.store(mask, std::memory_order_relaxed);
+        (void)SetCxRegsCleanModeForTest(mode);
+      }
+    } restore;
+    const auto set_switches = [&](CxRegsCleanMode mode, bool cp_read_backing, bool ab_bit) {
+      namespace Ab = Common::AbSwitch;
+      const uint64_t backing_bit = Ab::Bit(Ab::CP_READ_BACKING);
+      const uint64_t follow_bit = Ab::Bit(Ab::RECORD_BINDINGS_PAYLOAD);
+      (void)SetCxRegsCleanModeForTest(mode);
+      Ab::g_mask.store((restore.mask & ~(backing_bit | follow_bit)) |
+                           (cp_read_backing ? backing_bit : uint64_t{0}) |
+                           (ab_bit ? follow_bit : uint64_t{0}),
+                       std::memory_order_relaxed);
+    };
+
+    RenderContext context(m_runtime_context);
+    context.InitializeGpu(nullptr);
+    LibKernel::Memory::InstallGpuResources(&context);
+    context.GetGpu().SendCommandSync([&] {
+      CommandProcessor processor(context, 0);
+      processor.BufferInit();
+      auto &scheduler = context.GetCommandScheduler();
+      auto &cache = context.GetBufferCache();
+      auto &textures = context.GetTextureCache();
+      context.MapMemory(base, allocation_size);
+
+      struct HeldTick {
+        std::atomic<bool> entered{false};
+        std::binary_semaphore release{0};
+      };
+      struct PacketRun {
+        bool complete = false;
+        bool waited = false;    // the open tick's priority operation ran before the return
+        bool tick_kept = false; // nothing was submitted
+      };
+      // Runs the packet while a priority operation of the open tick blocks until the packet
+      // has returned, or for 50 ms. The operation runs once its tick has completed on the
+      // GPU, so it is entered before the packet returns exactly when the packet waited for
+      // that tick, as a read of the page's GPU write does.
+      const auto run_packet = [&](uint64_t table) {
+        auto held = std::make_shared<HeldTick>();
+        scheduler.DeferPriorityOperation([held] {
+          held->entered = true;
+          held->release.acquire();
+        });
+        std::atomic<bool> returned{false};
+        std::jthread releaser([&returned, held] {
+          const auto deadline =
+              std::chrono::steady_clock::now() + std::chrono::milliseconds(50);
+          while (!returned.load() && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::yield();
+          }
+          held->release.release();
+        });
+        const std::array<uint32_t, 5> packet{
+            KYTY_PM4(5, Pm4::IT_SET_CONTEXT_REG_INDIRECT, Pm4::R_ZERO),
+            static_cast<uint32_t>(table), static_cast<uint32_t>(table >> 32u),
+            0x80000000u, pairs};
+        const auto tick = scheduler.CurrentTick();
+        Pm4Execution execution;
+        PacketRun run;
+        run.complete =
+            processor.Process(execution, packet) == Pm4ProcessResult::Complete;
+        run.waited = held->entered.load();
+        run.tick_kept = scheduler.CurrentTick() == tick;
+        returned = true;
+        releaser.join();
+        return run;
+      };
+      const auto gpu_fill = [&](uint64_t address, uint32_t value) {
+        auto [buffer, offset] = cache.ObtainBuffer(address, sizeof(value), true);
+        buffer->Fill(offset, sizeof(value), value);
+      };
+      const auto counted = [](const CxRegsCleanCounters &from, const CxRegsCleanCounters &to) {
+        return Counted{to.hit - from.hit, to.table_dirty - from.table_dirty,
+                       to.publish_pending - from.publish_pending, to.other - from.other};
+      };
+
+      for (size_t index = 0; index < cases.size(); index++) {
+        const auto &test = cases[index];
+        const std::string label = std::string("case ") + test.stage;
+        const uint64_t page = base + index * page_size;
+        const uint64_t table = page + table_offset;
+        const uint64_t fill =
+            test.gpu_written ? table + sizeof(uint32_t) : page + fill_offset;
+        const float cpu_value = 16.0f + static_cast<float>(index);
+        const float gpu_value = 64.0f + static_cast<float>(index);
+        const float back_value = 128.0f + static_cast<float>(index);
+        const std::array<uint32_t, pairs * 2> registers{
+            Pm4::PA_SU_POLY_OFFSET_FRONT_SCALE, std::bit_cast<uint32_t>(cpu_value),
+            Pm4::PA_SU_POLY_OFFSET_BACK_SCALE, std::bit_cast<uint32_t>(back_value)};
+        // A quiet GPU and a new open tick for the fill.
+        scheduler.Finish();
+        scheduler.DrainPriorityOperations();
+        Require(name, "table",
+                LibKernel::Memory::TryWriteBacking(table, registers.data(),
+                                                   sizeof(registers)),
+                label + ": the table could not be written");
+        gpu_fill(fill, std::bit_cast<uint32_t>(gpu_value));
+        Require(name, "tracked table",
+                cache.IsRegionGpuModified(table, table_bytes) &&
+                    cache.HasGpuDirtyBytes(table, table_bytes) == test.gpu_written &&
+                    cache.HasGpuDirtyBytes(fill, sizeof(uint32_t)),
+                label + ": the table is not on a GPU-written page with the expected "
+                        "byte ownership");
+        set_switches(test.mode, test.cp_read_backing, test.ab_bit);
+        if (test.pending_publish) {
+          TextureCacheTestAccess::SetPendingPublish(textures, true);
+        }
+        const auto before = GetCxRegsCleanCounters();
+        const auto run = run_packet(table);
+        const auto after = GetCxRegsCleanCounters();
+        if (test.pending_publish) {
+          TextureCacheTestAccess::SetPendingPublish(textures, false);
+        }
+        set_switches(CxRegsCleanMode::Off, true, false);
+        const auto &offset = processor.GetCtx().GetPolyOffset();
+        // A GPU-written value comes from the GPU, not from the stale backing store.
+        Require(name, "registers",
+                run.complete &&
+                    offset.front_scale == (test.gpu_written ? gpu_value : cpu_value) &&
+                    offset.back_scale == back_value,
+                label + ": the table's registers were not applied with its current values");
+        Require(name, "counters", counted(before, after) == test.counted,
+                label + ": hit, table_dirty, publish_pending or other moved unexpectedly");
+        if (test.waits) {
+          Require(name, "mapped load",
+                  run.waited && !cache.IsRegionGpuModified(table, table_bytes) &&
+                      !cache.HasGpuDirtyBytes(fill, sizeof(uint32_t)),
+                  label + ": the mapped load did not wait for the page's GPU write and "
+                          "publish it");
+        } else {
+          Require(name, "no wait",
+                  !run.waited && run.tick_kept &&
+                      cache.IsRegionGpuModified(table, table_bytes) &&
+                      cache.HasGpuDirtyBytes(fill, sizeof(uint32_t)),
+                  label + ": the clean table waited for the GPU write, submitted work or "
+                          "published the page");
+        }
+      }
+
+      // A table on a page the GPU never wrote: the mapped load, and no counter moves.
+      {
+        const uint64_t table = base + cases.size() * page_size + table_offset;
+        const std::array<uint32_t, pairs * 2> registers{
+            Pm4::PA_SU_POLY_OFFSET_FRONT_SCALE, std::bit_cast<uint32_t>(3.0f),
+            Pm4::PA_SU_POLY_OFFSET_BACK_SCALE, std::bit_cast<uint32_t>(5.0f)};
+        scheduler.Finish();
+        scheduler.DrainPriorityOperations();
+        Require(name, "untracked table",
+                LibKernel::Memory::TryWriteBacking(table, registers.data(),
+                                                   sizeof(registers)) &&
+                    !cache.IsRegionGpuModified(table, table_bytes),
+                "the untracked table could not be written or its page is GPU-written");
+        set_switches(CxRegsCleanMode::Read, true, false);
+        const auto before = GetCxRegsCleanCounters();
+        const auto run = run_packet(table);
+        const auto after = GetCxRegsCleanCounters();
+        set_switches(CxRegsCleanMode::Off, true, false);
+        const auto &offset = processor.GetCtx().GetPolyOffset();
+        Require(name, "untracked table read",
+                run.complete && !run.waited && run.tick_kept &&
+                    offset.front_scale == 3.0f && offset.back_scale == 5.0f &&
+                    counted(before, after) == Counted{0, 0, 0, 0},
+                "an untracked table was not applied from its mapping, or moved a counter");
+      }
+
+      scheduler.Finish();
+      scheduler.DrainPriorityOperations();
+      context.UnmapMemory(base, allocation_size);
+      scheduler.Finish();
+    });
+    LibKernel::Memory::InstallGpuResources(nullptr);
+    context.ShutdownGpu();
+    Require(name, "unmap direct backing",
+            Libs::LibKernel::Memory::KernelMunmap(base, allocation_size) == 0,
+            "CX table mapping release failed");
+    Require(name, "release direct backing",
+            Libs::LibKernel::Memory::KernelReleaseDirectMemory(
+                direct_offset, allocation_size) == 0,
+            "CX table allocation release failed");
+    std::printf("[gpu]     %-32s ok (%zu cases)\n", name, cases.size() + 1);
   }
 
   void CheckRenderExecutorColorMetadataClear() {
@@ -23886,6 +34695,867 @@ public:
     std::printf("[gpu]     %-32s ok\n", name);
   }
 
+  // KYTY_SHADOW_RATE: a depth-only atlas of viewport tiles that the title clears as a whole
+  // (HTILE) and renders again every frame. Every assertion holds with the switch unset, at any
+  // rate, in the census and in the A/B mode; where the mode may change what a tile holds (the
+  // age of its content), the check says so. With a reduced rate the totals must also show that
+  // draws were dropped, so a run that skips nothing does not pass as one that does.
+  // viewport_only: as the title's atlas in a fight, every draw has the whole atlas for its
+  // scissor and only its viewport selects the tile; the tile triangles reach far beyond the
+  // viewport, so nothing but the host's clipping keeps them inside. Two more steps then: lines
+  // in a tile, and a view draw through a viewport that is no tile.
+  void CheckShadowRateAtlas(Prospero::DepthFormat format, bool viewport_only = false) {
+    namespace Pure = Common::ShadowRate;
+    const bool d16 = format == Prospero::DepthFormat::kZ16;
+    const char *name = viewport_only ? "ShadowRateAtlasViewports"
+                       : d16         ? "ShadowRateAtlasD16"
+                                     : "ShadowRateAtlas";
+    const char *lines_value = std::getenv("KYTY_SHADOW_RATE_LINES");
+    const bool lines_confined = lines_value != nullptr && std::strcmp(lines_value, "1") == 0;
+    constexpr uint32_t extent = 256;
+    constexpr uintptr_t depth_address = 0x000000020a000000ull;
+    constexpr uint64_t allocation_size = 0x200000;
+    constexpr uint64_t htile_address = depth_address + 0x100000;
+    const auto settings = Pure::ParseSettings(std::getenv("KYTY_SHADOW_RATE"),
+                                              std::getenv("KYTY_SHADOW_RATE_CASCADE"));
+    const bool reduced =
+        settings.mode == Pure::Mode::Fixed ||
+        (settings.mode == Pure::Mode::Ab &&
+         Common::AbSwitch::Enabled(Common::AbSwitch::DEFER_GUEST_COPIES));
+    const uint32_t small_rate = reduced ? settings.rate : 1;
+    const uint32_t large_rate = reduced ? settings.cascade : 1;
+    const bool active = ShadowRate::Active();
+    Require(name, "switch", active == (settings.mode != Pure::Mode::Off),
+            "the renderer and the test read the switch differently");
+    const auto before = ShadowRate::GetTotals();
+
+    EnsureRuntimeContext();
+    RenderContext context(m_runtime_context);
+    auto &scheduler = context.GetCommandScheduler();
+    HW::Context registers{};
+    HW::UserConfig user_config{};
+    HW::Shader shaders{};
+    scheduler.Begin(registers, user_config, shaders);
+    auto &cache = context.GetTextureCache();
+    auto &executor = context.GetRenderExecutor();
+    int64_t direct_offset = -1;
+    Require(name, "direct allocation",
+            Libs::LibKernel::Memory::KernelAllocateDirectMemory(
+                0, Libs::LibKernel::Memory::KernelGetDirectMemorySize(),
+                allocation_size, allocation_size, 0, &direct_offset) == 0,
+            "atlas allocation failed");
+    void *mapped = reinterpret_cast<void *>(depth_address);
+    Require(name, "direct mapping",
+            Libs::LibKernel::Memory::KernelMapDirectMemory(
+                &mapped, allocation_size, 0x3, 0x10, direct_offset,
+                allocation_size) == 0 &&
+                mapped == reinterpret_cast<void *>(depth_address),
+            "atlas mapping failed");
+    std::memset(mapped, 0, allocation_size);
+    context.MapMemory(depth_address, allocation_size);
+
+    // Sixteen vertex programs: one triangle over the whole viewport at a constant depth. With
+    // the viewport's z scale and offset of 0.5, program k leaves 0.125 + k / 32 in the atlas.
+    constexpr u32 program_count = 16;
+    static const auto vertex_programs = [] {
+      std::array<std::vector<u32>, program_count> result;
+      for (u32 k = 0; k < program_count; k++) {
+        auto &code = result[k];
+        AppendVMovLiteral(&code, 1, 0xbf800000u);
+        AppendVMovLiteral(&code, 2, 0x40400000u);
+        code.push_back(EncodeVopc(0xc2, InlineU32(1), 5));
+        code.push_back(EncodeVop2(0x01, 3, Vgpr(1), 2));
+        code.push_back(EncodeVopc(0xc2, InlineU32(2), 5));
+        code.push_back(EncodeVop2(0x01, 4, Vgpr(1), 2));
+        AppendVMovLiteral(&code, 0, std::bit_cast<u32>(-0.75f + 0.0625f * static_cast<float>(k)));
+        AppendVMovLiteral(&code, 6, 0x3f800000u);
+        code.push_back(EncodeExp0(0x0c, 0xf));
+        code.push_back(EncodeExp1(3, 4, 0, 6));
+        for (u32 parameter = 0; parameter < 8; parameter++) {
+          code.push_back(EncodeExp0(0x20 + parameter, 0xf));
+          code.push_back(EncodeExp1(0, 0, 0, 0));
+        }
+        AppendEnd(&code);
+      }
+      return result;
+    }();
+    static ShaderUserData vertex_user_data{};
+    for (const auto &code : vertex_programs) {
+      ShaderMapUserData(reinterpret_cast<uint64_t>(code.data()),
+          {.type = Prospero::ShaderBinaryType::kGs,
+           .user_data = &vertex_user_data,
+           .code_size_bytes = static_cast<uint32_t>(code.size() * sizeof(u32))});
+    }
+    const auto depth_of = [](u32 program) {
+      return 0.125f + 0.03125f * static_cast<float>(program);
+    };
+    // Program 0: a line from a quarter pixel right of column 8 of a 32-pixel viewport along the
+    // centre of its row 10 to far beyond its right edge, nearer than every tile depth. Program
+    // 1: a triangle over the whole viewport, farther than every tile depth.
+    constexpr float line_depth = 0.59375f;
+    constexpr float background_depth = 0.0625f;
+    static const auto extra_programs = [] {
+      std::array<std::vector<u32>, 2> result;
+      for (u32 k = 0; k < 2; k++) {
+        auto &code = result[k];
+        AppendVMovLiteral(&code, 1, k == 0 ? std::bit_cast<u32>(-0.484375f) : 0xbf800000u);
+        AppendVMovLiteral(&code, 2, 0x40400000u);
+        code.push_back(EncodeVopc(0xc2, InlineU32(1), 5));
+        code.push_back(EncodeVop2(0x01, 3, Vgpr(1), 2));
+        if (k == 0) {
+          AppendVMovLiteral(&code, 4, std::bit_cast<u32>(-0.34375f));
+        } else {
+          code.push_back(EncodeVopc(0xc2, InlineU32(2), 5));
+          code.push_back(EncodeVop2(0x01, 4, Vgpr(1), 2));
+        }
+        AppendVMovLiteral(&code, 0, std::bit_cast<u32>(k == 0 ? 0.1875f : -0.875f));
+        AppendVMovLiteral(&code, 6, 0x3f800000u);
+        code.push_back(EncodeExp0(0x0c, 0xf));
+        code.push_back(EncodeExp1(3, 4, 0, 6));
+        for (u32 parameter = 0; parameter < 8; parameter++) {
+          code.push_back(EncodeExp0(0x20 + parameter, 0xf));
+          code.push_back(EncodeExp1(0, 0, 0, 0));
+        }
+        AppendEnd(&code);
+      }
+      return result;
+    }();
+    for (const auto &code : extra_programs) {
+      ShaderMapUserData(reinterpret_cast<uint64_t>(code.data()),
+          {.type = Prospero::ShaderBinaryType::kGs,
+           .user_data = &vertex_user_data,
+           .code_size_bytes = static_cast<uint32_t>(code.size() * sizeof(u32))});
+    }
+
+    registers.Reset();
+    registers.SetViewportTransformControl(0x300);
+    registers.SetViewportZMax(0, 1);
+    registers.SetScreenScissor(0, 0, extent, extent);
+    registers.SetWindowScissor(0, 0, extent, extent, false);
+    registers.SetGenericScissor(0, 0, extent, extent, false);
+    registers.SetRenderTargetMask(0);
+    registers.SetShaderMask(0);
+    registers.SetPsInControl(0);
+    registers.SetDepthShaderControl({});
+    HW::DepthRenderTarget target{};
+    target.z_info.format = format;
+    target.z_info.htile_acceleration = true;
+    target.z_read_base_addr = target.z_write_base_addr = depth_address;
+    target.htile_data_base_addr = htile_address;
+    target.size = {static_cast<uint16_t>(extent - 1), static_cast<uint16_t>(extent - 1), true};
+    registers.SetDepthRenderTarget(target);
+    registers.SetDepthClearValue(0);
+    // As the title's atlas: reversed depth, cleared to 0.
+    registers.SetDepthControl({.z_enable = true, .z_write_enable = true,
+                              .zfunc = static_cast<uint8_t>(vk::CompareOp::eGreaterOrEqual)});
+    user_config.SetPrimitiveType(Prospero::PrimitiveType::kTriList);
+    shaders.SetPsShaderBase(0);
+    shaders.SetEsShaderBase(reinterpret_cast<uint64_t>(vertex_programs[0].data()));
+    g_target_state_serial++;
+
+    RenderDepthInfo depth{};
+    RenderExecutorTestAccess::ResolveRenderDepthTarget(executor, scheduler.Current(), depth);
+    Require(name, "atlas image", static_cast<bool>(depth.image_id), "the atlas did not resolve");
+    (void)cache.FindDepthTarget(depth.image_id, depth.desc);
+    RenderExecutorTestAccess::ResetBindings(executor);
+    const auto image_id = depth.image_id;
+    const auto image_serial = cache.GetImage(image_id).serial;
+    Require(name, "atlas shape",
+            depth.desc.info.metadata.kind == ImageMetadataKind::Htile &&
+                depth.desc.info.metadata.range.address == htile_address &&
+                depth.desc.info.extent == vk::Extent3D{extent, extent, 1} &&
+                depth.desc.view_info.format ==
+                    (d16 ? vk::Format::eD16Unorm : vk::Format::eD32Sfloat),
+            "the atlas is not the depth target the case describes");
+
+    struct Tile {
+      int32_t x, y, w, h;
+    };
+    // Three small tiles and two that take the cascade rate (a quarter of the atlas side).
+    std::vector<Tile> tiles{{0, 0, 32, 32}, {32, 0, 32, 32}, {64, 0, 32, 32},
+                            {0, 64, 64, 64}, {64, 64, 64, 64}};
+    const auto large = [](const Tile &tile) { return tile.w * 4 >= 256 || tile.h * 4 >= 256; };
+    const std::array<u32, 5> fixed_programs{0, 1, 2, 3, 4};
+
+    // One frame of the title: the HTILE clear of the whole atlas, then two draws per tile, the
+    // tiles taking turns as the title's views do. Returns the atlas as floats.
+    uint32_t frames = 0;
+    // After the tiles of a frame: nothing, the line in tile 0, or the triangle over the atlas.
+    enum class AfterTiles { None, Line, Background };
+    AfterTiles extra_draw = AfterTiles::None;
+    // The tile draws take their three indices from guest memory instead of counting vertices.
+    constexpr uint64_t index_address = depth_address + 0x180000;
+    bool indexed_tiles = false;
+    // KYTY_SHADOW_TIME: the draws of a frame run under the command processor's draw timer.
+    uint64_t timed_draws = 0;
+    uint64_t timed_pre = 0;
+    // KYTY_SAMPLE_FRAMES draw classes: the same draws run inside the sampler's packet scope, with
+    // the tag on as the sampler thread turns it on; the packets it counts per final class must be
+    // the tracker's own classes.
+    namespace SampleClass = Common::ThreadSampler;
+    const bool sample_class_was_on = SampleClass::Detail::g_class_on.exchange(true);
+    uint64_t sample_packets_before[SampleClass::ClassCount];
+    std::copy(std::begin(SampleClass::Detail::g_class_packets),
+              std::end(SampleClass::Detail::g_class_packets), sample_packets_before);
+    // The case runs for a fraction of a second; the once-per-second "shadow-cp-time:" line of
+    // KYTY_SHADOW_TIME needs frames that last: KYTY_TEST_SHADOW_FRAME_MS=<ms> waits before each flip.
+    const char *frame_ms_value = std::getenv("KYTY_TEST_SHADOW_FRAME_MS");
+    const int frame_ms = frame_ms_value != nullptr ? std::atoi(frame_ms_value) : 0;
+    const auto read_atlas = [&] {
+      const auto words = ReadCachedTexel(name, context, image_id, {}, {extent, extent, 1});
+      std::vector<float> texels(extent * extent);
+      if (d16) {
+        Require(name, "D16 readback size", words.size() * 2 == texels.size(),
+                "the atlas readback has another size");
+        const auto *data = reinterpret_cast<const uint16_t *>(words.data());
+        for (size_t i = 0; i < texels.size(); i++) {
+          texels[i] = static_cast<float>(data[i]) / 65535.0f;
+        }
+      } else {
+        Require(name, "D32F readback size", words.size() == texels.size(),
+                "the atlas readback has another size");
+        for (size_t i = 0; i < texels.size(); i++) {
+          texels[i] = std::bit_cast<float>(words[i]);
+        }
+      }
+      return texels;
+    };
+    const auto frame = [&](std::span<const u32> programs) {
+      Require(name, "HTILE clear", cache.ClearMeta(htile_address),
+              "the atlas has no HTILE metadata");
+      for (u32 pass = 0; pass < 2; pass++) {
+        for (size_t i = 0; i < tiles.size(); i++) {
+          const auto &tile = tiles[i];
+          registers.SetViewportScaleOffset(
+              0, static_cast<float>(tile.w) / 2, static_cast<float>(tile.x) + static_cast<float>(tile.w) / 2,
+              static_cast<float>(tile.h) / 2, static_cast<float>(tile.y) + static_cast<float>(tile.h) / 2,
+              0.5f, 0.5f);
+          if (!viewport_only) {
+            registers.SetGenericScissor(tile.x, tile.y, tile.x + tile.w, tile.y + tile.h, false);
+          }
+          // As the command processor does for every context register it writes.
+          g_target_state_serial++;
+          shaders.SetEsShaderBase(reinterpret_cast<uint64_t>(vertex_programs[programs[i]].data()));
+          bool taken = false;
+          {
+            const Common::ThreadSampler::PacketScope sample_class(
+                Common::ThreadSampler::ClassOtherDraw);
+            const ShadowRate::DrawTimer timer;
+            taken = indexed_tiles
+                        ? RenderExecutorTestAccess::DrawIndex(
+                              executor, scheduler.Current(),
+                              {.index_count = 3,
+                               .index_addr = reinterpret_cast<const void *>(index_address),
+                               .instance_count = 1,
+                               .index_type_and_size = 1})
+                        : RenderExecutorTestAccess::DrawAuto(
+                              executor, scheduler.Current(),
+                              {.vertex_count = 3, .instance_count = 1});
+          }
+          // Every draw of a frame but the first follows another one with nothing in between.
+          timed_pre += pass != 0 || i != 0 ? 1 : 0;
+          timed_draws++;
+          Require(name, "tile draw", taken, "the executor did not take the draw");
+        }
+      }
+      if (extra_draw != AfterTiles::None) {
+        const bool line = extra_draw == AfterTiles::Line;
+        const Tile area = line ? tiles[0] : Tile{0, 0, static_cast<int32_t>(extent),
+                                                 static_cast<int32_t>(extent)};
+        registers.SetViewportScaleOffset(
+            0, static_cast<float>(area.w) / 2, static_cast<float>(area.x) + static_cast<float>(area.w) / 2,
+            static_cast<float>(area.h) / 2, static_cast<float>(area.y) + static_cast<float>(area.h) / 2,
+            0.5f, 0.5f);
+        g_target_state_serial++;
+        user_config.SetPrimitiveType(line ? Prospero::PrimitiveType::kLineList
+                                          : Prospero::PrimitiveType::kTriList);
+        shaders.SetEsShaderBase(
+            reinterpret_cast<uint64_t>(extra_programs[line ? 0 : 1].data()));
+        // As a packet that is neither a draw nor a register write: this draw has no set-up time.
+        ShadowRate::NoteCpBoundary();
+        bool taken = false;
+        {
+          const Common::ThreadSampler::PacketScope sample_class(
+              Common::ThreadSampler::ClassOtherDraw);
+          const ShadowRate::DrawTimer timer;
+          taken = RenderExecutorTestAccess::DrawAuto(
+              executor, scheduler.Current(),
+              {.vertex_count = line ? 2u : 3u, .instance_count = 1});
+        }
+        timed_draws++;
+        Require(name, line ? "line draw" : "atlas-wide draw", taken,
+                "the executor did not take the draw");
+        user_config.SetPrimitiveType(Prospero::PrimitiveType::kTriList);
+      }
+      auto texels = read_atlas();
+      if (frame_ms > 0) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(frame_ms));
+      }
+      if (active) {
+        ShadowRate::NoteFlip();
+      }
+      frames++;
+      return texels;
+    };
+
+    // What the atlas may hold: per tile the depths it may be filled with, and extra rectangles
+    // outside the tiles with theirs; everything else is the clear value. Every rectangle holds
+    // one value. Returns, per tile, which of its values it holds.
+    struct Extra {
+      Tile rect;
+      std::vector<float> allowed;
+    };
+    // What the texels outside the tiles hold, and the tile whose line may show: texels with the
+    // line's depth in it, or within one pixel of it, are counted and not judged.
+    float background = 0.0f;
+    int line_tile = -1;
+    uint64_t line_inside = 0;
+    uint64_t line_spill = 0;
+    const auto same = [](float a, float b) { return std::fabs(a - b) < 1.0e-4f; };
+    const auto check = [&](const std::vector<float> &texels, const char *step,
+                           const std::vector<std::vector<float>> &allowed,
+                           const std::vector<Extra> &extras = {}) {
+      std::vector<int> owner(extent * extent, -1);
+      const auto claim = [&](const Tile &rect, int id) {
+        for (int32_t y = rect.y; y < rect.y + rect.h; y++) {
+          for (int32_t x = rect.x; x < rect.x + rect.w; x++) {
+            owner[static_cast<size_t>(y) * extent + static_cast<size_t>(x)] = id;
+          }
+        }
+      };
+      for (size_t i = 0; i < extras.size(); i++) {
+        claim(extras[i].rect, static_cast<int>(tiles.size() + i));
+      }
+      for (size_t i = 0; i < tiles.size(); i++) {
+        claim(tiles[i], static_cast<int>(i));
+      }
+      std::vector<int> held(tiles.size() + extras.size(), -1);
+      for (size_t i = 0; i < texels.size(); i++) {
+        const int id = owner[i];
+        const auto where = [&] {
+          return " at " + std::to_string(i % extent) + "," + std::to_string(i / extent) +
+                 " in frame " + std::to_string(frames) + ": " + std::to_string(texels[i]);
+        };
+        if (line_tile >= 0 && same(texels[i], line_depth)) {
+          const auto &tile = tiles[static_cast<size_t>(line_tile)];
+          const auto x = static_cast<int32_t>(i % extent);
+          const auto y = static_cast<int32_t>(i / extent);
+          if (x >= tile.x - 1 && x <= tile.x + tile.w && y >= tile.y - 1 && y <= tile.y + tile.h) {
+            (id == line_tile ? line_inside : line_spill)++;
+            continue;
+          }
+        }
+        if (id < 0) {
+          if (!same(texels[i], background)) {
+            Fail(name, step, "a texel outside the tiles does not hold the clear value" + where());
+          }
+          continue;
+        }
+        const auto &values = static_cast<size_t>(id) < tiles.size()
+                                 ? allowed[static_cast<size_t>(id)]
+                                 : extras[static_cast<size_t>(id) - tiles.size()].allowed;
+        if (held[static_cast<size_t>(id)] < 0) {
+          for (size_t v = 0; v < values.size(); v++) {
+            if (same(texels[i], values[v])) {
+              held[static_cast<size_t>(id)] = static_cast<int>(v);
+              break;
+            }
+          }
+          if (held[static_cast<size_t>(id)] < 0) {
+            Fail(name, step,
+                 "rectangle " + std::to_string(id) + " holds a depth it must not hold" + where());
+          }
+        }
+        if (!same(texels[i], values[static_cast<size_t>(held[static_cast<size_t>(id)])])) {
+          Fail(name, step,
+               "rectangle " + std::to_string(id) + " is not filled with one depth" + where());
+        }
+      }
+      held.resize(tiles.size());
+      return held;
+    };
+    const auto fixed_content = [&] {
+      std::vector<std::vector<float>> allowed;
+      for (size_t i = 0; i < tiles.size(); i++) {
+        allowed.push_back({depth_of(fixed_programs[i])});
+      }
+      return allowed;
+    };
+    const auto totals = [&] {
+      auto now = ShadowRate::GetTotals();
+      now.epochs -= before.epochs;
+      now.views -= before.views;
+      now.views_skipped -= before.views_skipped;
+      now.draws_skipped -= before.draws_skipped;
+      now.clears_converted -= before.clears_converted;
+      now.fallback_layout -= before.fallback_layout;
+      now.fallback_persist -= before.fallback_persist;
+      now.fallback_foreign -= before.fallback_foreign;
+      now.fallback_program -= before.fallback_program;
+      now.fallback_other -= before.fallback_other;
+      now.views_pinned -= before.views_pinned;
+      now.unattributed -= before.unattributed;
+      now.unconfined -= before.unconfined;
+      now.sig_compared -= before.sig_compared;
+      now.sig_same -= before.sig_same;
+      now.sig_bytes_changed -= before.sig_bytes_changed;
+      now.sig_bytes -= before.sig_bytes;
+      now.cp_atlas_draws -= before.cp_atlas_draws;
+      now.cp_dropped_draws -= before.cp_dropped_draws;
+      now.cp_other_draws -= before.cp_other_draws;
+      now.cp_atlas_ns -= before.cp_atlas_ns;
+      now.cp_atlas_hook_ns -= before.cp_atlas_hook_ns;
+      now.cp_pre_draws -= before.cp_pre_draws;
+      return now;
+    };
+    // Frames of unchanged geometry until every tile was rendered again, whatever the rate.
+    const auto settle = [&](const char *step) {
+      for (uint32_t i = 0; i < Pure::MaxRate + Pure::HoldEpochs + 1; i++) {
+        const auto texels = frame(fixed_programs);
+        if (i >= Pure::MaxRate) {
+          (void)check(texels, step, fixed_content());
+        }
+      }
+    };
+
+    // 1. Unchanged geometry: at every rate the atlas holds the same content on every frame.
+    for (uint32_t i = 0; i < 12; i++) {
+      (void)check(frame(fixed_programs), "unchanged geometry", fixed_content());
+    }
+    auto now = totals();
+    if (reduced) {
+      Require(name, "unchanged geometry skips",
+              now.tracked && now.views_skipped != 0 && now.draws_skipped >= 2 * now.views_skipped &&
+                  now.clears_converted != 0,
+              "a reduced rate dropped no draw or did not replace the whole clear: views_skipped=" +
+                  std::to_string(now.views_skipped) + " draws_skipped=" +
+                  std::to_string(now.draws_skipped) + " clears_converted=" +
+                  std::to_string(now.clears_converted));
+      Require(name, "unchanged geometry fallbacks",
+              now.fallback_layout + now.fallback_persist + now.fallback_foreign +
+                      now.fallback_program + now.fallback_other == 0,
+              "an atlas that does not change fell back");
+    } else {
+      // The census tracks the atlas and skips nothing; the A side of the A/B mode tracks nothing.
+      Require(name, "nothing skipped",
+              now.tracked == (settings.mode == Pure::Mode::Census) && now.views_skipped == 0 &&
+                  now.draws_skipped == 0 && now.clears_converted == 0,
+              "draws were dropped or clears replaced without a reduced rate");
+    }
+    // The census signature: five views with the same draws on twelve frames are the same as on
+    // the frame before eleven times each, but for the frame after the one in which the atlas was
+    // found (its first draws were not yet recorded).
+    const auto unchanged = now;
+    const bool signature = settings.mode == Pure::Mode::Census && ShadowRate::WantsInputs();
+    Require(name, "signature of unchanged views",
+            signature ? unchanged.sig_compared >= 40 &&
+                            unchanged.sig_same + 5 >= unchanged.sig_compared
+                      : unchanged.sig_compared == 0,
+            "views with unchanged draws were not found unchanged: compared=" +
+                std::to_string(unchanged.sig_compared) + " same=" +
+                std::to_string(unchanged.sig_same));
+
+    // 2. Geometry that changes every frame (the same five programs, taking turns): a tile holds
+    // this frame's depth, or, when its rate n allows it, that of one of the n - 1 frames before.
+    // A rendered tile was cleared first: the depth cycle also steps down, and a tile that kept
+    // the larger old depth under GreaterOrEqual would hold a depth that is too old.
+    bool small_kept = false;
+    bool large_kept = false;
+    for (uint32_t f = 0; f < 15; f++) {
+      std::array<u32, 5> programs{};
+      std::vector<std::vector<float>> allowed;
+      for (u32 i = 0; i < 5; i++) {
+        programs[i] = (i + f + 1) % 5;
+        const uint32_t rate = large(tiles[i]) ? large_rate : small_rate;
+        std::vector<float> values;
+        for (uint32_t age = 0; age < rate; age++) {
+          values.push_back(depth_of((i + f + 1 + 5 * Pure::MaxRate - age) % 5));
+        }
+        allowed.push_back(std::move(values));
+      }
+      const auto held = check(frame(programs), "changing geometry", allowed);
+      for (u32 i = 0; i < 5; i++) {
+        (large(tiles[i]) ? large_kept : small_kept) |= held[i] > 0;
+      }
+    }
+    Require(name, "changing geometry keeps old content",
+            small_kept == (small_rate >= 2 && small_rate <= 5) || small_rate > 5,
+            "no small tile ever held the previous frame's depth at a reduced rate");
+    Require(name, "changing geometry keeps old cascades",
+            large_kept == (large_rate >= 2 && large_rate <= 5) || large_rate > 5,
+            "no large tile ever held the previous frame's depth at a reduced rate");
+    now = totals();
+    Require(name, "signature of changing views",
+            now.sig_same == unchanged.sig_same &&
+                (!signature || now.sig_compared == unchanged.sig_compared + 5 * 15),
+            "views whose programs change every frame were found unchanged: compared=" +
+                std::to_string(now.sig_compared) + " same=" + std::to_string(now.sig_same));
+    settle("after changing geometry");
+
+    // 3. A tile moves to a free rectangle: it is rendered there at once. Its old rectangle is
+    // cleared at once without a reduced rate; with one it may keep its content for this frame
+    // (the clear spared it before the title left it out) and is cleared in the next.
+    const Tile left{tiles[1]};
+    tiles[1] = {160, 0, 32, 32};
+    (void)check(frame(fixed_programs), "moved tile", fixed_content(),
+                {{left, small_rate >= 2 ? std::vector<float>{0.0f, depth_of(1)}
+                                        : std::vector<float>{0.0f}}});
+    const auto moved = totals();
+    for (uint32_t i = 0; i < Pure::HoldEpochs; i++) {
+      (void)check(frame(fixed_programs), "after the move", fixed_content());
+    }
+    now = totals();
+    Require(name, "layout change renders everything", now.draws_skipped == moved.draws_skipped,
+            "a draw was dropped in the frames after a layout change");
+    settle("after the move");
+    now = totals();
+    Require(name, "skipping resumes after a layout change",
+            !reduced || (now.draws_skipped > moved.draws_skipped && now.fallback_layout != 0),
+            "no draw was dropped once the layout was stable again, or no fallback was counted");
+
+    // 4. A tile grows over its own old rectangle: the part it no longer covers is cleared in the
+    // same frame at every rate.
+    tiles[2] = {56, 8, 40, 40};
+    (void)check(frame(fixed_programs), "grown tile", fixed_content());
+    settle("after the grown tile");
+
+    // 5. Something else writes the atlas between two frames: nothing may be kept.
+    const auto written = totals();
+    vk::ClearValue foreign{};
+    foreign.depthStencil.depth = 0.9f;
+    TextureCacheTestAccess::ClearImage(cache, scheduler.Current(), image_id,
+                                       {vk::ImageAspectFlagBits::eDepth, 0, 1, 0, 1}, foreign);
+    (void)check(frame(fixed_programs), "foreign write", fixed_content());
+    now = totals();
+    Require(name, "foreign write is a persistence fallback",
+            !reduced || (now.fallback_persist > written.fallback_persist &&
+                         now.draws_skipped == written.draws_skipped),
+            "the write was not noticed, or a draw was dropped after it");
+    settle("after the foreign write");
+
+    // 6. Programs the atlas has not seen, another one per tile and frame: the first draw of
+    // each runs even in a tile that keeps its content (the new depth is nearer than what is
+    // kept, so it wins there too). Over two frames every tile keeps its content at least once.
+    const auto unknown = totals();
+    for (const u32 first : {5u, 10u}) {
+      std::array<u32, 5> programs{};
+      std::vector<std::vector<float>> allowed;
+      for (u32 i = 0; i < 5; i++) {
+        programs[i] = first + i;
+        allowed.push_back({depth_of(first + i)});
+      }
+      (void)check(frame(programs), "unknown programs", allowed);
+    }
+    now = totals();
+    Require(name, "unknown programs are a program fallback",
+            !reduced || now.fallback_program > unknown.fallback_program,
+            "draws with programs the atlas had not seen were not counted as run");
+    settle("after unknown programs");
+
+    // 7. A guest depth-clear draw on the atlas: the whole atlas is cleared, at every rate.
+    const auto cleared = totals();
+    registers.SetViewportScaleOffset(0, extent / 2.0f, extent / 2.0f, extent / 2.0f, extent / 2.0f,
+                                     0.5f, 0.5f);
+    registers.SetGenericScissor(0, 0, extent, extent, false);
+    registers.SetRenderControl({.depth_clear_enable = true});
+    g_target_state_serial++;
+    Require(name, "clear draw",
+            RenderExecutorTestAccess::DrawAuto(
+                executor, scheduler.Current(), {.vertex_count = 3, .instance_count = 1}),
+            "the executor did not take the clear draw");
+    registers.SetRenderControl({});
+    g_target_state_serial++;
+    {
+      const auto saved = tiles;
+      tiles.clear();
+      (void)check(read_atlas(), "clear draw", {});
+      tiles = saved;
+    }
+    (void)check(frame(fixed_programs), "after the clear draw", fixed_content());
+    now = totals();
+    Require(name, "clear draw is a foreign fallback",
+            !reduced || now.fallback_foreign > cleared.fallback_foreign,
+            "a clear draw on the atlas was not counted as a foreign write");
+    settle("after the clear draw");
+    const auto settled = totals();
+
+    // 8. The A/B mode follows its carrier bit from one atlas frame to the next: with the bit off
+    // nothing is kept from the first frame on, with it on again the skipping resumes.
+    if (settings.mode == Pure::Mode::Ab) {
+      const uint64_t carrier = 1ull << Common::AbSwitch::DEFER_GUEST_COPIES;
+      const uint64_t mask = Common::AbSwitch::Mask();
+      for (const bool on : {!reduced, reduced}) {
+        Common::AbSwitch::g_mask.store(on ? mask | carrier : mask & ~carrier,
+                                       std::memory_order_relaxed);
+        const auto switched = totals();
+        if (on) {
+          settle("carrier bit on");
+          now = totals();
+          Require(name, "carrier bit on skips",
+                  now.tracked && now.draws_skipped > switched.draws_skipped,
+                  "no draw was dropped after the carrier bit was set");
+        } else {
+          for (uint32_t f = 0; f < 6; f++) {
+            std::array<u32, 5> programs{};
+            std::vector<std::vector<float>> allowed;
+            for (u32 i = 0; i < 5; i++) {
+              programs[i] = (i + f + 1) % 5;
+              allowed.push_back({depth_of(programs[i])});
+            }
+            (void)check(frame(programs), "carrier bit off", allowed);
+          }
+          now = totals();
+          Require(name, "carrier bit off skips nothing",
+                  !now.tracked && now.draws_skipped == switched.draws_skipped,
+                  "a draw was dropped or the atlas was tracked with the carrier bit off");
+        }
+      }
+      Common::AbSwitch::g_mask.store(mask, std::memory_order_relaxed);
+    }
+
+    uint32_t line_frames = 0;
+    if (viewport_only) {
+      // The frames of the two steps below: the five programs take turns as in step 2. pinned:
+      // the tiles that must hold this frame's depth whatever their rate.
+      const auto turn = [&](uint32_t f, const char *step, const std::array<bool, 5> &pinned) {
+        std::array<u32, 5> programs{};
+        std::vector<std::vector<float>> allowed;
+        for (u32 i = 0; i < 5; i++) {
+          programs[i] = (i + f + 1) % 5;
+          const uint32_t rate = pinned[i] ? 1 : large(tiles[i]) ? large_rate : small_rate;
+          std::vector<float> values;
+          for (uint32_t age = 0; age < rate; age++) {
+            values.push_back(depth_of((i + f + 1 + 5 * Pure::MaxRate - age) % 5));
+          }
+          allowed.push_back(std::move(values));
+        }
+        (void)check(frame(programs), step, allowed);
+      };
+      tiles = {{0, 0, 32, 32}, {32, 0, 32, 32}, {64, 0, 32, 32}, {0, 64, 64, 64}, {64, 64, 64, 64}};
+      settle("before the lines");
+
+      // 9. A line list in tile 0 whose line leaves the viewport through its right edge, next to
+      // tile 1. A line may miss the ideal line by a pixel, so it is not provably inside its
+      // viewport: the line draw is never dropped, and from the second frame on tile 0 and its
+      // neighbour are rendered on every frame while the other tiles keep their rate. With
+      // KYTY_SHADOW_RATE_LINES=1 lines count as confined and every tile keeps its rate.
+      const auto lined = totals();
+      extra_draw = AfterTiles::Line;
+      line_tile = 0;
+      for (uint32_t f = 0; f < 10; f++) {
+        const bool pin = !lines_confined && f >= 1;
+        turn(f, "lines", {pin, pin, false, false, false});
+        line_frames++;
+      }
+      extra_draw = AfterTiles::None;
+      now = totals();
+      Require(name, "the line shows", line_inside >= 20ull * line_frames,
+              "the line left fewer texels in its tile than it covers: " +
+                  std::to_string(line_inside));
+      Require(name, "line draws are counted",
+              now.unconfined - lined.unconfined ==
+                  (now.tracked && !lines_confined ? line_frames : 0u),
+              "the line draws were not taken for unconfined draws, or were when they count as "
+              "confined: " + std::to_string(now.unconfined - lined.unconfined));
+      Require(name, "lines pin their view only",
+              !reduced || (now.draws_skipped > lined.draws_skipped &&
+                           (lines_confined || now.views_pinned > lined.views_pinned)),
+              "with lines in one tile no draw of the other tiles was dropped, or no view was "
+              "counted as pinned");
+      settle("after the lines");
+      line_tile = -1;
+
+      // 10. A view draw through a viewport that is no tile (the whole atlas): it belongs to no
+      // view, runs on every frame and may write every view, so from the second frame on every
+      // tile is rendered on every frame. It is farther than every tile depth: it fills the
+      // atlas outside the tiles and changes no tile.
+      const auto wide = totals();
+      extra_draw = AfterTiles::Background;
+      background = background_depth;
+      uint64_t skipped_in_first = 0;
+      for (uint32_t f = 0; f < 8; f++) {
+        const bool pin = f >= 1;
+        turn(f, "atlas-wide draw", {pin, pin, pin, pin, pin});
+        if (f == 0) {
+          skipped_in_first = totals().draws_skipped;
+        }
+      }
+      extra_draw = AfterTiles::None;
+      background = 0.0f;
+      now = totals();
+      Require(name, "atlas-wide draws are counted",
+              now.unattributed - wide.unattributed == (now.tracked ? 8u : 0u),
+              "the atlas-wide draws were not counted as belonging to no view: " +
+                  std::to_string(now.unattributed - wide.unattributed));
+      Require(name, "atlas-wide draws stop the skipping", now.draws_skipped == skipped_in_first,
+              "a draw was dropped while a draw that belongs to no view reached every tile");
+      settle("after the atlas-wide draws");
+      now = totals();
+      Require(name, "skipping resumes after the atlas-wide draws",
+              !reduced || now.draws_skipped > skipped_in_first,
+              "no draw was dropped once the atlas-wide draws had stopped");
+
+      // 11. The tile draws become indexed, their indices in guest memory. The picture is the
+      // same at every rate. For the census the index bytes are an input of every view: the
+      // signature differs on the first indexed frame, is the same while the bytes stay, differs
+      // on the frame after they were rewritten (the same triangle, its corners in another
+      // order) and is the same again after that.
+      auto *indices = reinterpret_cast<u32 *>(index_address);
+      indices[0] = 0;
+      indices[1] = 1;
+      indices[2] = 2;
+      indexed_tiles = true;
+      const auto count_signatures = [&](uint32_t count, const char *step) {
+        const auto from = totals();
+        for (uint32_t f = 0; f < count; f++) {
+          (void)check(frame(fixed_programs), step, fixed_content());
+        }
+        auto delta = totals();
+        delta.sig_compared -= from.sig_compared;
+        delta.sig_same -= from.sig_same;
+        delta.sig_bytes_changed -= from.sig_bytes_changed;
+        delta.sig_bytes -= from.sig_bytes;
+        return delta;
+      };
+      const auto expect_signatures = [&](const char *step, const ShadowRate::Totals &delta,
+                                         uint64_t compared, uint64_t equal, uint64_t changed) {
+        Require(name, step,
+                signature ? delta.sig_compared == compared && delta.sig_same == equal &&
+                                delta.sig_bytes_changed == changed && delta.sig_bytes != 0
+                          : delta.sig_compared == 0 && delta.sig_bytes == 0,
+                "compared=" + std::to_string(delta.sig_compared) + " same=" +
+                    std::to_string(delta.sig_same) + " bytes_changed=" +
+                    std::to_string(delta.sig_bytes_changed) + " bytes=" +
+                    std::to_string(delta.sig_bytes));
+      };
+      expect_signatures("signature of the first indexed frames",
+                        count_signatures(6, "indexed tiles"), 30, 25, 5);
+      indices[0] = 1;
+      indices[1] = 2;
+      indices[2] = 0;
+      expect_signatures("signature after the indices changed",
+                        count_signatures(1, "rewritten indices"), 5, 0, 5);
+      expect_signatures("signature of unchanged indices",
+                        count_signatures(4, "unchanged indices"), 20, 20, 0);
+      indexed_tiles = false;
+      settle("after the indexed tiles");
+    }
+
+    now = totals();
+    Require(name, "one atlas image", cache.GetImage(image_id).serial == image_serial,
+            "the atlas image was replaced during the case");
+    Require(name, "skipping resumes at the end",
+            !reduced || settled.draws_skipped > cleared.draws_skipped,
+            "no draw was dropped after the last fallback");
+    if (viewport_only) {
+      // What this host does with a line that is clipped at the edge of its viewport: texels
+      // with the line's depth outside its tile, over the frames with the line.
+      std::printf("[gpu]     %-32s lines=%s line_frames=%u line_texels=%llu line_spill=%llu "
+                  "views_pinned=%llu unattributed=%llu unconfined=%llu\n",
+                  name, lines_confined ? "confined" : "full-rate", line_frames,
+                  static_cast<unsigned long long>(line_inside),
+                  static_cast<unsigned long long>(line_spill),
+                  static_cast<unsigned long long>(now.views_pinned),
+                  static_cast<unsigned long long>(now.unattributed),
+                  static_cast<unsigned long long>(now.unconfined));
+    }
+    {
+      // KYTY_SHADOW_TIME: every draw of a frame is one timed packet of exactly one class, the
+      // dropped ones are the skipped draws, and the set-up times are those the frames allow.
+      const bool timing = ShadowRate::Timing();
+      const uint64_t timed = now.cp_atlas_draws + now.cp_dropped_draws + now.cp_other_draws;
+      Require(name, "draw time classes",
+              timing ? timed == timed_draws && now.cp_dropped_draws == now.draws_skipped &&
+                           now.cp_pre_draws == timed_pre && now.cp_atlas_draws != 0 &&
+                           now.cp_atlas_ns != 0 && now.cp_atlas_hook_ns != 0 &&
+                           now.cp_atlas_hook_ns < now.cp_atlas_ns
+                     : timed == 0 && now.cp_pre_draws == 0 && now.cp_atlas_ns == 0,
+              "timed=" + std::to_string(timed) + " of " + std::to_string(timed_draws) +
+                  " atlas=" + std::to_string(now.cp_atlas_draws) + " dropped=" +
+                  std::to_string(now.cp_dropped_draws) + " skipped=" +
+                  std::to_string(now.draws_skipped) + " pre=" +
+                  std::to_string(now.cp_pre_draws) + " of " + std::to_string(timed_pre) +
+                  " atlas_ns=" + std::to_string(now.cp_atlas_ns) + " hook_ns=" +
+                  std::to_string(now.cp_atlas_hook_ns));
+      std::printf("[gpu]     %-32s cp_time=%s timed=%llu atlas=%llu dropped=%llu other=%llu "
+                  "pre=%llu atlas_ns_draw=%llu atlas_hook_ns_draw=%llu\n",
+                  name, timing ? "on" : "off", static_cast<unsigned long long>(timed),
+                  static_cast<unsigned long long>(now.cp_atlas_draws),
+                  static_cast<unsigned long long>(now.cp_dropped_draws),
+                  static_cast<unsigned long long>(now.cp_other_draws),
+                  static_cast<unsigned long long>(now.cp_pre_draws),
+                  static_cast<unsigned long long>(
+                      now.cp_atlas_draws != 0 ? now.cp_atlas_ns / now.cp_atlas_draws : 0),
+                  static_cast<unsigned long long>(
+                      now.cp_atlas_draws != 0 ? now.cp_atlas_hook_ns / now.cp_atlas_draws : 0));
+    }
+    {
+      uint64_t packets[SampleClass::ClassCount];
+      uint64_t sum = 0;
+      for (uint32_t c = 0; c < SampleClass::ClassCount; c++) {
+        packets[c] = SampleClass::Detail::g_class_packets[c] - sample_packets_before[c];
+        sum += packets[c];
+      }
+      SampleClass::Detail::g_class_on.store(sample_class_was_on);
+      const bool timing = ShadowRate::Timing();
+      // With the draw timer on, class by class what the tracker counted; without it, the dropped
+      // draws are the skipped ones and every draw was one packet.
+      Require(name, "sampler draw classes",
+              sum == timed_draws && packets[SampleClass::ClassOutside] == 0 &&
+                  packets[SampleClass::ClassDispatch] == 0 &&
+                  packets[SampleClass::ClassUnresolved] == 0 &&
+                  packets[SampleClass::ClassDroppedDraw] == now.draws_skipped &&
+                  (!timing || (packets[SampleClass::ClassAtlasDraw] == now.cp_atlas_draws &&
+                               packets[SampleClass::ClassOtherDraw] == now.cp_other_draws)) &&
+                  (settings.mode != Pure::Mode::Off ||
+                   packets[SampleClass::ClassOtherDraw] == timed_draws),
+              "packets=" + std::to_string(sum) + " of " + std::to_string(timed_draws) +
+                  " atlas=" + std::to_string(packets[SampleClass::ClassAtlasDraw]) + " other=" +
+                  std::to_string(packets[SampleClass::ClassOtherDraw]) + " dropped=" +
+                  std::to_string(packets[SampleClass::ClassDroppedDraw]) + " tracker atlas=" +
+                  std::to_string(now.cp_atlas_draws) + " other=" +
+                  std::to_string(now.cp_other_draws) + " skipped=" +
+                  std::to_string(now.draws_skipped));
+      std::printf("[gpu]     %-32s sample_class atlas=%llu other=%llu dropped=%llu\n", name,
+                  static_cast<unsigned long long>(packets[SampleClass::ClassAtlasDraw]),
+                  static_cast<unsigned long long>(packets[SampleClass::ClassOtherDraw]),
+                  static_cast<unsigned long long>(packets[SampleClass::ClassDroppedDraw]));
+    }
+    if (settings.mode == Pure::Mode::Census) {
+      std::printf("[gpu]     %-32s signature=%s compared=%llu same=%llu\n", name,
+                  ShadowRate::WantsInputs() ? "on" : "off",
+                  static_cast<unsigned long long>(now.sig_compared),
+                  static_cast<unsigned long long>(now.sig_same));
+    }
+    std::printf("[gpu]     %-32s frames=%u mode=%s rate=%u cascade=%u epochs=%llu views=%llu "
+                "views_skipped=%llu draws_skipped=%llu clears_converted=%llu fb_layout=%llu "
+                "fb_persist=%llu fb_foreign=%llu fb_program=%llu fb_other=%llu\n",
+                name, frames,
+                settings.mode == Pure::Mode::Off ? "off"
+                : settings.mode == Pure::Mode::Census ? "census"
+                : settings.mode == Pure::Mode::Ab ? "ab" : "fixed",
+                small_rate, large_rate,
+                static_cast<unsigned long long>(now.epochs),
+                static_cast<unsigned long long>(now.views),
+                static_cast<unsigned long long>(now.views_skipped),
+                static_cast<unsigned long long>(now.draws_skipped),
+                static_cast<unsigned long long>(now.clears_converted),
+                static_cast<unsigned long long>(now.fallback_layout),
+                static_cast<unsigned long long>(now.fallback_persist),
+                static_cast<unsigned long long>(now.fallback_foreign),
+                static_cast<unsigned long long>(now.fallback_program),
+                static_cast<unsigned long long>(now.fallback_other));
+
+    context.UnmapMemory(depth_address, allocation_size);
+    scheduler.Finish();
+    Require(name, "release atlas memory",
+            Libs::LibKernel::Memory::KernelMunmap(depth_address, allocation_size) == 0 &&
+                Libs::LibKernel::Memory::KernelReleaseDirectMemory(
+                    direct_offset, allocation_size) == 0,
+            "atlas mapping or allocation release failed");
+    std::printf("[gpu]     %-32s ok\n", name);
+  }
+
   std::vector<u32> RenderFragment(const GraphicsCase &test,
                                   const CompiledShader &fragment) {
     const bool object_id = !test.object_ids.empty();
@@ -25498,6 +37168,8 @@ public:
 
 private:
   bool m_rasterization_supported = true;
+  bool m_denorm_preserve_float32 = false;
+  u32 m_denorm_independence = 0;
   u32   m_skipped_cases          = 0;
 
   RenderContext &Renderer() {
@@ -25520,6 +37192,18 @@ private:
     properties.pNext = &m_runtime_context.mesh_shader_properties;
     m_physical_device.getProperties2(&properties);
     m_runtime_context.physical_device_properties = properties.properties;
+    {
+      // As in vulkanWindow.cpp: 32-bit DenormFlushToZero with an independent 32-bit setting.
+      vk::PhysicalDeviceFloatControlsProperties float_controls{};
+      vk::PhysicalDeviceProperties2 float_properties{};
+      float_properties.pNext = &float_controls;
+      m_physical_device.getProperties2(&float_properties);
+      m_runtime_context.denorm_flush_float32 =
+          float_controls.shaderDenormFlushToZeroFloat32 != VK_FALSE &&
+          float_controls.denormBehaviorIndependence != vk::ShaderFloatControlsIndependence::eNone;
+      m_denorm_preserve_float32 = float_controls.shaderDenormPreserveFloat32 != VK_FALSE;
+      m_denorm_independence = static_cast<u32>(float_controls.denormBehaviorIndependence);
+    }
     m_runtime_context.physical_device_memory_properties = m_memory_properties;
     m_runtime_context.queue_family = m_queue_family;
     m_runtime_context.queue = m_queue;
@@ -25562,6 +37246,20 @@ private:
               static_cast<vk::Result>(vmaCreateAllocator(
                   &allocator_info, &m_runtime_context.allocator)),
               "vmaCreateAllocator");
+    // KYTY_IMAGE_RECLAIM in the environment: the emulator reads it in
+    // GraphicContext::CreateAllocator, which this harness does not call, so without the lines
+    // below no fixture but the reclaim ones would ever run with the worker. Same parsing (MiB,
+    // at most 16384; 0 or not a number is off). The reclaim fixtures stop it and set their own
+    // limits; Destroy() goes through DestroyAllocator, which stops the worker first.
+    if (const char *reclaim = std::getenv("KYTY_IMAGE_RECLAIM"); reclaim != nullptr) {
+      const uint64_t mib =
+          std::min<uint64_t>(std::strtoull(reclaim, nullptr, 10), 16384);
+      if (mib != 0) {
+        m_runtime_context.EnableImageReclaim(mib << 20u);
+        std::printf("image-reclaim: test harness on limit_bytes=%llu\n",
+                    static_cast<unsigned long long>(mib << 20u));
+      }
+    }
     m_renderer = std::make_unique<RenderContext>(m_runtime_context);
   }
 
@@ -26234,6 +37932,10 @@ private:
 void CompareWords(const TestCase &test, const char *stage,
                   const std::vector<u32> &expected,
                   const std::vector<u32> &actual) {
+  if (g_float_observe.active) {
+    g_float_observe.actual = actual;
+    return;
+  }
   if (actual == expected) {
     return;
   }
@@ -26410,7 +38112,9 @@ void RunCase(VulkanHarness *vulkan, const TestCase &test) {
   vulkan->DestroyBuffer(&gds_buffer);
   vulkan->DestroyBuffer(&buffer);
   CompareWords(test, "readback", test.expected, actual);
-  std::printf("[compute] %-32s ok\n", test.name);
+  if (!g_float_observe.active) {
+    std::printf("[compute] %-32s ok\n", test.name);
+  }
 }
 
 void RunGraphicsCase(VulkanHarness *vulkan, const GraphicsCase &test) {
@@ -34021,6 +45725,55 @@ TestCase VectorMed3F32NanUsesMin3Path(u32 wave) {
 
 // Relaxed float emits native min/max/med3 and drops the input denormal flush and the sin(-0)
 // fixup. Every input gives the same bits in both modes.
+// KYTY_RELAXED_FLOAT: denormal operands loaded at run time (nothing the host compiler can
+// fold) for the four operations whose operand the exact mode flushes, two operations whose
+// RESULT is denormal (the exact mode emits no flush for results), and sin(-0). There are no
+// expected words: --float-mode-observe-only compares the modes with each other on the device.
+TestCase FloatModeRuntimeDenormals() {
+  constexpr u32 operands[] = {0x00000001u, 0x007fffffu, 0x80000001u, 0x807fffffu, 0x00800000u};
+  TestCase test;
+  test.name = "FloatModeRuntimeDenormals";
+  test.compute_info.float_mode = 0xc0; // single precision: flush denormals in and out
+  test.has_compute_info = true;
+  auto &code = test.code;
+  const auto load = [&](u32 vgpr, u32 bits) {
+    AppendVMovU32(&code, 30, static_cast<u32>(test.initial.size()) * 4u);
+    AppendBufferLoadDword(&code, vgpr, 30);
+    test.initial.push_back(bits);
+  };
+  const auto store = [&](u32 vgpr) {
+    AppendStoreVgpr(&code, vgpr, static_cast<u32>(test.initial.size()));
+    test.initial.push_back(0u);
+  };
+  for (const u32 bits : operands) {
+    load(0, bits);
+    code.push_back(EncodeVop1(0x27, 1, Vgpr(0))); // log2
+    code.push_back(EncodeVop1(0x2a, 2, Vgpr(0))); // 1 / x
+    code.push_back(EncodeVop1(0x2e, 3, Vgpr(0))); // 1 / sqrt
+    code.push_back(EncodeVop1(0x33, 4, Vgpr(0))); // sqrt
+    for (u32 result = 1; result <= 4; ++result)
+      store(result);
+  }
+  // Denormal results: 2^-126 * 0.5, and the smallest denormal added to itself.
+  load(0, 0x00800000u);
+  load(1, 0x3f000000u);
+  code.push_back(EncodeVop2(0x08, 2, Vgpr(0), 1));
+  store(2);
+  load(0, 0x00000001u);
+  load(1, 0x00000001u);
+  code.push_back(EncodeVop2(0x03, 2, Vgpr(0), 1));
+  store(2);
+  // A denormal passed through untouched (a load and a store are not operations).
+  load(0, 0x00000123u);
+  store(0);
+  load(0, 0x80000000u);
+  code.push_back(EncodeVop1(0x35, 1, Vgpr(0))); // sin(-0)
+  store(1);
+  AppendEnd(&code);
+  test.expected.assign(test.initial.size(), 0u);
+  return test;
+}
+
 TestCase RelaxedFloatNativeOps() {
   constexpr u32 nan = 0x7fc00000u, one = 0x3f800000u, two = 0x40000000u, three = 0x40400000u;
   // a, b, c, then min(a, b), max(a, b), min3, max3 and med3.
@@ -51443,7 +63196,8 @@ std::vector<TestCase> MakeCases() {
   AddCase(VectorCompareInvertedMaskSelect);
   AddCase(BranchSelect);
   AddCase(SimpleLoop);
-  if (ShaderRecompiler::Spirv::LoopGuardLimit() == 100000) {
+  // The case's program hash is 0: a KYTY_LOOP_GUARD_HASH list without 0 leaves it unguarded.
+  if (ShaderRecompiler::Spirv::LoopGuardLimit() == 100000 && ShaderRecompiler::Spirv::LoopGuardProgram(0)) {
     AddCase(GuardedUnboundedLoop);
   }
   AddCase(SharedReturnKeepsSelectedValues);
@@ -51965,6 +63719,107 @@ void CheckTessellationWaveSizes(VulkanHarness &vulkan) {
   std::printf("[gpu]     %-32s ok\n", name);
 }
 
+// KYTY_LOOP_GUARD_HASH: the hash list a run sets for --loop-guard-hash-only, and the hash of an
+// unlisted program whose SPIR-V must equal a guard-off build's.
+constexpr const char *LoopGuardTestHashes = " 0xC0FFEE01;b37644325c6f10c6 ,";
+constexpr uint64_t LoopGuardListedHash = 0xc0ffee01ull;
+constexpr uint64_t LoopGuardUnlistedHash = 0x5eedull;
+
+uint64_t Fnv1a64(const std::vector<u32> &words) {
+  uint64_t hash = 0xcbf29ce484222325ull;
+  for (const auto word : words) {
+    for (u32 byte = 0; byte < 4; byte++) {
+      hash = (hash ^ ((word >> (byte * 8u)) & 0xffu)) * 0x100000001b3ull;
+    }
+  }
+  return hash;
+}
+
+// SimpleLoop compiled as the unlisted program, as the guard settings of this process emit it.
+uint64_t UnlistedLoopSpirvHash() {
+  auto test = SimpleLoop();
+  test.shader_hash = LoopGuardUnlistedHash;
+  return Fnv1a64(CompileCase(test).spirv);
+}
+
+// Without KYTY_LOOP_GUARD (the reference that --loop-guard-hash-only compares against).
+void PrintLoopGuardReference() {
+  Require("LoopGuardReference", "guard off", ShaderRecompiler::Spirv::LoopGuardLimit() == 0,
+          "KYTY_LOOP_GUARD must be unset for the reference");
+  std::printf("loop-guard-reference spirv=%016llx\n",
+              static_cast<unsigned long long>(UnlistedLoopSpirvHash()));
+}
+
+// main sets KYTY_LOOP_GUARD=100000 and KYTY_LOOP_GUARD_HASH=LoopGuardTestHashes first.
+void CheckLoopGuardHashFilter(VulkanHarness &vulkan, const char *self) {
+  constexpr const char *name = "LoopGuardHashFilter";
+  namespace Spirv = ShaderRecompiler::Spirv;
+  const auto parsed = Spirv::ParseLoopGuardFilter(" 0x10,zz;0XAbC 10 0x 12345678901234567 ,,");
+  Require(name, "parse", parsed.selective && parsed.hashes == std::vector<uint64_t>{0x10, 0xabc} &&
+                             parsed.rejected == 3,
+          "the list did not keep the hex tokens sorted and unique and count the rest");
+  Require(name, "parse unset", !Spirv::ParseLoopGuardFilter(nullptr).selective &&
+                                   !Spirv::ParseLoopGuardFilter(" ,; ").selective,
+          "an unset or blank list must keep every program guarded");
+  const auto junk = Spirv::ParseLoopGuardFilter("zz");
+  Require(name, "parse junk", junk.selective && junk.hashes.empty() && junk.rejected == 1,
+          "a list without a valid hash must guard nothing, not everything");
+  Require(name, "environment",
+          Spirv::LoopGuardLimit() == 100000 && Spirv::LoopGuardHashFilter().selective &&
+              Spirv::LoopGuardHashFilter().hashes ==
+                  std::vector<uint64_t>{LoopGuardListedHash, 0xb37644325c6f10c6ull},
+          "KYTY_LOOP_GUARD / KYTY_LOOP_GUARD_HASH were not read as set by main");
+  Require(name, "filter",
+          Spirv::LoopGuardProgram(LoopGuardListedHash) && Spirv::LoopGuardHashListed(LoopGuardListedHash) &&
+              !Spirv::LoopGuardProgram(LoopGuardUnlistedHash) &&
+              !Spirv::LoopGuardHashListed(LoopGuardUnlistedHash),
+          "only the listed hash may be guarded and skipped by the shader store");
+
+  // The listed program runs guarded: the unbounded loop exits at the limit.
+  auto guarded = GuardedUnboundedLoop();
+  guarded.shader_hash = LoopGuardListedHash;
+  RunCase(&vulkan, guarded);
+  // The unlisted program has no guard and no fault buffer.
+  auto unguarded = SimpleLoop();
+  unguarded.name = "UnlistedLoopUnguarded";
+  unguarded.shader_hash = LoopGuardUnlistedHash;
+  unguarded.forbidden_spirv = {"loop_guard_count"};
+  Require(name, "unlisted bindings",
+          CompileCase(unguarded).program.bindings.descriptor_counts[static_cast<size_t>(
+              ShaderRecompiler::IR::DescriptorBindingKind::FaultBuffer)] == 0,
+          "an unlisted program bound the fault buffer");
+  RunCase(&vulkan, unguarded);
+
+  // Byte-identical to the SPIR-V of a process without KYTY_LOOP_GUARD.
+  const auto filtered = UnlistedLoopSpirvHash();
+#if defined(_WIN32)
+  _putenv_s("KYTY_LOOP_GUARD", "");
+  _putenv_s("KYTY_LOOP_GUARD_HASH", "");
+  auto *child = _popen((std::string("\"\"") + self + "\" --loop-guard-reference-only\"").c_str(), "r");
+#else
+  unsetenv("KYTY_LOOP_GUARD");
+  unsetenv("KYTY_LOOP_GUARD_HASH");
+  auto *child = popen((std::string("'") + self + "' --loop-guard-reference-only").c_str(), "r");
+#endif
+  Require(name, "reference process", child != nullptr, "could not start the guard-off reference");
+  std::string output;
+  std::array<char, 256> line{};
+  while (std::fgets(line.data(), static_cast<int>(line.size()), child) != nullptr) {
+    output += line.data();
+  }
+#if defined(_WIN32)
+  const auto status = _pclose(child);
+#else
+  const auto status = pclose(child);
+#endif
+  char expected[64];
+  std::snprintf(expected, sizeof(expected), "loop-guard-reference spirv=%016llx",
+                static_cast<unsigned long long>(filtered));
+  Require(name, "unlisted SPIR-V", status == 0 && output.find(expected) != std::string::npos,
+          std::string("guard-off reference differs: want ") + expected + ", got " + output);
+  std::printf("[gpu]     %-32s ok (%s)\n", name, expected);
+}
+
 // Module ids come from the module inputs, not from the order of compilation.
 void CheckStableProgramIds(VulkanHarness &vulkan) {
   constexpr const char *name = "StableProgramIds";
@@ -52170,10 +64025,17 @@ void CheckShaderStore(VulkanHarness &vulkan) {
               LibKernel::Memory::KernelMapDirectMemory(&mapped, allocation_size, 0x3, 0x10,
                                                        direct_offset, 0x10000) == 0,
           "output allocation or mapping failed");
-  const auto store = std::filesystem::temp_directory_path() /
-                     fmt::format("kyty_shader_store_{}",
-                                 std::chrono::steady_clock::now().time_since_epoch().count()) /
-                     "TEST00000.shaders";
+  const auto store_name = std::filesystem::temp_directory_path() /
+                          fmt::format("kyty_shader_store_{}",
+                                      std::chrono::steady_clock::now().time_since_epoch().count()) /
+                          "TEST00000.shaders";
+  // KYTY_RELAXED_FLOAT: a relaxed float mode keeps its store in a file of its own.
+  const auto float_file = [&](u32 mode) {
+    return FloatModeFile(store_name, static_cast<uint8_t>(
+                                         mode == 3 && !vulkan.SupportsDenormFlushFloat32() ? 0u
+                                                                                           : mode));
+  };
+  const auto store = float_file(Config::ShaderFloatMode());
 
   struct Session {
     std::array<size_t, 2> prewarmed{}, pipelines{};
@@ -52184,7 +64046,7 @@ void CheckShaderStore(VulkanHarness &vulkan) {
   // Dispatches the compute program and creates the graphics pipeline.
   const auto run = [&] {
     std::memset(mapped, 0, allocation_size);
-    RenderContext context(vulkan.RuntimeContext(), store);
+    RenderContext context(vulkan.RuntimeContext(), store_name);
     auto &pipelines = context.GetPipelineCache();
     Session session{.prewarmed = PipelineCacheTestAccess::Pipelines(pipelines)};
     context.InitializeGpu(nullptr);
@@ -52267,11 +64129,66 @@ void CheckShaderStore(VulkanHarness &vulkan) {
   flip(0);
   Require(name, "stale store", run() == cold && std::filesystem::file_size(store) == size,
           "a store with another header was reused instead of started over");
+  // KYTY_RELAXED_FLOAT: a relaxed float mode has a store of its own beside the exact one
+  // ("<name>.f1.shaders"), so its first run compiles everything, its restart loads its own
+  // modules, and the exact store is neither read nor rewritten by it. The header holds the mode
+  // as well: a store of another mode under a mode's file name is started over, in both
+  // directions, so neither a relaxed run takes exact modules from a warm store nor the reverse.
+  // Mode 3 without the device's flush mode is the exact mode.
+  {
+    const auto &file_of = float_file;
+    const auto bytes_of = [](const std::filesystem::path &path) {
+      std::vector<uint8_t> result(std::filesystem::file_size(path));
+      Common::File(path, Common::File::Mode::Read)
+          .Read(result.data(), static_cast<u32>(result.size()));
+      return result;
+    };
+    const u32 base = Config::ShaderFloatMode();
+    u32 modes = 0;
+    std::vector<std::filesystem::path> seen{file_of(base)};
+    for (const u32 mode : {(base + 1) % 4, (base + 2) % 4, (base + 3) % 4}) {
+      if (std::ranges::find(seen, file_of(mode)) != seen.end()) {
+        continue; // Mode 3 without the device's flush mode is the exact mode.
+      }
+      seen.push_back(file_of(mode));
+      const auto base_store = bytes_of(file_of(base));
+      Config::SetShaderFloatModeForTest(static_cast<int>(mode));
+      Require(name, "float mode file", !std::filesystem::exists(file_of(mode)),
+              fmt::format("float mode {} has a store before its first run", mode));
+      Require(name, "float mode first run", run() == cold && std::filesystem::exists(file_of(mode)),
+              fmt::format("float mode {} loaded modules of mode {} or wrote no store", mode, base));
+      Require(name, "float mode restart", run() == warm,
+              fmt::format("float mode {} did not reuse its own store", mode));
+      Require(name, "float mode leaves the other store", bytes_of(file_of(base)) == base_store,
+              fmt::format("a run under float mode {} rewrote the store of mode {}", mode, base));
+      // The other mode's records under this mode's file name: the header refuses them.
+      std::filesystem::copy_file(file_of(base), file_of(mode),
+                                 std::filesystem::copy_options::overwrite_existing);
+      Require(name, "float mode header", run() == cold,
+              fmt::format("float mode {} reused a store written under mode {}", mode, base));
+      Require(name, "float mode restart after the header", run() == warm,
+              fmt::format("float mode {} did not reuse the store it started over", mode));
+      // And the reverse: this mode's records under the base mode's file name.
+      Config::SetShaderFloatModeForTest(-1);
+      std::filesystem::copy_file(file_of(mode), file_of(base),
+                                 std::filesystem::copy_options::overwrite_existing);
+      Require(name, "float mode header, reverse", run() == cold,
+              fmt::format("float mode {} reused a store written under mode {}", base, mode));
+      Require(name, "float mode restart, reverse",
+              run() == warm && std::filesystem::file_size(file_of(base)) == base_store.size(),
+              fmt::format("float mode {} did not reuse the store it started over", base));
+      modes++;
+    }
+    Config::SetShaderFloatModeForTest(-1);
+    Require(name, "float modes", modes >= 1, "no other float mode was exercised");
+    std::printf("[gpu]     ShaderStoreFloatModes            ok (%u other modes, base mode %u)\n",
+                modes, base);
+  }
   // Reflecting a layout decodes LS and HS, so a restart takes it from the store. Records land
   // while the cache lives; one still queued at its destruction lands before it is gone.
   const ShaderTessellationInputInfo layout{1, 2, 3, 4, 5, 6, 7, 8, 9};
   {
-    RenderContext context(vulkan.RuntimeContext(), store);
+    RenderContext context(vulkan.RuntimeContext(), store_name);
     auto &cache = context.GetPipelineCache();
     PipelineCacheTestAccess::StoreLayout(cache, 1, layout);
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
@@ -52283,7 +64200,7 @@ void CheckShaderStore(VulkanHarness &vulkan) {
     PipelineCacheTestAccess::StoreLayout(cache, 2, layout);
   }
   {
-    RenderContext context(vulkan.RuntimeContext(), store);
+    RenderContext context(vulkan.RuntimeContext(), store_name);
     const auto &layouts = PipelineCacheTestAccess::TessLayouts(context.GetPipelineCache());
     Require(name, "tessellation layout",
             layouts.contains(1) && std::memcmp(&layouts.at(1), &layout, sizeof(layout)) == 0,
@@ -56401,6 +68318,549 @@ void CheckPm4StencilInfoValueLane(RenderContext &renderer) {
   std::printf("[host]    %-32s ok\n", "Pm4StencilInfoValueLane");
 }
 
+// KYTY_CHAIN_CLASS (graphics/host_gpu/renderer/chainClass.h): the class tables against the
+// register handlers and the packet handlers, what a write moves, what forgets the remembered
+// values, and the two properties the switch rests on: writing the value a register already has
+// leaves the context as it is, and a write that changes what a consumer reads carries that
+// consumer's class.
+void CheckChainClassRegisters(RenderContext &renderer) {
+  constexpr const char *name = "ChainClassRegisters";
+  namespace CC = ChainClass;
+  using Common::DebugCounters::Counter;
+  using Common::DebugCounters::Get;
+  struct Restore {
+    uint64_t mask = Common::AbSwitch::Mask();
+    bool counters = Common::DebugCounters::Enabled();
+    CC::Mode mode = CC::SetModeForTest(CC::Mode::On);
+    ~Restore() {
+      Common::AbSwitch::g_mask.store(mask, std::memory_order_relaxed);
+      Common::DebugCounters::SetEnabled(counters);
+      (void)CC::SetModeForTest(mode);
+    }
+  } restore;
+  Common::DebugCounters::SetEnabled(true);
+  CommandProcessor processor(renderer, 0);
+  const auto hex = [](uint32_t value) {
+    char text[16];
+    std::snprintf(text, sizeof(text), "0x%03x", value);
+    return std::string(text);
+  };
+
+  struct Serials {
+    uint64_t global, targets, dynamic, pipeline;
+  };
+  const auto serials = [] {
+    return Serials{g_target_state_serial, CC::g_targets, CC::g_dynamic, CC::g_pipeline};
+  };
+  // The classes whose serial moved since `before`, and how far the global serial moved.
+  struct Moved {
+    uint8_t classes;
+    uint64_t global;
+    bool operator==(const Moved &) const = default;
+  };
+  const auto moved = [&](const Serials &before) {
+    const auto now = serials();
+    return Moved{static_cast<uint8_t>((now.targets != before.targets ? CC::TARGETS : 0) |
+                                      (now.dynamic != before.dynamic ? CC::DYNAMIC : 0) |
+                                      (now.pipeline != before.pipeline ? CC::PIPELINE : 0)),
+                 now.global - before.global};
+  };
+  const auto run = [&](std::span<const uint32_t> packet) {
+    Pm4Execution execution;
+    return processor.Process(execution, packet) == Pm4ProcessResult::Complete;
+  };
+  const auto write_direct = [&](uint32_t offset, uint32_t value) {
+    const std::array<uint32_t, 3> packet{
+        KYTY_PM4(3, Pm4::IT_SET_CONTEXT_REG, Pm4::R_ZERO), offset, value};
+    return run(packet);
+  };
+  const auto indirect_packet = [](uint32_t opcode, const std::array<uint32_t, 2> &pair) {
+    const auto address = reinterpret_cast<uint64_t>(pair.data());
+    return std::array<uint32_t, 5>{KYTY_PM4(5, opcode, Pm4::R_ZERO),
+                                   static_cast<uint32_t>(address),
+                                   static_cast<uint32_t>(address >> 32u), 0x80000000u, 1u};
+  };
+  const auto write_indirect = [&](uint32_t offset, uint32_t value) {
+    const std::array<uint32_t, 2> pair{offset, value};
+    return run(indirect_packet(Pm4::IT_SET_CONTEXT_REG_INDIRECT, pair));
+  };
+  // Three handlers reject some values; those are bent to an accepted one.
+  const auto accepted = [](uint32_t offset, uint32_t value) {
+    if (offset >= Pm4::CB_COLOR0_DCC_CONTROL && offset <= Pm4::CB_COLOR7_DCC_CONTROL &&
+        (offset - Pm4::CB_COLOR0_DCC_CONTROL) % 15u == 0) {
+      value &= ~(1u << Pm4::CB_COLOR0_DCC_CONTROL_INDEPENDENT_128B_BLOCKS_SHIFT);
+    } else if (offset >= Pm4::CB_COLOR0_ATTRIB3 && offset <= Pm4::CB_COLOR7_ATTRIB3) {
+      const auto cmask = (value >> Pm4::CB_COLOR0_ATTRIB3_CMASK_PIPE_ALIGNED_SHIFT) & 1u;
+      value = (value & ~(1u << Pm4::CB_COLOR0_ATTRIB3_DCC_PIPE_ALIGNED_SHIFT)) |
+              (cmask << Pm4::CB_COLOR0_ATTRIB3_DCC_PIPE_ALIGNED_SHIFT);
+    } else if (offset == Pm4::DB_SHADING_RATE_ENCODING) {
+      const auto shift = Pm4::DB_SHADING_RATE_ENCODING_SHADING_RATE_ENCODING_SHIFT;
+      if (((value >> shift) & 3u) == 3u) {
+        value &= ~(1u << shift);
+      }
+    }
+    return value;
+  };
+
+  // 1. Every register with a handler has a class; every other offset moves all three serials.
+  std::vector<uint32_t> handled;
+  std::array<uint32_t, 8> per_class{};
+  for (uint32_t offset = 0; offset < Pm4::CX_NUM; offset++) {
+    const bool has_handler = g_hw_ctx_indirect_func[offset] != nullptr;
+    const auto cls = CC::g_cx_class[offset];
+    Require(name, "context register classes",
+            cls <= CC::ALL && has_handler == (cls != CC::ALL),
+            "context register " + hex(offset) +
+                (has_handler ? " has a handler and no class"
+                             : " has a class and no handler"));
+    if (has_handler) {
+      handled.push_back(offset);
+      per_class[cls]++;
+    }
+  }
+  uint32_t uconfig_handled = 0;
+  for (uint32_t offset = 0; offset < Pm4::UC_NUM; offset++) {
+    const bool has_handler = g_hw_uc_indirect_func[offset] != nullptr;
+    const auto cls = CC::g_uc_class[offset];
+    uconfig_handled += has_handler ? 1u : 0u;
+    Require(name, "UCONFIG register classes",
+            has_handler == (cls != CC::ALL) &&
+                (cls == CC::ALL || cls == 0 ||
+                 (offset == Pm4::VGT_PRIMITIVE_TYPE && cls == (CC::DYNAMIC | CC::PIPELINE))),
+            "UCONFIG register " + hex(offset) + " has a handler without a class, a class " +
+                "without a handler, or a class with no remembered value");
+  }
+  // The packets that leave the serials to their handlers or move nothing: the nine the global
+  // serial exempts, the register writes, the NOP, SET_BASE and PFP_SYNC_ME. A new entry here
+  // needs the proof that its handler touches nothing a kept draw result depends on.
+  for (uint32_t opcode = 0; opcode < 256; opcode++) {
+    const bool quiet = g_target_state_exempt[opcode] || opcode == Pm4::IT_SET_CONTEXT_REG ||
+                       opcode == Pm4::IT_SET_CONTEXT_REG_INDIRECT ||
+                       opcode == Pm4::IT_SET_UCONFIG_REG ||
+                       opcode == Pm4::IT_SET_UCONFIG_REG_INDEX ||
+                       opcode == Pm4::IT_SET_UCONFIG_REG_INDIRECT || opcode == Pm4::IT_NOP ||
+                       opcode == Pm4::IT_SET_BASE || opcode == Pm4::IT_PFP_SYNC_ME;
+    Require(name, "packet classes", CC::g_packet_all[opcode] == !quiet,
+            "opcode " + hex(opcode) + " moves the class serials differently from its rule");
+  }
+
+  // 2. Through both packets: the first write of a value moves exactly the register's class,
+  // the same value again moves nothing, another value moves exactly the class again. The global
+  // serial counts every packet, as without the switch.
+  const auto counters = [] {
+    return std::array<uint64_t, 6>{
+        Get(Counter::ChainClassBumpTargets), Get(Counter::ChainClassBumpDynamic),
+        Get(Counter::ChainClassBumpPipeline), Get(Counter::ChainClassBumpAll),
+        Get(Counter::ChainClassEqualWrites), Get(Counter::ChainClassNoneWrites)};
+  };
+  const auto counters_before = counters();
+  std::array<uint64_t, 6> counters_expected{};
+  for (const auto offset : handled) {
+    const auto cls = CC::g_cx_class[offset];
+    const auto first = accepted(offset, 0x00000000u);
+    const auto second = accepted(offset, 0x00800000u);
+    processor.Reset();
+    counters_expected[3]++; // Reset moves all three.
+    struct Write {
+      bool indirect;
+      uint32_t value;
+      bool changes;
+    };
+    for (const auto write : {Write{false, first, true}, Write{true, first, false},
+                             Write{true, second, true}, Write{false, second, false},
+                             Write{false, first, true}}) {
+      const auto before = serials();
+      const bool complete = write.indirect ? write_indirect(offset, write.value)
+                                           : write_direct(offset, write.value);
+      const auto expected = Moved{write.changes ? cls : uint8_t{0}, 1};
+      Require(name, write.changes ? "a changed value moves its class" : "an equal value moves nothing",
+              complete && moved(before) == expected,
+              "context register " + hex(offset) + " (class " + std::to_string(cls) + ") moved " +
+                  std::to_string(moved(before).classes) + " through " +
+                  (write.indirect ? "SET_CONTEXT_REG_INDIRECT" : "SET_CONTEXT_REG"));
+      if (cls == 0) {
+        counters_expected[5]++;
+      } else if (!write.changes) {
+        counters_expected[4]++;
+      } else {
+        counters_expected[0] += (cls & CC::TARGETS) != 0;
+        counters_expected[1] += (cls & CC::DYNAMIC) != 0;
+        counters_expected[2] += (cls & CC::PIPELINE) != 0;
+      }
+    }
+  }
+  {
+    const auto now = counters();
+    for (size_t i = 0; i < now.size(); i++) {
+      Require(name, "counters", now[i] - counters_before[i] == counters_expected[i],
+              "counter " + std::to_string(i) + " counted " +
+                  std::to_string(now[i] - counters_before[i]) + ", expected " +
+                  std::to_string(counters_expected[i]));
+    }
+  }
+  // Several values in one packet: each register is its own write.
+  {
+    processor.Reset();
+    const std::array<uint32_t, 6> packet{KYTY_PM4(6, Pm4::IT_SET_CONTEXT_REG, Pm4::R_ZERO),
+                                         Pm4::CB_BLEND_RED, 0x3f800000u, 0x3f000000u,
+                                         0x3e800000u, 0x3e000000u};
+    auto before = serials();
+    const auto dynamic_before = CC::g_dynamic;
+    Require(name, "four registers in one packet",
+            run(packet) && moved(before) == Moved{CC::DYNAMIC, 1} &&
+                CC::g_dynamic == dynamic_before + 4,
+            "the blend color registers did not each move the dynamic-state serial");
+    before = serials();
+    Require(name, "four equal registers in one packet",
+            run(packet) && moved(before) == Moved{0, 1},
+            "equal blend color values moved a serial");
+  }
+
+  // 3. What changes the registers behind the handlers moves all three serials and forgets the
+  // remembered values: the same value moves its class again.
+  {
+    constexpr uint32_t offset = Pm4::PA_SC_GENERIC_SCISSOR_BR;
+    constexpr uint32_t value = 16u | (32u << 16u);
+    processor.Reset();
+    Require(name, "scissor write", write_direct(offset, value), "the packet did not complete");
+    const auto forgets = [&](const char *stage, auto &&operation) {
+      auto before = serials();
+      Require(name, stage, write_direct(offset, value) && moved(before) == Moved{0, 1},
+              "an equal scissor value moved a serial before the operation");
+      before = serials();
+      const auto global = operation();
+      Require(name, stage, moved(before) == Moved{CC::ALL, global},
+              "the operation did not move all three serials, or moved the global serial "
+              "differently from before the switch");
+      before = serials();
+      Require(name, stage,
+              write_direct(offset, value) && moved(before) == Moved{CC::DYNAMIC, 1},
+              "the value written before the operation was still remembered");
+    };
+    forgets("context push", [&] {
+      processor.ApplyContextStateOperation(ContextStateOperation::Push);
+      return 0u;
+    });
+    forgets("context pop", [&] {
+      processor.ApplyContextStateOperation(ContextStateOperation::Pop);
+      return 0u;
+    });
+    forgets("context push and clear", [&] {
+      processor.ApplyContextStateOperation(ContextStateOperation::PushClear);
+      return 0u;
+    });
+    forgets("context pop after clear", [&] {
+      processor.ApplyContextStateOperation(ContextStateOperation::Pop);
+      return 0u;
+    });
+    forgets("CLEAR_STATE", [&] {
+      const std::array<uint32_t, 2> packet{0xc0001200u, 0u};
+      Require(name, "CLEAR_STATE", run(packet), "the packet did not complete");
+      return 1u;
+    });
+    forgets("queue reset", [&] {
+      processor.ResetQueue(Pm4::ResetQueueOp::CxState);
+      return 0u;
+    });
+    forgets("processor reset", [&] {
+      processor.Reset();
+      return 1u;
+    });
+  }
+
+  // 4. Packets that write no register: the plain NOP, the markers, SET_BASE and PFP_SYNC_ME move
+  // the global serial only; a draw-state packet moves nothing.
+  {
+    struct Quiet {
+      const char *stage;
+      std::vector<uint32_t> packet;
+      uint64_t global;
+    };
+    const std::array quiet{
+        Quiet{"NOP", {KYTY_PM4(3, Pm4::IT_NOP, Pm4::R_ZERO), 0u, 0u}, 1},
+        Quiet{"push marker", {KYTY_PM4(3, Pm4::IT_NOP, Pm4::R_PUSH_MARKER), 0x00636261u, 0u}, 1},
+        Quiet{"pop marker", {KYTY_PM4(2, Pm4::IT_NOP, Pm4::R_POP_MARKER), 0u}, 1},
+        Quiet{"SET_BASE", {KYTY_PM4(4, Pm4::IT_SET_BASE, Pm4::R_ZERO), 1u, 0x1000u, 0u}, 1},
+        Quiet{"PFP_SYNC_ME", {0xc0004200u, 0u}, 1},
+        Quiet{"NUM_INSTANCES", {0xc0002f00u, 1u}, 0},
+    };
+    for (const auto &test : quiet) {
+      const auto before = serials();
+      Require(name, test.stage, run(test.packet) && moved(before) == Moved{0, test.global},
+              "a packet that writes no register moved a class serial, or moved the global "
+              "serial differently from before the switch");
+    }
+  }
+
+  // 5. UCONFIG: the primitive type moves the dynamic-state and pipeline serials when it changes;
+  // registers read by every draw move nothing.
+  {
+    const auto write_uconfig = [&](uint32_t offset, uint32_t value, bool indirect) {
+      if (indirect) {
+        const std::array<uint32_t, 2> pair{offset, value};
+        return run(indirect_packet(Pm4::IT_SET_UCONFIG_REG_INDIRECT, pair));
+      }
+      const std::array<uint32_t, 3> packet{
+          KYTY_PM4(3, Pm4::IT_SET_UCONFIG_REG, Pm4::R_ZERO), offset, value};
+      return run(packet);
+    };
+    processor.Reset();
+    struct Write {
+      uint32_t offset, value;
+      bool indirect;
+      uint8_t classes;
+    };
+    constexpr uint8_t both = CC::DYNAMIC | CC::PIPELINE;
+    for (const auto write :
+         {Write{Pm4::VGT_PRIMITIVE_TYPE, 4, false, both}, Write{Pm4::VGT_PRIMITIVE_TYPE, 4, true, 0},
+          Write{Pm4::VGT_PRIMITIVE_TYPE, 7, true, both}, Write{Pm4::VGT_PRIMITIVE_TYPE, 7, false, 0},
+          Write{Pm4::GE_CNTL, 0x00010203u, false, 0}, Write{Pm4::GE_CNTL, 0x00030201u, true, 0},
+          Write{Pm4::VGT_OBJECT_ID, 9, false, 0}, Write{Pm4::VGT_PRIMITIVE_TYPE, 7, true, 0},
+          Write{Pm4::VGT_PRIMITIVE_TYPE, 4, false, both}}) {
+      const auto before = serials();
+      Require(name, "UCONFIG writes",
+              write_uconfig(write.offset, write.value, write.indirect) &&
+                  moved(before) == Moved{write.classes, 1},
+              "UCONFIG register " + hex(write.offset) + " moved " +
+                  std::to_string(moved(before).classes) + ", expected " +
+                  std::to_string(write.classes));
+    }
+  }
+
+  // 6. Without the switch nothing is tracked; =ab tracks always and decides by AbSwitch bit 39.
+  {
+    const auto follow_bit = Common::AbSwitch::Bit(Common::AbSwitch::RECORD_BINDINGS_PAYLOAD);
+    const auto set_bit = [&](bool on) {
+      Common::AbSwitch::g_mask.store((restore.mask & ~follow_bit) | (on ? follow_bit : uint64_t{0}),
+                                     std::memory_order_relaxed);
+    };
+    const CC::Stamp stamp{.global = 10, .cls = 20};
+    // {global now, class now} -> {holds, by the class rule only}
+    const auto holds = [&](uint64_t global_now, uint64_t class_now) {
+      bool by_class = false;
+      const bool result = CC::Holds(stamp, global_now, class_now, &by_class);
+      return std::pair{result, by_class};
+    };
+    const auto by_global = [&] {
+      return holds(10, 99) == std::pair{true, false} && holds(11, 20) == std::pair{false, false};
+    };
+    const auto by_class = [&] {
+      return holds(11, 20) == std::pair{true, true} && holds(10, 20) == std::pair{true, false} &&
+             holds(10, 21) == std::pair{false, false};
+    };
+    (void)CC::SetModeForTest(CC::Mode::Off);
+    processor.Reset();
+    const auto before = serials();
+    const auto counted = counters();
+    Require(name, "off",
+            !CC::Tracking() && !CC::Active() && !CC::Verifying() && by_global() &&
+                write_direct(Pm4::PA_SC_GENERIC_SCISSOR_BR, 5) &&
+                write_indirect(Pm4::CB_BLEND0_CONTROL, 7) && moved(before) == Moved{0, 2} &&
+                counters() == counted,
+            "the class serials, the counters or the rule moved with the switch off");
+    (void)CC::SetModeForTest(CC::Mode::Ab);
+    processor.NoteChainRegistersReplaced(CC::AllReason::Reset);
+    set_bit(false);
+    auto ab_before = serials();
+    Require(name, "ab, bit clear",
+            CC::Tracking() && !CC::Active() && by_global() &&
+                write_direct(Pm4::PA_SC_GENERIC_SCISSOR_BR, 6) &&
+                moved(ab_before) == Moved{CC::DYNAMIC, 1},
+            "=ab did not track the registers, or decided by class with bit 39 clear");
+    set_bit(true);
+    Require(name, "ab, bit set", CC::Tracking() && CC::Active() && by_class(),
+            "=ab did not decide by class with bit 39 set");
+    set_bit(false);
+    (void)CC::SetModeForTest(CC::Mode::Verify);
+    Require(name, "verify", CC::Tracking() && CC::Active() && CC::Verifying() && by_class(),
+            "=verify does not decide by class");
+    // =value: one class. A changed value moves all three serials, whatever the register's class
+    // (also none); an equal value moves nothing; a UCONFIG register without a remembered value
+    // moves all three on every write.
+    (void)CC::SetModeForTest(CC::Mode::Value);
+    processor.NoteChainRegistersReplaced(CC::AllReason::Reset);
+    Require(name, "value", CC::Tracking() && CC::Active() && !CC::Verifying() && by_class(),
+            "=value does not decide by class serial");
+    struct ValueWrite {
+      uint32_t offset, value;
+      uint8_t classes;
+    };
+    for (const auto write :
+         {ValueWrite{Pm4::CB_BLEND0_CONTROL, 1, CC::ALL}, ValueWrite{Pm4::CB_BLEND0_CONTROL, 1, 0},
+          ValueWrite{Pm4::PA_CL_UCP_0_X, 2, CC::ALL}, ValueWrite{Pm4::PA_CL_UCP_0_X, 2, 0},
+          ValueWrite{Pm4::PA_SC_GENERIC_SCISSOR_BR, 3, CC::ALL},
+          ValueWrite{Pm4::CB_BLEND0_CONTROL, 1, 0}, ValueWrite{Pm4::CB_BLEND0_CONTROL, 0, CC::ALL}}) {
+      const auto value_before = serials();
+      Require(name, "value",
+              write_direct(write.offset, write.value) &&
+                  moved(value_before) == Moved{write.classes, 1},
+              "context register " + hex(write.offset) + " moved " +
+                  std::to_string(moved(value_before).classes) + " with =value, expected " +
+                  std::to_string(write.classes));
+    }
+    {
+      const std::array<uint32_t, 3> ge_cntl{KYTY_PM4(3, Pm4::IT_SET_UCONFIG_REG, Pm4::R_ZERO),
+                                            Pm4::GE_CNTL, 0x00010203u};
+      const std::array<uint32_t, 3> primitive{KYTY_PM4(3, Pm4::IT_SET_UCONFIG_REG, Pm4::R_ZERO),
+                                              Pm4::VGT_PRIMITIVE_TYPE, 4u};
+      auto value_before = serials();
+      Require(name, "value, UCONFIG",
+              run(ge_cntl) && moved(value_before) == Moved{CC::ALL, 1},
+              "a UCONFIG register without a remembered value did not move all three serials");
+      value_before = serials();
+      Require(name, "value, UCONFIG",
+              run(ge_cntl) && run(primitive) && run(primitive) &&
+                  CC::g_targets == value_before.targets + 2 &&
+                  CC::g_dynamic == value_before.dynamic + 2 &&
+                  CC::g_pipeline == value_before.pipeline + 2,
+              "GE_CNTL and the first of two equal primitive types must each move all three "
+              "serials once");
+    }
+    (void)CC::SetModeForTest(CC::Mode::On);
+    processor.NoteChainRegistersReplaced(CC::AllReason::Reset);
+    Require(name, "on", CC::Tracking() && CC::Active() && !CC::Verifying() && by_class(),
+            "=1 does not decide by class");
+    Require(name, "tables after value",
+            CC::g_cx_class[Pm4::CB_BLEND0_CONTROL] == CC::PIPELINE &&
+                CC::g_cx_class[Pm4::PA_CL_UCP_0_X] == 0 && CC::g_uc_class[Pm4::GE_CNTL] == 0 &&
+                CC::g_uc_class[Pm4::VGT_PRIMITIVE_TYPE] == (CC::DYNAMIC | CC::PIPELINE),
+            "leaving =value did not restore the class tables");
+    Require(name, "mode names",
+            CC::ParseMode(nullptr) == CC::Mode::Off && CC::ParseMode("0") == CC::Mode::Off &&
+                CC::ParseMode("") == CC::Mode::Off && CC::ParseMode("2") == CC::Mode::Off &&
+                CC::ParseMode("1") == CC::Mode::On && CC::ParseMode("ab") == CC::Mode::Ab &&
+                CC::ParseMode("verify") == CC::Mode::Verify &&
+                CC::ParseMode("value") == CC::Mode::Value,
+            "KYTY_CHAIN_CLASS values are read differently from their documentation");
+    // A pending HTile clear moves the targets' serial alone (TextureCache::ClearMeta calls this).
+    const auto meta_before = serials();
+    CC::NoteMetaClear();
+    Require(name, "pending HTile clear", moved(meta_before) == Moved{CC::TARGETS, 0},
+            "a pending HTile clear did not move exactly the targets' serial");
+  }
+
+  // 7. The handlers, called as the packets call them. For every pair of registers X and Y:
+  // after X=a and Y=b, writing a to X again leaves every register as it was. So a value-equal
+  // write changes nothing, whatever was written in between. Five values; the float registers get
+  // no NaN, which never compares equal to itself.
+  constexpr std::array<uint32_t, 5> values{0x00000000u, 0xff7fffffu, 0x00800000u, 0x55555555u,
+                                           0xaaaaaaaau};
+  auto &context = processor.GetCtx();
+  uint64_t pairs = 0;
+  for (size_t x = 0; x < handled.size(); x++) {
+    for (size_t y = 0; y < handled.size(); y++) {
+      if (x == y) {
+        continue;
+      }
+      for (uint32_t pick = 0; pick < 2; pick++) {
+        const auto a = accepted(handled[x], values[(x + y + pick) % values.size()]);
+        const auto b = accepted(handled[y], values[(x + 2 * y + 1 + 3 * pick) % values.size()]);
+        context.Reset();
+        g_hw_ctx_indirect_func[handled[x]](processor, handled[x], a);
+        g_hw_ctx_indirect_func[handled[y]](processor, handled[y], b);
+        const HW::Context snapshot = context;
+        g_hw_ctx_indirect_func[handled[x]](processor, handled[x], a);
+        if (!context.SameRegisters(snapshot)) {
+          Fail(name, "an equal value changes nothing",
+               "context register " + hex(handled[x]) + " = " + hex(a) + ", then " +
+                   hex(handled[y]) + " = " + hex(b) + ": writing the first value again changed "
+                   "the context");
+        }
+        pairs++;
+      }
+    }
+  }
+
+  // 8. The class table against what the three consumers read, stated a second time as getters
+  // (the table of RESULT.md 1.2). A write that changes a consumer's view must carry that
+  // consumer's class, or the targets' class, which forces the other two. Every ordered pair of
+  // the five values per register.
+  const auto same_targets = [](const HW::Context &a, const HW::Context &b) {
+    for (uint32_t slot = 0; slot < 8; slot++) {
+      if (!(a.GetRenderTarget(slot) == b.GetRenderTarget(slot))) {
+        return false;
+      }
+    }
+    return a.GetRenderTargetMask() == b.GetRenderTargetMask() &&
+           a.GetDepthRenderTarget() == b.GetDepthRenderTarget() &&
+           a.GetRenderControl() == b.GetRenderControl() &&
+           a.GetDepthControl() == b.GetDepthControl() &&
+           a.GetStencilControl() == b.GetStencilControl() &&
+           a.GetStencilMask() == b.GetStencilMask() &&
+           a.GetDepthClearValue() == b.GetDepthClearValue() &&
+           a.GetStencilClearValue() == b.GetStencilClearValue() &&
+           a.GetAaConfig() == b.GetAaConfig();
+  };
+  const auto same_dynamic = [](const HW::Context &a, const HW::Context &b) {
+    return a.GetScreenViewport() == b.GetScreenViewport() &&
+           a.GetClipControl() == b.GetClipControl() &&
+           a.GetScanModeControl() == b.GetScanModeControl() &&
+           a.GetLineWidth() == b.GetLineWidth() && a.GetBlendColor() == b.GetBlendColor() &&
+           a.GetDepthBoundsMin() == b.GetDepthBoundsMin() &&
+           a.GetDepthBoundsMax() == b.GetDepthBoundsMax() &&
+           a.GetModeControl() == b.GetModeControl() && a.GetPolyOffset() == b.GetPolyOffset();
+  };
+  const auto same_pipeline = [](const HW::Context &a, const HW::Context &b) {
+    for (uint32_t slot = 0; slot < 8; slot++) {
+      if (!(a.GetBlendControl(slot) == b.GetBlendControl(slot)) ||
+          a.GetRenderTarget(slot).info.blend_bypass != b.GetRenderTarget(slot).info.blend_bypass) {
+        return false;
+      }
+    }
+    return a.GetModeControl() == b.GetModeControl() &&
+           a.GetRenderTargetMask() == b.GetRenderTargetMask() &&
+           a.GetAaConfig() == b.GetAaConfig() && a.GetClipControl() == b.GetClipControl() &&
+           a.GetShaderRegisters().AlphaToMask() == b.GetShaderRegisters().AlphaToMask();
+  };
+  // DB_ALPHA_TO_MASK and DB_SHADER_CONTROL show only together; both start enabled here.
+  const auto alpha_to_mask_ready = [&](uint32_t offset) {
+    if (offset != Pm4::DB_ALPHA_TO_MASK) {
+      context.SetAlphaToMaskEnable(true);
+    }
+  };
+  std::array<uint32_t, 3> seen{};
+  uint32_t silent_classified = 0;
+  for (const auto offset : handled) {
+    const auto cls = CC::g_cx_class[offset];
+    uint8_t changed = 0;
+    for (const auto from : values) {
+      for (const auto to : values) {
+        if (from == to) {
+          continue;
+        }
+        context.Reset();
+        alpha_to_mask_ready(offset);
+        g_hw_ctx_indirect_func[offset](processor, offset, accepted(offset, from));
+        const HW::Context before = context;
+        g_hw_ctx_indirect_func[offset](processor, offset, accepted(offset, to));
+        changed |= same_targets(before, context) ? 0 : CC::TARGETS;
+        changed |= same_dynamic(before, context) ? 0 : CC::DYNAMIC;
+        changed |= same_pipeline(before, context) ? 0 : CC::PIPELINE;
+      }
+    }
+    const bool covered = (changed & CC::TARGETS) == 0 || (cls & CC::TARGETS) != 0;
+    const uint8_t others = changed & (CC::DYNAMIC | CC::PIPELINE);
+    Require(name, "classes cover what the consumers read",
+            covered && ((cls & CC::TARGETS) != 0 || (others & ~cls) == 0),
+            "context register " + hex(offset) + " changes consumers " + std::to_string(changed) +
+                " and has class " + std::to_string(cls));
+    for (uint32_t bit = 0; bit < 3; bit++) {
+      seen[bit] += (changed >> bit) & 1u;
+    }
+    silent_classified += cls != 0 && changed == 0 ? 1u : 0u;
+  }
+  processor.Reset();
+
+  std::printf("[host]    %-32s ok (%zu context registers: none %u, T %u, D %u, P %u, T+P %u, "
+              "D+P %u; %u UCONFIG; %llu pairs; views changed by T %u, D %u, P %u registers; %u "
+              "classified registers changed no view)\n",
+              name, handled.size(), per_class[0], per_class[CC::TARGETS], per_class[CC::DYNAMIC],
+              per_class[CC::PIPELINE], per_class[CC::TARGETS | CC::PIPELINE],
+              per_class[CC::DYNAMIC | CC::PIPELINE], uconfig_handled,
+              static_cast<unsigned long long>(pairs), seen[0], seen[1], seen[2],
+              silent_classified);
+}
+
 void CheckPm4NativeTargetGeometryRegisters(RenderContext &renderer) {
   CommandProcessor packet(renderer, 0);
   CommandProcessor indirect(renderer, 0);
@@ -58441,6 +70901,1007 @@ void CheckPm4Flip() {
   std::printf("[host]    %-32s ok\n", name);
 }
 
+// KYTY_VBLANK_FINE, KYTY_VBLANK_FLIP0 and KYTY_FLIP_ON_READY on the real present thread and flip
+// queue: flips the guest submits with flip rate 1, then 0, then 1 again, then 1 with frames that
+// need a little more than two vblank periods (the main menu's case), and what the title sees of
+// them: the vblank count (VideoOutGetVblankStatus), the flip count and the flip events. The case
+// reads the environment as the present thread does and requires what follows from it; with
+// nothing set it requires the base's behaviour.
+void CheckVblankFlip0() {
+  namespace EventQueue = LibKernel::EventQueue;
+  namespace DC = Common::DebugCounters;
+  namespace VG = Common::VblankGrid;
+  using Clock = std::chrono::steady_clock;
+  using Ms = std::chrono::duration<double, std::milli>;
+  constexpr const char *name = "VblankFlip0";
+  Config::Load({.vblank_frequency = 120, .printf_direction = Config::LogDirection::Silent});
+  // 120, or what KYTY_VBLANK_ALT makes of it for the whole case (its bit is not changed here).
+  const uint32_t vblank_hz = Config::GetVblankFrequency();
+  const double period_ms = 1000.0 / vblank_hz;
+  Require(name, "video", SDL_InitSubSystem(SDL_INIT_VIDEO), "SDL video init failed");
+  const auto flip0 = VG::ParseFlip0(std::getenv("KYTY_VBLANK_FLIP0"));
+  const auto ready_mode = VG::ParseOnReady(std::getenv("KYTY_FLIP_ON_READY"));
+  const bool flip0_on = flip0.hz != 0 && !flip0.bad &&
+                        (!flip0.ab || Common::AbSwitch::Enabled(VG::FLIP0_AB_BIT));
+  const bool ready_on =
+      ready_mode == VG::OnReady::On ||
+      (ready_mode == VG::OnReady::Ab && Common::AbSwitch::Enabled(VG::ON_READY_AB_BIT));
+  // KYTY_VBLANK_FINE divides at every flip rate; where it does not, KYTY_VBLANK_FLIP0 may at
+  // flip rate 0.
+  const auto fine_switch = VG::ParseFine(std::getenv("KYTY_VBLANK_FINE"));
+  const uint32_t fine_divisor =
+      fine_switch.hz != 0 && !fine_switch.bad &&
+              (!fine_switch.ab || Common::AbSwitch::Enabled(VG::FLIP0_AB_BIT))
+          ? VG::Divisor(fine_switch.hz, vblank_hz)
+          : 1;
+  const bool fine_rule = fine_divisor > 1;
+  const uint32_t divisor =
+      fine_rule ? fine_divisor : flip0_on ? VG::Divisor(flip0.hz, vblank_hz) : 1;
+  const bool events = !fine_rule && flip0_on && flip0.events && divisor > 1;
+  const bool fine = divisor > 1 && !events;
+  DC::SetEnabled(true);
+  WindowContext window;
+  window.graphic_ctx.screen_width = 64;
+  window.graphic_ctx.screen_height = 64;
+  window.window = SDL_CreateWindow(name, 64, 64, SDL_WINDOW_VULKAN | SDL_WINDOW_HIDDEN);
+  Require(name, "window", window.window != nullptr, "hidden Vulkan window failed");
+  window.CreateVulkan();
+  auto &video_out = VideoOut::VideoOutInit(64, 64, *window.presenter);
+  auto &renderer = *window.render_context;
+  renderer.InitializeGpu(&video_out);
+  auto &gpu = renderer.GetGpu();
+  const int handle = VideoOut::VideoOutOpen(255, 0, 0, nullptr);
+  EventQueue::KernelEqueue flips = EventQueue::KERNEL_EQUEUE_INVALID;
+  Require(name, "video out",
+          handle > 0 && EventQueue::KernelCreateEqueue(&flips, "flips") == 0 &&
+              VideoOut::VideoOutAddFlipEvent(flips, handle, nullptr) == 0,
+          "video-out or flip event registration failed");
+
+  struct Totals {
+    uint64_t vblanks, flips, fine_ticks, fine_flips, wakes, ready_flips;
+    Clock::time_point at;
+    uint64_t flip_us = 0;  // The flip status' process time: when the last flip was presented.
+  };
+  // The two statuses as the title reads them: their first field is the count.
+  const auto totals = [&] {
+    alignas(8) uint64_t vblank[8]{};
+    alignas(8) uint64_t flip[16]{};
+    Require(name, "status",
+            VideoOut::VideoOutGetVblankStatus(
+                handle, reinterpret_cast<VideoOut::VideoOutVblankStatus *>(vblank)) == 0 &&
+                VideoOut::VideoOutGetFlipStatus(
+                    handle, reinterpret_cast<VideoOut::VideoOutFlipStatus *>(flip)) == 0,
+            "the vblank or flip status could not be read");
+    return Totals{vblank[0],
+                  flip[0],
+                  DC::Get(DC::Counter::VblankFineTicks),
+                  DC::Get(DC::Counter::VblankFineFlips),
+                  DC::Get(DC::Counter::FlipReadyWakes),
+                  DC::Get(DC::Counter::FlipReadyFlips),
+                  Clock::now(),
+                  flip[1]};
+  };
+  struct Phase {
+    Totals delta;
+    double ms = 0;               // The phase's length.
+    double min_interval_ms = 0;  // Between two consecutive flip events, as this thread got them.
+    double min_status_ms = 0;    // The same from the flip status' process time (the present's time).
+    double median_status_ms = 0; // The middle one of those.
+    double vblank_hz = 0;        // Vblanks counted over the length.
+  };
+  // One phase: the rate is set, a few ticks pass so that the present thread has seen it, then
+  // `count` flips are submitted one at a time, each `pause(i)` after the flip event of the last.
+  const auto run = [&](int rate, int count, std::chrono::milliseconds span, auto pause) {
+    Require(name, "flip rate", VideoOut::VideoOutSetFlipRate(handle, rate) == 0,
+            "the flip rate was refused");
+    std::this_thread::sleep_for(std::chrono::milliseconds(40));
+    const auto before = totals();
+    Phase phase;
+    phase.min_interval_ms = 1e9;
+    phase.min_status_ms = 1e9;
+    Clock::time_point last{};
+    uint64_t last_us = 0;
+    std::vector<double> status_ms;
+    for (int i = 0; i < count; i++) {
+      std::this_thread::sleep_for(pause(i));
+      EventQueue::KernelEvent event{};
+      int received = 0;
+      LibKernel::KernelUseconds timeout = 5'000'000;
+      Require(name, "flip",
+              VideoOut::VideoOutSubmitFlip(handle, -1, 1, i) == 0 &&
+                  EventQueue::KernelWaitEqueue(flips, &event, 1, &received, &timeout) == 0 &&
+                  received == 1,
+              "a submitted flip did not complete");
+      const auto now = Clock::now();
+      const auto status_us = totals().flip_us;
+      if (i != 0) {
+        phase.min_interval_ms = std::min(phase.min_interval_ms, Ms(now - last).count());
+        status_ms.push_back(static_cast<double>(status_us - last_us) / 1000.0);
+        phase.min_status_ms = std::min(phase.min_status_ms, status_ms.back());
+      }
+      last = now;
+      last_us = status_us;
+    }
+    if (const auto left = span - (Clock::now() - before.at); left.count() > 0) {
+      std::this_thread::sleep_for(left);
+    }
+    const auto after = totals();
+    phase.delta = {after.vblanks - before.vblanks,       after.flips - before.flips,
+                   after.fine_ticks - before.fine_ticks, after.fine_flips - before.fine_flips,
+                   after.wakes - before.wakes,           after.ready_flips - before.ready_flips,
+                   after.at,                             0};
+    phase.ms = Ms(after.at - before.at).count();
+    phase.vblank_hz = static_cast<double>(phase.delta.vblanks) * 1000.0 / phase.ms;
+    std::sort(status_ms.begin(), status_ms.end());
+    phase.median_status_ms = status_ms.empty() ? 0.0 : status_ms[status_ms.size() / 2];
+    return phase;
+  };
+  // Before the phases: one flip, so that the first present (the swapchain's) is behind us, then
+  // a present thread that ticks on time. It makes up, without sleeping, for the ticks it could
+  // not make while it was held up (as it always did; LateVblanks counts those ticks), and a
+  // tick that is still held up counts nothing: so wait for 100 ms with no late tick AND about
+  // the vblanks of 100 ms. At flip rate 1, where neither switch acts.
+  const auto about = [](double value, double want) {
+    return value > want * 0.85 && value < want * 1.15;
+  };
+  {
+    Require(name, "flip rate", VideoOut::VideoOutSetFlipRate(handle, 1) == 0,
+            "the flip rate was refused");
+    EventQueue::KernelEvent event{};
+    int received = 0;
+    LibKernel::KernelUseconds timeout = 5'000'000;
+    Require(name, "first flip",
+            VideoOut::VideoOutSubmitFlip(handle, -1, 1, 0) == 0 &&
+                EventQueue::KernelWaitEqueue(flips, &event, 1, &received, &timeout) == 0 &&
+                received == 1,
+            "the first flip did not complete");
+  }
+  int settle_rounds = 0;
+  for (; settle_rounds < 100; settle_rounds++) {
+    const auto late = DC::Get(DC::Counter::LateVblanks);
+    const auto before = totals();
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    const auto after = totals();
+    if (DC::Get(DC::Counter::LateVblanks) == late &&
+        about(static_cast<double>(after.vblanks - before.vblanks) * 1000.0 /
+                  Ms(after.at - before.at).count(),
+              vblank_hz)) {
+      break;
+    }
+  }
+  Require(name, "settled", settle_rounds < 100, "the present thread did not tick on time in 10 s");
+  const auto late_before = DC::Get(DC::Counter::LateVblanks);
+  const auto whole_before = totals();
+  // Flip rate 1: every flip is ready well inside two vblanks and must wait for them.
+  const auto short_pause = [](int i) { return std::chrono::microseconds(1500 + 1700 * (i % 5)); };
+  // Flip rate 0: every flip becomes ready more than one vblank period after the last flip (9 ms
+  // against at most 8.33), at a time unrelated to the ticks: the pause is spread evenly over two
+  // periods of a 240 Hz grid, so the next tick is as often one between two vblanks as a vblank.
+  uint64_t pause_random = 0x2545f4914f6cdd1dull;
+  const auto long_pause = [&pause_random](int) {
+    pause_random ^= pause_random << 13u;
+    pause_random ^= pause_random >> 7u;
+    pause_random ^= pause_random << 17u;
+    return std::chrono::microseconds(9000 + static_cast<int64_t>(pause_random % 8333));
+  };
+  // Flip rate 1 with a frame that needs a little more than two vblank periods, as the main menu
+  // has it (20..22 ms on 120 Hz): every flip is submitted 17..18 ms after the flip event of the
+  // last and is ready a millisecond or two later, past the second vblank (16.67 ms) and before
+  // the middle of the third period (20.83 ms).
+  const auto menu_pause = [](int i) { return std::chrono::microseconds(17000 + 250 * (i % 5)); };
+  const auto a = run(1, 8, std::chrono::milliseconds(300), short_pause);
+  const auto b = run(0, 24, std::chrono::milliseconds(450), long_pause);
+  const auto c = run(1, 6, std::chrono::milliseconds(250), short_pause);
+  const auto d = run(1, 12, std::chrono::milliseconds(450), menu_pause);
+  const auto whole_after = totals();
+  const double whole_ms = Ms(whole_after.at - whole_before.at).count();
+  const double whole_hz =
+      static_cast<double>(whole_after.vblanks - whole_before.vblanks) * 1000.0 / whole_ms;
+  const auto text = [](const Phase &p) {
+    return "ms=" + std::to_string(p.ms) + " vblank_hz=" + std::to_string(p.vblank_hz) +
+           " flips=" + std::to_string(p.delta.flips) + " min_interval_ms=" +
+           std::to_string(p.min_interval_ms) + " min_status_ms=" + std::to_string(p.min_status_ms) +
+           " median_status_ms=" + std::to_string(p.median_status_ms) +
+           " fine_ticks=" + std::to_string(p.delta.fine_ticks) +
+           " fine_flips=" + std::to_string(p.delta.fine_flips) + " wakes=" +
+           std::to_string(p.delta.wakes) + " ready_flips=" + std::to_string(p.delta.ready_flips);
+  };
+  std::printf("vblank-flip0: vblank_hz=%u divisor=%u fine_rule=%d events=%d on_ready=%d settle "
+              "rounds %d, late ticks: %llu before the phases, %llu in them\n",
+              vblank_hz, divisor, fine_rule ? 1 : 0, events ? 1 : 0, ready_on ? 1 : 0,
+              settle_rounds,
+              static_cast<unsigned long long>(late_before),
+              static_cast<unsigned long long>(DC::Get(DC::Counter::LateVblanks) - late_before));
+  std::printf("vblank-flip0: rate1  %s\n", text(a).c_str());
+  std::printf("vblank-flip0: rate0  %s\n", text(b).c_str());
+  std::printf("vblank-flip0: rate1' %s\n", text(c).c_str());
+  std::printf("vblank-flip0: rate1m %s\n", text(d).c_str());
+  std::printf("vblank-flip0: whole  ms=%.1f vblank_hz=%.2f\n", whole_ms, whole_hz);
+  std::fflush(stdout);
+
+  // Flip rate 1, three times. A flip waits for two vblank periods, so two flips are never
+  // presented closer than that (less the jitter of a tick), with or without KYTY_VBLANK_FINE;
+  // there is no wake, and the vblanks come at the vblank frequency. Fine ticks: none, unless
+  // KYTY_VBLANK_FINE divides, and then its divisor - 1 between two vblanks.
+  for (const auto *phase : {&a, &c, &d}) {
+    const char *step = phase == &a ? "rate 1" : phase == &c ? "rate 1 again" : "rate 1, long frames";
+    const auto want = static_cast<int64_t>(fine_divisor - 1) *
+                      static_cast<int64_t>(phase->delta.vblanks);
+    Require(name, step,
+            phase->delta.flips == (phase == &a ? 8u : phase == &c ? 6u : 12u) &&
+                (fine_rule ? std::llabs(static_cast<int64_t>(phase->delta.fine_ticks) - want) <=
+                                 static_cast<int64_t>(fine_divisor) + 2
+                           : phase->delta.fine_ticks == 0 && phase->delta.fine_flips == 0) &&
+                phase->delta.wakes == 0 && phase->delta.ready_flips == 0 &&
+                phase->min_status_ms > 1.5 * period_ms && about(phase->vblank_hz, vblank_hz),
+            text(*phase) + " want=" + std::to_string(want));
+  }
+  // The long frames, on 120 Hz: without KYTY_VBLANK_FINE every one waits for the third vblank
+  // (25 ms); with it for the first tick of the fine grid past two periods, which for these frames
+  // is the middle of the third period or earlier (20.83 ms on a grid of 240 Hz or 480 Hz).
+  if (vblank_hz == 120) {
+    Require(name, "long frames",
+            fine_rule ? d.median_status_ms > 1.9 * period_ms && d.median_status_ms < 2.75 * period_ms
+                      : d.median_status_ms > 2.75 * period_ms &&
+                            d.median_status_ms < 3.25 * period_ms,
+            text(d));
+    if (fine_rule) {
+      Require(name, "long frames on fine ticks", d.delta.fine_flips >= 4, text(d));
+    }
+  }
+  // Flip rate 0.
+  Require(name, "rate 0 flips", b.delta.flips == 24u, text(b));
+  // The vblank count: at the vblank frequency, or with ",events" at the fine one.
+  Require(name, "rate 0 vblanks", about(b.vblank_hz, events ? vblank_hz * divisor : vblank_hz),
+          text(b));
+  // Fine ticks: divisor - 1 between two vblanks, none without the switch or with ",events".
+  const auto fine_want = static_cast<int64_t>(divisor - 1) * static_cast<int64_t>(b.delta.vblanks);
+  Require(name, "rate 0 fine ticks",
+          fine ? std::llabs(static_cast<int64_t>(b.delta.fine_ticks) - fine_want) <=
+                     static_cast<int64_t>(divisor) + 2
+               : b.delta.fine_ticks == 0 && b.delta.fine_flips == 0,
+          text(b) + " want=" + std::to_string(fine_want));
+  // Flips between two vblanks: some on fine ticks; with the wake, on the wake (every flip of
+  // this phase is ready more than a period after the last one and no tick is due at that moment
+  // but by chance).
+  Require(name, "rate 0 fine flips", !fine || ready_on || b.delta.fine_flips >= 4, text(b));
+  Require(name, "rate 0 wakes",
+          ready_on ? b.delta.wakes >= 12 && b.delta.ready_flips >= 12 &&
+                         b.delta.ready_flips <= b.delta.wakes
+                   : b.delta.wakes == 0 && b.delta.ready_flips == 0,
+          text(b));
+  // Over all four phases and the transitions between them no vblank was made up or left out.
+  Require(name, "vblanks over the transitions", events || about(whole_hz, vblank_hz),
+          "vblank_hz=" + std::to_string(whole_hz));
+
+  gpu.WaitForIdle();
+  Require(name, "close", VideoOut::VideoOutClose(handle) == 0, "video-out close failed");
+  EventQueue::KernelDeleteEqueue(flips);
+  renderer.ShutdownGpu();
+  VideoOut::VideoOutShutdown();
+  DC::SetEnabled(false);
+  std::printf("[host]    %-32s ok\n", name);
+}
+
+// KYTY_FLIP_EVENT_EARLY on the real command processor, flip queue and present thread. The "title"
+// submits one end-of-pipe flip (the native flip packet, blank buffer) per frame through the
+// guest queue and waits for its flip event before it goes on, as a title's render loop does. The
+// GPU's completion of every flip lags its request: a priority operation queued just before the
+// flip's own completion sleeps for the lag, and the priority runner takes its operations in
+// order. Phases (flip rate, frames, lag, the title's time between the event and its next submit):
+//   A  rate 0, 16 frames, 6 ms, 16 ms   the GPU keeps up: is the event at the request?
+//   B  rate 0, 24 frames, 6 ms, 0       the title and the command processor outrun the GPU: how
+//                                       many flips are in flight, and where the wait is
+//   C  rate 1,  8 frames, 6 ms, 2 ms    a flip rate: the switch must not act
+//   D  rate 0,  8 frames, 6 ms, 16 ms   back at rate 0
+//   E  the transitions: two flips at rate 0 (the first with a lag of 30 ms), then with the flip
+//      rate set to 1 a third, then with it back at 0 a fourth, all four submitted without
+//      waiting for an event
+// Required in every mode: one flip event per flip, their arguments in the order of the requests,
+// the flip status in step with them, every flip presented, in that order (order_errors 0). With
+// the switch unset (or its bit clear) also the base's behaviour: no event before the lag has
+// passed and never more than one flip in flight while the title waits for each event.
+void CheckFlipEventEarly() {
+  namespace EventQueue = LibKernel::EventQueue;
+  namespace DC = Common::DebugCounters;
+  namespace VG = Common::VblankGrid;
+  using Clock = std::chrono::steady_clock;
+  using Ms = std::chrono::duration<double, std::milli>;
+  constexpr const char *name = "FlipEventEarly";
+  Config::Load({.vblank_frequency = 120, .printf_direction = Config::LogDirection::Silent});
+  Require(name, "video", SDL_InitSubSystem(SDL_INIT_VIDEO), "SDL video init failed");
+  const auto setting = VG::ParseEarlyEvent(std::getenv("KYTY_FLIP_EVENT_EARLY"));
+  const bool early_on = setting.on && !setting.bad &&
+                        (!setting.ab || Common::AbSwitch::Enabled(VG::EARLY_AB_BIT));
+  const uint32_t limit = setting.flips;
+  DC::SetEnabled(true);
+  WindowContext window;
+  window.graphic_ctx.screen_width = 64;
+  window.graphic_ctx.screen_height = 64;
+  window.window = SDL_CreateWindow(name, 64, 64, SDL_WINDOW_VULKAN | SDL_WINDOW_HIDDEN);
+  Require(name, "window", window.window != nullptr, "hidden Vulkan window failed");
+  window.CreateVulkan();
+  auto &video_out = VideoOut::VideoOutInit(64, 64, *window.presenter);
+  auto &renderer = *window.render_context;
+  renderer.InitializeGpu(&video_out);
+  auto &gpu = renderer.GetGpu();
+  const int handle = VideoOut::VideoOutOpen(255, 0, 0, nullptr);
+  EventQueue::KernelEqueue flips = EventQueue::KERNEL_EQUEUE_INVALID;
+  Require(name, "video out",
+          handle > 0 && EventQueue::KernelCreateEqueue(&flips, "flips") == 0 &&
+              VideoOut::VideoOutAddFlipEvent(flips, handle, nullptr) == 0,
+          "video-out or flip event registration failed");
+
+  const auto host = [&] {
+    VideoOut::VideoOutHostFlips state;
+    Require(name, "host flips", VideoOut::VideoOutGetHostFlips(handle, &state),
+            "the port's host state could not be read");
+    return state;
+  };
+  struct Status {
+    uint64_t count;
+    int64_t arg;
+    int32_t gc_queue, pending, current;
+  };
+  // The flip status as the title reads it (PS5 layout).
+  const auto status = [&] {
+    alignas(8) uint64_t flip[16]{};
+    Require(name, "status",
+            VideoOut::VideoOutGetFlipStatus(
+                handle, reinterpret_cast<VideoOut::VideoOutFlipStatus *>(flip)) == 0,
+            "the flip status could not be read");
+    return Status{flip[0], static_cast<int64_t>(flip[3]), static_cast<int32_t>(flip[6]),
+                  static_cast<int32_t>(flip[6] >> 32u), static_cast<int32_t>(flip[7])};
+  };
+  // Every frame's command buffer lives until the end: the command processor reads it later.
+  std::vector<std::unique_ptr<std::array<uint32_t, 64>>> buffers;
+  int64_t next_arg = 0;
+  // A command processor's first buffer binds the scheduler (CommandProcessor::BufferInit). The
+  // lag below is queued on the scheduler from the GPU thread's command lane, which runs before
+  // the frame's buffer, so one filler word goes first.
+  static constexpr std::array<uint32_t, 1> filler{0x80000000u};
+  gpu.Submit(filler);
+  gpu.WaitForIdle();
+  // Submits one frame: the lag for the GPU's completion, then the flip packet. Returns the
+  // flip's argument.
+  const auto submit = [&](std::chrono::microseconds lag) {
+    const int64_t arg = next_arg++;
+    auto &words = *buffers.emplace_back(std::make_unique<std::array<uint32_t, 64>>());
+    words.fill(0);
+    CommandBufferLayout dcb{words.data(), words.data() + words.size(),
+                            words.data(), words.data() + words.size(),
+                            nullptr,      nullptr,
+                            0};
+    Require(name, "flip packet",
+            Agc::AgcDcbSetFlip(reinterpret_cast<Agc::CommandBuffer *>(&dcb), handle, -1, 1,
+                               arg) == words.data(),
+            "the flip packet was not emitted");
+    gpu.SendCommand([&renderer, lag] {
+      renderer.GetCommandScheduler().DeferPriorityOperation(
+          [lag] { std::this_thread::sleep_for(lag); });
+    });
+    gpu.Submit(words);
+    return arg;
+  };
+  // Waits until `count` more flip events have arrived (undelivered ones coalesce in one event
+  // that counts them and carries the newest argument). Returns the newest argument.
+  const auto events = [&](int count) {
+    int64_t newest = -1;
+    while (count > 0) {
+      EventQueue::KernelEvent event{};
+      int received = 0;
+      LibKernel::KernelUseconds timeout = 5'000'000;
+      Require(name, "flip event",
+              EventQueue::KernelWaitEqueue(flips, &event, 1, &received, &timeout) == 0 &&
+                  received == 1 && VideoOut::VideoOutGetEventData(&event, &newest) == 0,
+              "a flip event did not arrive in 5 s");
+      const int carried = VideoOut::VideoOutGetEventCount(&event);
+      Require(name, "flip event count", carried >= 1 && carried <= count,
+              "an event carried " + std::to_string(carried) + " flips, " + std::to_string(count) +
+                  " were outstanding");
+      count -= carried;
+    }
+    return newest;
+  };
+  // Until every flip requested so far is presented.
+  const auto drain = [&] {
+    for (int i = 0; i < 5000; i++) {
+      const auto state = host();
+      if (state.in_flight == 0 && state.presented == static_cast<uint64_t>(next_arg)) {
+        return;
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    Require(name, "drain", false, "the flips were not all presented in 5 s");
+  };
+  struct Counts {
+    uint64_t early, held, slot_waits, slot_wait_ns;
+  };
+  const auto counts = [] {
+    return Counts{DC::Get(DC::Counter::FlipEventsEarly), DC::Get(DC::Counter::FlipEventsEarlyHeld),
+                  DC::Get(DC::Counter::FlipSlotWaits), DC::Get(DC::Counter::FlipSlotWaitNs)};
+  };
+  struct Phase {
+    int frames = 0;
+    double lag_ms = 0;
+    std::vector<double> latency_ms;  // Submit to flip event, per frame.
+    int before_lag = 0;              // Events that arrived before the lag had passed.
+    int before_present = 0;          // Of those: the flip was not presented yet (it cannot be).
+    uint64_t in_flight_max = 0;      // The most flips in flight right after a request.
+    Counts delta{};
+    double ms = 0;
+  };
+  const auto run = [&](int rate, int frames, std::chrono::microseconds lag,
+                       std::chrono::microseconds build) {
+    Require(name, "flip rate", VideoOut::VideoOutSetFlipRate(handle, rate) == 0,
+            "the flip rate was refused");
+    std::this_thread::sleep_for(std::chrono::milliseconds(40));
+    drain();
+    (void)DC::TakeMax(DC::RowMax::FlipsInFlight);
+    const auto before = counts();
+    const auto begin = Clock::now();
+    Phase phase;
+    phase.frames = frames;
+    phase.lag_ms = Ms(lag).count();
+    for (int i = 0; i < frames; i++) {
+      std::this_thread::sleep_for(build);
+      const auto submitted = Clock::now();
+      const int64_t arg = submit(lag);
+      const int64_t told = events(1);
+      const auto read = status();
+      const auto state = host();
+      const double after_ms = Ms(Clock::now() - submitted).count();
+      phase.latency_ms.push_back(after_ms);
+      // The title's view at the event: this flip is the newest, nothing is pending.
+      Require(name, "event and status",
+              told == arg && read.arg == arg && read.count == static_cast<uint64_t>(arg) + 1 &&
+                  read.count == state.told && read.pending == 0 && read.gc_queue == 0 &&
+                  read.current == -1,
+              "arg=" + std::to_string(arg) + " event=" + std::to_string(told) + " status arg=" +
+                  std::to_string(read.arg) + " count=" + std::to_string(read.count) + " told=" +
+                  std::to_string(state.told) + " pending=" + std::to_string(read.pending) +
+                  " gc=" + std::to_string(read.gc_queue) + " current=" +
+                  std::to_string(read.current));
+      if (after_ms < phase.lag_ms) {
+        // The GPU's completion of this flip is still asleep: it cannot be presented.
+        phase.before_lag++;
+        phase.before_present += state.presented <= static_cast<uint64_t>(arg) ? 1 : 0;
+      }
+    }
+    drain();
+    const auto after = counts();
+    phase.in_flight_max = DC::TakeMax(DC::RowMax::FlipsInFlight);
+    phase.delta = {after.early - before.early, after.held - before.held,
+                   after.slot_waits - before.slot_waits, after.slot_wait_ns - before.slot_wait_ns};
+    phase.ms = Ms(Clock::now() - begin).count();
+    return phase;
+  };
+  const auto median = [](std::vector<double> values) {
+    std::sort(values.begin(), values.end());
+    return values.empty() ? 0.0 : values[values.size() / 2];
+  };
+  const auto least = [](const std::vector<double> &values) {
+    return values.empty() ? 0.0 : *std::min_element(values.begin(), values.end());
+  };
+  const auto text = [&](const Phase &p) {
+    return "frames=" + std::to_string(p.frames) + " ms=" + std::to_string(p.ms) +
+           " event_ms min=" + std::to_string(least(p.latency_ms)) + " median=" +
+           std::to_string(median(p.latency_ms)) + " before_lag=" + std::to_string(p.before_lag) +
+           " before_present=" + std::to_string(p.before_present) + " in_flight_max=" +
+           std::to_string(p.in_flight_max) + " early=" + std::to_string(p.delta.early) +
+           " held=" + std::to_string(p.delta.held) + " slot_waits=" +
+           std::to_string(p.delta.slot_waits) + " slot_wait_ms=" +
+           std::to_string(static_cast<double>(p.delta.slot_wait_ns) / 1e6);
+  };
+
+  // One flip first, so that the swapchain's first present is behind us.
+  Require(name, "flip rate", VideoOut::VideoOutSetFlipRate(handle, 1) == 0,
+          "the flip rate was refused");
+  (void)submit(std::chrono::microseconds(0));
+  (void)events(1);
+  drain();
+
+  using std::chrono::microseconds;
+  const auto a = run(0, 16, microseconds(6000), microseconds(16000));
+  const auto b = run(0, 24, microseconds(6000), microseconds(0));
+  const auto c = run(1, 8, microseconds(6000), microseconds(2000));
+  const auto d = run(0, 8, microseconds(6000), microseconds(16000));
+
+  // E, the transitions. Four flips without waiting for an event: two at rate 0, one with the
+  // flip rate at 1 and one with it back at 0. With the switch the first two are told at their
+  // requests; the third is told at its present (a flip rate), and the fourth, although requested
+  // at rate 0, behind it (an older flip of the port is still to be told).
+  Require(name, "flip rate", VideoOut::VideoOutSetFlipRate(handle, 0) == 0,
+          "the flip rate was refused");
+  std::this_thread::sleep_for(std::chrono::milliseconds(40));
+  drain();
+  const auto e_before = counts();
+  const auto e_host = host();
+  const int64_t e_first = submit(microseconds(30000));
+  (void)submit(microseconds(1000));
+  gpu.WaitForIdle(); // The command processor has requested both.
+  const auto e_two = host();
+  const auto e_two_status = status();
+  Require(name, "flip rate", VideoOut::VideoOutSetFlipRate(handle, 1) == 0,
+          "the flip rate was refused");
+  (void)submit(microseconds(1000));
+  gpu.WaitForIdle();
+  const auto e_three = host();
+  Require(name, "flip rate", VideoOut::VideoOutSetFlipRate(handle, 0) == 0,
+          "the flip rate was refused");
+  const int64_t e_last = submit(microseconds(1000));
+  gpu.WaitForIdle();
+  const auto e_four = host();
+  const int64_t e_newest = events(4);
+  drain();
+  const auto e_after = counts();
+  const auto e_end = host();
+  const auto e_status = status();
+  const std::string e_text =
+      "told after two=" + std::to_string(e_two.told - e_host.told) + " after three=" +
+      std::to_string(e_three.told - e_host.told) + " after four=" +
+      std::to_string(e_four.told - e_host.told) + " presented after two=" +
+      std::to_string(e_two.presented - e_host.presented) + " early=" +
+      std::to_string(e_after.early - e_before.early) + " held=" +
+      std::to_string(e_after.held - e_before.held) + " newest=" + std::to_string(e_newest) +
+      " count=" + std::to_string(e_status.count) + " order_errors=" +
+      std::to_string(e_end.order_errors);
+
+  std::printf("flip-event-early: on=%d flips=%u on_ready=%s\n", early_on ? 1 : 0, limit,
+              std::getenv("KYTY_FLIP_ON_READY") != nullptr ? std::getenv("KYTY_FLIP_ON_READY")
+                                                           : "");
+  std::printf("flip-event-early: A rate0 keeps up  %s\n", text(a).c_str());
+  std::printf("flip-event-early: B rate0 outruns   %s\n", text(b).c_str());
+  std::printf("flip-event-early: C rate1           %s\n", text(c).c_str());
+  std::printf("flip-event-early: D rate0 again     %s\n", text(d).c_str());
+  std::printf("flip-event-early: E transitions     %s\n", e_text.c_str());
+  std::fflush(stdout);
+
+  // In every mode: every flip told once and presented once, in one order.
+  Require(name, "all told and presented in order",
+          e_end.told == static_cast<uint64_t>(next_arg) && e_end.presented == e_end.told &&
+              e_end.order_errors == 0 && e_end.in_flight == 0 && e_end.told_in_flight == 0 &&
+              e_end.presented_arg == e_last && e_status.count == e_end.told &&
+              e_status.arg == e_last && e_status.pending == 0 && e_newest == e_last,
+          e_text + " told=" + std::to_string(e_end.told) + " presented=" +
+              std::to_string(e_end.presented) + " flips=" + std::to_string(next_arg));
+  // A flip rate: the base's behaviour whatever the switch says.
+  Require(name, "flip rate 1 is untouched",
+          c.delta.early == 0 && c.delta.held == 0 && c.delta.slot_waits == 0 &&
+              c.before_lag == 0 && c.in_flight_max == 1,
+          text(c));
+  if (!early_on) {
+    // The base: an event only after the present, which is after the lag; one flip in flight.
+    for (const auto *phase : {&a, &b, &d}) {
+      Require(name, "without the switch the event follows the present",
+              phase->before_lag == 0 && least(phase->latency_ms) >= phase->lag_ms &&
+                  phase->in_flight_max == 1 && phase->delta.early == 0 &&
+                  phase->delta.held == 0 && phase->delta.slot_waits == 0,
+              text(*phase));
+    }
+    Require(name, "without the switch the transitions tell at the present",
+            e_two.told == e_two.presented && e_three.told == e_three.presented &&
+                e_four.told == e_four.presented && e_after.early == e_before.early &&
+                e_after.held == e_before.held,
+            e_text);
+  } else {
+    // A and D: the GPU keeps up, so no flip waits for a slot, and the event comes at the
+    // request: long before the lag has passed, and before the flip is presented.
+    for (const auto *phase : {&a, &d}) {
+      Require(name, "the event comes at the request",
+              phase->delta.early == static_cast<uint64_t>(phase->frames) &&
+                  phase->delta.held == 0 && phase->before_lag >= phase->frames * 3 / 4 &&
+                  phase->before_present == phase->before_lag &&
+                  median(phase->latency_ms) < phase->lag_ms / 2 &&
+                  phase->in_flight_max <= limit,
+              text(*phase));
+    }
+    // B: the title submits at once, so the flips in flight reach the allowed number and stay
+    // there; the command processor waits at the flip packet, and every flip is still told at
+    // its request (never held: nothing older is untold).
+    Require(name, "the flips in flight are bounded",
+            b.in_flight_max == limit && b.delta.early == 24 && b.delta.held == 0 &&
+                b.delta.slot_waits >= 12 && b.delta.slot_wait_ns > 0,
+            text(b));
+    // E: the first two at their requests (the first one's completion sleeps 30 ms, so with two
+    // or more flips allowed neither is presented when the command processor has requested
+    // both); the third not before its present; the fourth, an early candidate again, either
+    // held behind the third or, if the third was presented before the fourth could be requested
+    // (the wait for a slot), told at its request.
+    const uint64_t e_early = e_after.early - e_before.early;
+    const uint64_t e_held = e_after.held - e_before.held;
+    Require(name, "the transitions keep the order",
+            e_two.told - e_host.told == 2 && e_two_status.arg == e_first + 1 &&
+                (limit < 2 || e_two.presented == e_host.presented) &&
+                e_three.told - e_host.told <=
+                    2 + (e_three.presented - e_host.presented > 2 ? 1u : 0u) &&
+                e_early >= 2 && e_early + e_held == 3,
+            e_text);
+  }
+
+  gpu.WaitForIdle();
+  Require(name, "close", VideoOut::VideoOutClose(handle) == 0, "video-out close failed");
+  EventQueue::KernelDeleteEqueue(flips);
+  renderer.ShutdownGpu();
+  VideoOut::VideoOutShutdown();
+  DC::SetEnabled(false);
+  std::printf("[host]    %-32s ok\n", name);
+}
+
+// KYTY_FLIP_STATS on the real frame path (review of 2026-12-24, S3): draws in the real packet
+// loop, write faults through the production exception handler on the command processor and on
+// another thread, and rows written by CommandProcessor::Flip (the native flip packet) and by
+// CommandProcessor::PrepareCpuFlip (a submitted flip). With =verify every row is cross-checked
+// inside the emulator (a difference ends the process); the rows are read back here in every
+// collecting mode.
+// `inject` (verify mode only; the process must end inside the next flip):
+//   1 = 100 write faults handled while the statistics' gate is closed (the fault check);
+//   2 = 100 draws counted as having taken the chain that never did (the draw-counter check);
+//   3 = the serial the draw chain compares moves once between two draw packets with no packet
+//       between them (the per-draw check).
+void CheckFlipStatsDraw(int inject = 0) {
+  namespace FS = Common::FlipStats;
+  namespace DC = Common::DebugCounters;
+  namespace EventQueue = LibKernel::EventQueue;
+  constexpr const char *name = "FlipStatsDraw";
+  constexpr uint32_t extent = 32;
+  constexpr int frames = 6;
+  constexpr uint64_t page = BufferCache::CACHING_PAGESIZE;
+  constexpr uint64_t memory_size = 0x40000;
+  constexpr uint64_t target_offset = 0x20000;
+  Config::Load({.printf_direction = Config::LogDirection::Silent});
+  Require(name, "guest fault handler",
+          Common::HostException::InstallHandler(Loader::KytyExceptionHandler),
+          "failed to install the production guest-memory fault route");
+  Require(name, "video", SDL_InitSubSystem(SDL_INIT_VIDEO), "SDL video init failed");
+  const auto mode = FS::GetMode();
+  const bool collects = mode == FS::Mode::On || mode == FS::Mode::Verify;
+  const bool ab_on = mode == FS::Mode::Ab && Common::AbSwitch::Enabled(FS::AbCarrierBit);
+  const bool verify = mode == FS::Mode::Verify;
+  const char *chain_env = std::getenv("KYTY_FLIP_STATS_CHAIN");
+  const bool chain = chain_env == nullptr || std::strcmp(chain_env, "0") != 0;
+  const bool draw_chain = Common::AbSwitch::Enabled(Common::AbSwitch::DRAW_CHAIN);
+  Require(name, "inject mode", inject == 0 || (verify && chain),
+          "the injection cases need KYTY_FLIP_STATS=verify and the chain classifier");
+  // GpuFaults and the draw counters, which =verify compares the rows with, count only while
+  // enabled (the emulator enables them with KYTY_PERF_CSV).
+  DC::SetEnabled(true);
+  WindowContext window;
+  window.graphic_ctx.screen_width = 64;
+  window.graphic_ctx.screen_height = 64;
+  window.window = SDL_CreateWindow(name, 64, 64, SDL_WINDOW_VULKAN | SDL_WINDOW_HIDDEN);
+  Require(name, "window", window.window != nullptr, "hidden Vulkan window failed");
+  window.CreateVulkan();
+  auto &video_out = VideoOut::VideoOutInit(64, 64, *window.presenter);
+  auto &renderer = *window.render_context;
+  renderer.InitializeGpu(&video_out);
+  auto &gpu = renderer.GetGpu();
+  const int handle = VideoOut::VideoOutOpen(255, 0, 0, nullptr);
+  EventQueue::KernelEqueue flips = EventQueue::KERNEL_EQUEUE_INVALID;
+  Require(name, "video out",
+          handle > 0 && EventQueue::KernelCreateEqueue(&flips, "flips") == 0 &&
+              VideoOut::VideoOutAddFlipEvent(flips, handle, nullptr) == 0,
+          "video-out or flip event registration failed");
+
+  // Three tracked pages for the write faults, and at target_offset the color target.
+  int64_t direct = -1;
+  void *mapped = nullptr;
+  Require(name, "guest memory",
+          LibKernel::Memory::KernelAllocateDirectMemory(
+              0, LibKernel::Memory::KernelGetDirectMemorySize(), memory_size, memory_size, 0,
+              &direct) == 0 &&
+              LibKernel::Memory::KernelMapDirectMemory(&mapped, memory_size, 0x3, 0, direct,
+                                                       memory_size) == 0,
+          "guest allocation failed");
+  const auto base = reinterpret_cast<uint64_t>(mapped);
+  auto *words = static_cast<volatile u32 *>(mapped);
+  std::memset(mapped, 0, memory_size);
+  renderer.MapMemory(base, memory_size);
+
+  // The native shaders of PolygonModeRasterization: one triangle over the target, one color.
+  static const auto vertex_code = [] {
+    std::vector<u32> code;
+    AppendVMovLiteral(&code, 1, 0xbf800000u);
+    AppendVMovLiteral(&code, 2, 0x40400000u);
+    code.push_back(EncodeVopc(0xc2, InlineU32(1), 5));
+    code.push_back(EncodeVop2(0x01, 3, Vgpr(1), 2));
+    code.push_back(EncodeVopc(0xc2, InlineU32(2), 5));
+    code.push_back(EncodeVop2(0x01, 4, Vgpr(1), 2));
+    AppendVMovU32(&code, 0, 0);
+    AppendVMovLiteral(&code, 6, 0x3f800000u);
+    code.push_back(EncodeExp0(0x0c, 0xf));
+    code.push_back(EncodeExp1(3, 4, 0, 6));
+    for (u32 parameter = 0; parameter < 8; parameter++) {
+      code.push_back(EncodeExp0(0x20 + parameter, 0xf));
+      code.push_back(EncodeExp1(0, 0, 0, 0));
+    }
+    AppendEnd(&code);
+    return code;
+  }();
+  static const auto pixel_code = [] {
+    std::vector<u32> code;
+    AppendVMovU32(&code, 0, 0);
+    AppendSMovLiteral(&code, 107, 0x3e800000u);
+    code.push_back(EncodeVopc(0xc2, InlineU32(1), 0));
+    code.push_back(EncodeVop1(0x01, 1, 107));
+    AppendVMovLiteral(&code, 2, 0x3f800000u);
+    code.push_back(EncodeExp0(0x00, 0xf));
+    code.push_back(EncodeExp1(1, 1, 1, 2));
+    AppendEnd(&code);
+    return code;
+  }();
+  static ShaderUserData user_data{};
+  const auto vertex_address = reinterpret_cast<uint64_t>(vertex_code.data());
+  const auto pixel_address = reinterpret_cast<uint64_t>(pixel_code.data());
+  ShaderMapUserData(vertex_address,
+                    {.type = Prospero::ShaderBinaryType::kGs,
+                     .user_data = &user_data,
+                     .code_size_bytes = static_cast<uint32_t>(vertex_code.size() * sizeof(u32))});
+  ShaderMapUserData(pixel_address,
+                    {.type = Prospero::ShaderBinaryType::kPs,
+                     .code_size_bytes = static_cast<uint32_t>(pixel_code.size() * sizeof(u32))});
+
+  // One frame: a register write and a draw, a draw right after it (no packet in the gap: the
+  // draw chain may take the previous draw's targets), the same register value again and a third
+  // draw (a serial miss every later test of the chain passes), then the native flip of the
+  // blank buffer and the wait for it.
+  constexpr uint32_t draw_header = KYTY_PM4(3, Pm4::IT_DRAW_INDEX_AUTO, Pm4::R_ZERO);
+  constexpr uint32_t register_header = KYTY_PM4(3, Pm4::IT_SET_CONTEXT_REG, Pm4::R_ZERO);
+  constexpr size_t frame_dw = 15;
+  std::array<uint32_t, frame_dw + 64 + 32> commands{
+      register_header, Pm4::PA_SU_LINE_CNTL, 8u, draw_header, 3u, 2u,
+      draw_header,     3u,                   2u, register_header, Pm4::PA_SU_LINE_CNTL, 8u,
+      draw_header,     3u,                   2u};
+  auto *flip_begin = commands.data() + frame_dw;
+  auto *flip_end = commands.data() + commands.size();
+  CommandBufferLayout dcb{flip_begin, flip_end, flip_begin, flip_end, nullptr, nullptr, 0};
+  auto *dcb_buffer = reinterpret_cast<Agc::CommandBuffer *>(&dcb);
+  Require(name, "native packets",
+          draw_header == 0xc0012d00u &&
+              Agc::AgcDcbSetFlip(dcb_buffer, handle, -1, 1, 0) == flip_begin &&
+              Agc::AgcDcbWaitUntilSafeForRendering(dcb_buffer, handle, -1) == flip_begin + 64 &&
+              dcb.cursor_up == flip_end,
+          "the draw, flip or wait packets are not the native ones");
+
+  uint64_t handled_faults = 0;
+  gpu.SendCommandSync([&] {
+    CommandProcessor processor(renderer, 0);
+    processor.BufferInit();
+    processor.SetNumInstances(1);
+    auto &registers = processor.GetCtx();
+    registers.SetViewportTransformControl(0x300);
+    registers.SetViewportScaleOffset(0, extent / 2, extent / 2, extent / 2, extent / 2, 1, 0);
+    registers.SetViewportZMax(0, 1);
+    registers.SetScreenScissor(0, 0, extent, extent);
+    registers.SetWindowScissor(0, 0, extent, extent, false);
+    registers.SetGenericScissor(0, 0, extent, extent, false);
+    registers.SetRenderTargetMask(0xf);
+    registers.SetShaderMask(0xf);
+    registers.SetPsInControl(0x8000);
+    registers.SetColorBase(0, {.addr = base + target_offset});
+    registers.SetColorInfo(0, {.format = Prospero::ChannelLayout::k32_32_32_32,
+                               .channel_type = Prospero::ChannelType::kFloat,
+                               .channel_order = Prospero::ChannelOrder::kStandard});
+    registers.SetColorAttrib2(0, {.height = extent - 1, .width = extent - 1});
+    registers.SetColorAttrib3(0, {.tile_mode = Prospero::TileMode::kLinear, .dimension = 1});
+    registers.SetTargetOutputMode(0, 4);
+    processor.GetUcfg().SetPrimitiveType(Prospero::PrimitiveType::kTriList);
+    processor.GetShCtx().SetEsShaderBase(vertex_address);
+    processor.GetShCtx().SetPsShaderBase(pixel_address);
+    (void)renderer.GetBufferCache().FindBuffer(base, 3 * page);
+    Require(name, "switch state",
+            FS::Active() == (mode != FS::Mode::Off) && FS::Collecting() == collects && FS::OnCp(),
+            "the collection state does not follow KYTY_FLIP_STATS on the command processor");
+    const auto faults_start = DC::Get(DC::Counter::GpuFaults);
+    // Frame 0 ends the partial first row; the rows of frames 1.. are whole frames.
+    for (int frame = 0; frame <= frames; frame++) {
+      if (inject == 1 && frame == 3) {
+        for (int i = 0; i < 100; i++) {
+          renderer.RequestBdaSync();
+          renderer.PrepareBda();
+          FS::Detail::g_gate.collect.store(0, std::memory_order_relaxed);
+          words[4] = 0x3000u + static_cast<u32>(i);
+          FS::Detail::g_gate.collect.store(1, std::memory_order_relaxed);
+        }
+        std::printf("flip-stats inject: 100 handled write faults not counted in frame %d\n", frame);
+        std::fflush(stdout);
+      }
+      if (inject == 2 && frame == 3) {
+        DC::Add(DC::Counter::DrawChainTaken, 100);
+        std::printf("flip-stats inject: 100 draws counted as chained in frame %d\n", frame);
+        std::fflush(stdout);
+      }
+      // The sync uploads the dirty pages and write-protects them again; the two writes then
+      // fault and reach HandleGpuFault through the exception handler, as a guest write does.
+      renderer.RequestBdaSync();
+      renderer.PrepareBda();
+      words[4] = 0x1000u + static_cast<u32>(frame);
+      std::thread([&] { words[page / sizeof(u32) + 4] = 0x2000u + static_cast<u32>(frame); }).join();
+      std::span<const uint32_t> rest{commands};
+      if (inject == 3 && frame == 3) {
+        // The register write and the first draw; then the serial moves, as a bump the classifier
+        // is not told about would move it, before the draw that follows with no packet between.
+        Pm4Execution head;
+        Require(name, "frame head",
+                processor.Process(head, rest.first(6)) == Pm4ProcessResult::Complete,
+                "the command processor did not finish the first draw");
+        rest = rest.subspan(6);
+        g_target_state_serial++;
+        std::printf("flip-stats inject: the serial moved between two draw packets in frame %d\n",
+                    frame);
+        std::fflush(stdout);
+      }
+      Pm4Execution execution;
+      auto result = processor.Process(execution, rest);
+      for (int i = 0; result == Pm4ProcessResult::Blocked && i < 5000; i++) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        result = processor.Process(execution, rest);
+      }
+      Require(name, "frame", result == Pm4ProcessResult::Complete,
+              "the command processor did not finish a frame's packets");
+    }
+    handled_faults = DC::Get(DC::Counter::GpuFaults) - faults_start;
+    processor.BufferFlush();
+  });
+  // A flip the guest submits itself: CommandProcessor::PrepareCpuFlip writes its row.
+  {
+    EventQueue::KernelEvent event{};
+    int count = 0;
+    LibKernel::KernelUseconds timeout = 5'000'000;
+    while (EventQueue::KernelWaitEqueue(flips, &event, 1, &count, &timeout) == 0 && count == 1) {
+      timeout = 100'000; // the flips of the frames above
+    }
+    timeout = 5'000'000;
+    Require(name, "submitted flip",
+            VideoOut::VideoOutSubmitFlip(handle, -1, 1, 0) == 0 &&
+                EventQueue::KernelWaitEqueue(flips, &event, 1, &count, &timeout) == 0 && count == 1,
+            "the submitted flip did not complete");
+  }
+  gpu.WaitForIdle();
+  gpu.SendCommandSync([&] {
+    FS::Flush();
+    renderer.UnmapMemory(base, memory_size);
+  });
+  if (inject != 0) {
+    Fail(name, "inject", "the verifier accepted the injected fault");
+  }
+  Require(name, "close", VideoOut::VideoOutClose(handle) == 0, "video-out close failed");
+  EventQueue::KernelDeleteEqueue(flips);
+  renderer.ShutdownGpu();
+  VideoOut::VideoOutShutdown();
+  DC::SetEnabled(false);
+  Require(name, "work", handled_faults == 2u * (frames + 1u),
+          "the case did not produce two handled write faults a frame");
+
+  uint64_t rows = 0;
+  if (collects || ab_on) {
+    const char *out = std::getenv("KYTY_FLIP_STATS_OUT");
+    Require(name, "output path", out != nullptr && *out != '\0',
+            "KYTY_FLIP_STATS_OUT must name the row file for this case");
+    std::ifstream file(out);
+    std::string line;
+    const auto split = [](const std::string &text) {
+      std::vector<std::string> fields;
+      std::stringstream stream(text);
+      for (std::string field; std::getline(stream, field, ',');) {
+        fields.push_back(field);
+      }
+      return fields;
+    };
+    Require(name, "header", static_cast<bool>(std::getline(file, line)), "the row file is empty");
+    const auto names = split(line);
+    Require(name, "new columns",
+            names.size() >= 2 && names[names.size() - 2] == "vf_draws" &&
+                names.back() == "walker_unread",
+            "the columns added after the review are not the last two of the row");
+    uint64_t rec_runs = 0, emit_packets = 0, mat_calls = 0, serial_rest = 0;
+    while (std::getline(file, line)) {
+      const auto fields = split(line);
+      Require(name, "row width", fields.size() == names.size(),
+              "a row has another number of fields than the header");
+      const auto value = [&](const char *column) {
+        for (size_t i = 0; i < names.size(); i++) {
+          if (names[i] == column) {
+            return std::stoull(fields[i]);
+          }
+        }
+        Fail(name, "column", column);
+        return 0ull;
+      };
+      std::printf("flip-stats-draw row %llu: kind=%llu partial=%llu packets=%llu cb_draws=%llu "
+                  "cb_none=%llu draws=%llu chain_taken=%llu vf_draws=%llu tm_serial_rest_ok=%llu "
+                  "tm_serial_rest_tgt_same=%llu mat_calls=%llu emit_pd_packets=%llu "
+                  "emit_pc_packets=%llu rec_runs=%llu cp_fault_w=%llu guest_fault_w=%llu "
+                  "gpu_faults=%llu bda_calls=%llu dc=%llu walker_unread=%llu\n",
+                  value("row"), value("kind"), value("partial"), value("packets"),
+                  value("cb_draws"), value("cb_none"), value("draws"), value("chain_taken"),
+                  value("vf_draws"), value("tm_serial_rest_ok"), value("tm_serial_rest_tgt_same"),
+                  value("mat_calls"), value("emit_pd_packets"), value("emit_pc_packets"),
+                  value("rec_runs"), value("cp_fault_w"), value("guest_fault_w"), value("gpu_faults"),
+                  value("bda_calls"), value("dc"), value("walker_unread"));
+      Require(name, "row index", value("row") == rows, "rows are not numbered from 0");
+      // ab: the rows start at the first flip that sees the carrier set, the flip of frame 0.
+      const uint64_t first_whole = collects ? 1 : 0;
+      const bool whole = rows >= first_whole && rows < first_whole + frames;
+      if (rows < first_whole) {
+        Require(name, "first row", value("partial") == 1 && value("kind") == 0,
+                "the first row is not the partial row of the first native flip");
+      } else if (whole) {
+        // Written by CommandProcessor::Flip inside Process: the draws of this frame are still in
+        // the command processor's DebugCounters batch, and the row must hold them.
+        Require(name, "frame row",
+                value("partial") == 0 && value("kind") == 0 && value("dc") == 1 &&
+                    value("draws") == 3 && value("indirect_draws") == 0 &&
+                    value("cp_fault_w") == 1 && value("guest_fault_w") == 1 &&
+                    value("rec_fault_w") == 0 && value("cp_fault_r") == 0 &&
+                    value("gpu_faults") == 2 && value("bda_calls") >= 1 && value("wall_ns") > 0 &&
+                    value("walker_unread") == 0,
+                "a frame's row does not hold its three draws and its two write faults");
+        Require(name, "classified draws",
+                chain ? value("cb_draws") == 3 && value("cb_none") == 1 &&
+                            value("cb_setctx") == 1 && value("cx_writes") >= 2 &&
+                            value("packets") >= 7
+                      : value("cb_draws") == 0 && value("packets") == 0,
+                "the classifier did not see three draws, one of them with an empty gap");
+        Require(name, "draws checked against the serial",
+                value("vf_draws") == (verify && chain ? 3u : 0u),
+                "the per-draw serial check ran outside the verify mode, or not on every draw");
+        if (draw_chain) {
+          // The second draw takes the first one's targets; the third misses on the serial alone
+          // (the register write between them changes no target register).
+          Require(name, "draw chain",
+                  value("chain_taken") == 1 && value("tm_serial_rest_ok") >= 1 &&
+                      value("tm_serial_rest_tgt_same") >= (chain ? 1u : 0u) &&
+                      value("tm_serial_rest_tgt_same") <= value("tm_serial_rest_ok"),
+                  "the chained draw or the serial miss a finer serial recovers was not counted");
+        }
+        rec_runs += value("rec_runs");
+        emit_packets += value("emit_pd_packets");
+        mat_calls += value("mat_calls");
+        serial_rest += value("tm_serial_rest_ok");
+      } else {
+        Require(name, "submitted flip row",
+                rows == first_whole + frames && value("kind") == 1 && value("partial") == 0 &&
+                    value("draws") == 0 && value("cb_draws") == 0,
+                "the row of the submitted flip is not a row of CommandProcessor::PrepareCpuFlip");
+      }
+      rows++;
+    }
+    Require(name, "row count", rows == frames + (collects ? 2u : 1u),
+            "not one row for every native flip and one for the submitted flip");
+    Require(name, "materialization", mat_calls >= frames,
+            "the draws' resource materialization was not counted");
+    // The record thread runs only with AbSwitch RECORD_THREAD (a run is counted in the row in
+    // which it ends). These draws bind no resource: no push-descriptor packet is expected.
+    Require(name, "record thread",
+            Common::AbSwitch::Enabled(Common::AbSwitch::RECORD_THREAD) ? rec_runs >= frames - 1u
+                                                                        : rec_runs == 0,
+            "the record thread's runs were not counted with its switch, or counted without it");
+    Require(name, "push packets", emit_packets == 0,
+            "push-descriptor packets were counted for draws that bind no resource");
+    std::printf("flip-stats-draw: rec_runs=%llu emit_pd_packets=%llu mat_calls=%llu "
+                "tm_serial_rest_ok=%llu\n",
+                static_cast<unsigned long long>(rec_runs),
+                static_cast<unsigned long long>(emit_packets),
+                static_cast<unsigned long long>(mat_calls),
+                static_cast<unsigned long long>(serial_rest));
+  } else {
+    Require(name, "off", !FS::Collecting(), "statistics were collected without the switch");
+  }
+  Require(name, "release",
+          LibKernel::Memory::KernelMunmap(base, memory_size) == 0 &&
+              LibKernel::Memory::KernelReleaseDirectMemory(direct, memory_size) == 0,
+          "guest allocation release failed");
+  const char *mode_name = mode == FS::Mode::Off      ? "off"
+                          : mode == FS::Mode::Verify ? "verify"
+                          : mode == FS::Mode::Ab     ? (ab_on ? "ab, carrier set" : "ab, carrier clear")
+                                                     : "on";
+  std::printf("flip-stats-draw: mode=%s frames=%d handled_faults=%llu rows=%llu draw_chain=%d\n",
+              mode_name, frames + 1, static_cast<unsigned long long>(handled_faults),
+              static_cast<unsigned long long>(rows), draw_chain ? 1 : 0);
+  std::printf("[gpu]     %-32s ok\n", name);
+}
+
 // Device information by handle checks the handle, then clears the output
 // before it checks that the library is initialized. No reprojection pass runs
 // on the host, so every status field is zero once reprojection is initialized.
@@ -58928,6 +72389,185 @@ void CheckPm4WriteDataGds(VulkanHarness &vulkan) {
   std::printf("[gpu]     %-32s ok\n", name);
 }
 
+// KYTY_CP_WRITE_NOFAULT (package W3, 2026-12-24): a command-processor store to a read-only
+// tracked page takes no exception (this process has no handler for one: it would end the test)
+// and leaves the state the write fault's handler leaves. The old path is the handler call the
+// exception would make, RenderContext::HandleFault, followed by the same store.
+void CheckCpWriteNoFault(VulkanHarness &vulkan) {
+  constexpr const char *name = "CpWriteNoFault";
+  namespace Memory = Libs::LibKernel::Memory;
+  constexpr auto page = BufferCache::CACHING_PAGESIZE;
+  constexpr auto tracker_page = TRACKER_PAGE_SIZE;
+  constexpr uint64_t size = 4 * page;
+  constexpr uint64_t tracker_pages = size / tracker_page;
+  struct Outcome {
+    // Per tracker page: CPU-dirty | writable << 1, after the stores and after the next
+    // synchronization.
+    std::vector<uint8_t> state;
+    std::vector<uint32_t> stored;
+    uint64_t copies = 0, bytes = 0, checks = 0, prepared = 0;
+  };
+  // no_fault: the stores' scopes make the handler calls (else the test makes them, as the
+  // exception handler would). mode: RenderContext::CP_WRITE_* (0 off, 1 on, 3 ab).
+  const auto run = [&](bool no_fault, uint8_t mode) {
+    Outcome outcome;
+    int64_t direct = -1;
+    void *mapped = nullptr;
+    Require(name, "allocation",
+            Memory::KernelAllocateDirectMemory(0, Memory::KernelGetDirectMemorySize(), size,
+                                               page, 0, &direct) == 0 &&
+                Memory::KernelMapDirectMemory(&mapped, size, 0x3, 0, direct, page) == 0,
+            "guest allocation failed");
+    const auto base = reinterpret_cast<uint64_t>(mapped);
+    auto *words = static_cast<uint32_t *>(mapped);
+    std::fill_n(words, size / sizeof(uint32_t), 0x12345678u);
+    {
+      RenderContext context(vulkan.RuntimeContext());
+      auto &scheduler = context.GetCommandScheduler();
+      auto &cache = context.GetBufferCache();
+      HW::Context registers{};
+      HW::UserConfig user_config{};
+      HW::Shader shaders{};
+      scheduler.Begin(registers, user_config, shaders);
+      context.InitializeGpu(nullptr);
+      context.SetCpWriteModeForTest(mode);
+      Require(name, "mode", context.CpWriteNoFault() == no_fault,
+              "the switch is not in the state the run expects");
+      context.MapMemory(base, size);
+      (void)cache.FindBuffer(base, size);
+      context.RequestBdaSync();
+      context.PrepareBda();
+      const auto writable = [&](uint64_t index) {
+#if KYTY_PLATFORM == KYTY_PLATFORM_WINDOWS
+        MEMORY_BASIC_INFORMATION info{};
+        Require(name, "query",
+                VirtualQuery(reinterpret_cast<void *>(base + index * tracker_page), &info,
+                             sizeof(info)) != 0,
+                "VirtualQuery failed");
+        return info.Protect == PAGE_READWRITE;
+#else
+        return cache.IsRegionCpuModified(base + index * tracker_page, tracker_page);
+#endif
+      };
+      const auto snapshot = [&] {
+        for (uint64_t index = 0; index < tracker_pages; index++) {
+          outcome.state.push_back(static_cast<uint8_t>(
+              (cache.IsRegionCpuModified(base + index * tracker_page, tracker_page) ? 1 : 0) |
+              (writable(index) ? 2 : 0)));
+        }
+      };
+      snapshot();
+      Require(name, "tracked",
+              std::all_of(outcome.state.begin(), outcome.state.end(),
+                          [](uint8_t state) { return state == 0; }),
+              "the uploaded pages are not clean and read-only");
+      outcome.state.clear();
+      const auto copies = BufferCacheTestAccess::BdaTotals(cache).copies;
+      const auto bytes = BufferCacheTestAccess::BdaTotals(cache).bytes;
+      // The store's fault as the exception handler hands it over (old path), or nothing: the
+      // store's own scope makes the call (new path).
+      const auto fault = [&](uint64_t address) {
+        if (!no_fault) {
+          Require(name, "fault", context.HandleFault(PageFaultAccess::Write, address),
+                  "the write-fault handler refused a tracked page");
+        }
+      };
+      CommandProcessor processor(context, 0x20);
+      // WRITE_DATA of three DWORDs over the boundary of tracker pages 1 and 2.
+      const auto data_address = base + 2 * tracker_page - sizeof(uint32_t);
+      fault(data_address);
+      fault(base + 2 * tracker_page);
+      {
+        constexpr std::array<uint32_t, 3> data{0x11u, 0x22u, 0x33u};
+        std::array<uint32_t, 7> packet{};
+        CommandBufferLayout acb{packet.data(), packet.data() + packet.size(),
+                                packet.data(), packet.data() + packet.size(),
+                                nullptr, nullptr, 0};
+        Require(name, "packet",
+                Agc::AgcAcbWriteData(reinterpret_cast<Agc::CommandBuffer *>(&acb), 1, 0,
+                                     data_address, data.data(), 3, 0, 0) != nullptr,
+                "the WRITE_DATA packet was not built");
+        Pm4Execution execution;
+        Require(name, "write data",
+                processor.Process(execution, packet) == Pm4ProcessResult::Complete,
+                "WRITE_DATA did not complete");
+      }
+      // A 32-bit and a 64-bit end-of-pipe label on tracker pages 5 and 9.
+      const auto label32 = base + 5 * tracker_page + 16;
+      const auto label64 = base + 9 * tracker_page + 32;
+      fault(label32);
+      processor.ReleaseMem(1, 0, reinterpret_cast<void *>(label32), 0x44u, 0, false);
+      fault(label64);
+      processor.ReleaseMem(2, 0, reinterpret_cast<void *>(label64), 0x0000006600000055ull, 0,
+                           false);
+      // A second label on page 5, which is writable now: no fault, nothing to prepare.
+      processor.ReleaseMem(1, 0, reinterpret_cast<void *>(label32 + 4), 0x77u, 0, false);
+      // A 64-bit label over the boundary of tracker pages 10 and 11: one fault per page.
+      const auto straddle = base + 11 * tracker_page - sizeof(uint32_t);
+      fault(straddle);
+      fault(base + 11 * tracker_page);
+      processor.ReleaseMem(2, 0, reinterpret_cast<void *>(straddle), 0x0000009900000088ull, 0,
+                           false);
+      const auto word = [&](uint64_t address) {
+        return words[(address - base) / sizeof(uint32_t)];
+      };
+      outcome.stored = {word(data_address), word(data_address + 4), word(data_address + 8),
+                        word(label32),      word(label64),          word(label64 + 4),
+                        word(label32 + 4),  word(straddle),         word(straddle + 4)};
+      snapshot();
+      context.RequestBdaSync();
+      context.PrepareBda();
+      snapshot();
+      outcome.copies = BufferCacheTestAccess::BdaTotals(cache).copies - copies;
+      outcome.bytes = BufferCacheTestAccess::BdaTotals(cache).bytes - bytes;
+      outcome.checks = context.GetCpWriteTotals().checks;
+      outcome.prepared = context.GetCpWriteTotals().prepared;
+      scheduler.Finish();
+      context.UnmapMemory(base, size);
+      scheduler.Finish();
+    }
+    Require(name, "release",
+            Memory::KernelMunmap(base, size) == 0 &&
+                Memory::KernelReleaseDirectMemory(direct, size) == 0,
+            "guest allocation release failed");
+    return outcome;
+  };
+  const auto old_path = run(false, RenderContext::CP_WRITE_OFF);
+  const auto new_path = run(true, RenderContext::CP_WRITE_ON);
+  std::vector<uint8_t> expected(2 * tracker_pages, 0);
+  for (const uint64_t index : {1u, 2u, 5u, 9u, 10u, 11u}) {
+    expected[index] = 3; // CPU-dirty and writable after the stores; clean again after the sync.
+  }
+  const std::vector<uint32_t> stored{0x11u, 0x22u, 0x33u, 0x44u, 0x55u,
+                                     0x66u, 0x77u, 0x88u, 0x99u};
+  Require(name, "old path",
+          old_path.state == expected && old_path.stored == stored && old_path.checks == 0 &&
+              old_path.prepared == 0 && old_path.bytes == 6 * tracker_page,
+          "the fault handler's path did not leave the expected state");
+  Require(name, "same state",
+          new_path.state == old_path.state && new_path.stored == old_path.stored &&
+              new_path.copies == old_path.copies && new_path.bytes == old_path.bytes,
+          "a prepared store left another tracker state or upload than the faulting path");
+  // Five stores looked at; the one to the page that was writable called no handler.
+  Require(name, "prepared",
+          new_path.checks == 5 && new_path.prepared == 6,
+          "the stores did not prepare exactly the six read-only pages they wrote");
+  // =ab follows AbSwitch bit 40 (DEFER_GUEST_COPIES, which no code reads).
+  const auto previous = Common::AbSwitch::Mask();
+  const auto carrier = uint64_t{1} << Common::AbSwitch::DEFER_GUEST_COPIES;
+  Common::AbSwitch::g_mask.store(previous & ~carrier, std::memory_order_relaxed);
+  const auto ab_off = run(false, RenderContext::CP_WRITE_AB);
+  Common::AbSwitch::g_mask.store(previous | carrier, std::memory_order_relaxed);
+  const auto ab_on = run(true, RenderContext::CP_WRITE_AB);
+  Common::AbSwitch::g_mask.store(previous, std::memory_order_relaxed);
+  Require(name, "ab",
+          ab_off.state == old_path.state && ab_off.stored == stored && ab_off.checks == 0 &&
+              ab_on.state == old_path.state && ab_on.stored == stored && ab_on.checks == 5 &&
+              ab_on.prepared == 6,
+          "the ab mode did not follow AbSwitch bit 40");
+  std::printf("[gpu]     %-32s ok\n", name);
+}
+
 void CheckPm4DmaDataAddress(RenderContext &renderer) {
   constexpr const char *name = "Pm4DmaDataAddress";
   namespace Memory = Libs::LibKernel::Memory;
@@ -59059,7 +72699,21 @@ int main(int argc, char **argv) {
   using namespace Libs::Graphics;
 
   std::setvbuf(stdout, nullptr, _IONBF, 0);
+  // Before anything reads the guard settings (each is read once per process).
+  const bool loop_guard_hash_only = argc == 2 && std::strcmp(argv[1], "--loop-guard-hash-only") == 0;
+  if (loop_guard_hash_only) {
+#if defined(_WIN32)
+    _putenv_s("KYTY_LOOP_GUARD", "100000");
+    _putenv_s("KYTY_LOOP_GUARD_HASH", LoopGuardTestHashes);
+#else
+    setenv("KYTY_LOOP_GUARD", "100000", 1);
+    setenv("KYTY_LOOP_GUARD_HASH", LoopGuardTestHashes, 1);
+#endif
+  }
   EnsureConfigInitialized();
+  // KYTY_SRT_WAIT_FIX is parsed once, with the AbSwitch mask of that moment (an `ab` on a live
+  // carrier is refused): here that is the exported mask, not one a fixture has set.
+  (void)ShaderRecompiler::IR::SrtWaitFixState();
   CheckLeastRecentlyUsedCacheOrdering();
   if (argc == 3 && std::strcmp(argv[1], "--decode-shader") == 0) {
     auto *file = std::fopen(argv[2], "rb");
@@ -59147,6 +72801,110 @@ int main(int argc, char **argv) {
     RunCase(&vulkan, CvtPkrtzF16F32SdwaAndOutputModifiers());
     return 0;
   }
+  if (argc == 2 && std::strcmp(argv[1], "--float-spirv-hash-only") == 0) {
+    // KYTY_RELAXED_FLOAT: the emitted words of float-heavy modules per float mode, to compare
+    // two builds of the emitter bit for bit. No device is used.
+    for (const auto &mode : FloatSpirvModes) {
+      for (auto test :
+           {VectorMinMaxF32NanAndSignedZeroEdges(), VectorMinMaxF32RuntimeEdges(32),
+            VectorMinMaxF32RuntimeEdges(64), VectorMed3F32NanUsesMin3Path(32),
+            VectorMed3F32NanUsesMin3Path(64), VectorSpecialF32FlushesDenormalInputs(),
+            VectorCompareF32DenormalModes(0xc0), VectorCompareF32DenormalModes(0xe0),
+            VectorCompareF32ExposureGuard(), VectorSinCosMaxFiniteSpecialCases(),
+            VectorMadF32FlushesDenorms(), VectorFloatSpecialOps(), VectorFloatArithmeticOps(),
+            VectorFloatConversionOps(), VectorMinMaxF64CapturedAndEdges(),
+            VectorF64WideningConversions(), RelaxedFloatNativeOps()}) {
+        // Checks that hold for one mode only do not belong to the comparison.
+        test.required_spirv.clear();
+        test.forbidden_spirv.clear();
+        // Only mode 3 declares the host flush, with its capability, and only where the guest
+        // flushes single-precision input denormals (float mode bit 4 clear).
+        const bool declares =
+            mode.profile.relaxed_float == 3 && (test.compute_info.float_mode & 0x10u) == 0;
+        (declares ? test.required_spirv : test.forbidden_spirv) = {
+            "OpCapability DenormFlushToZero", "DenormFlushToZero 32"};
+        test.max_spirv_words = 0;
+        test.profile = &mode.profile;
+        for (const u32 subgroup : {32u, 64u}) {
+          const auto compiled = CompileCase(test, subgroup);
+          std::printf("[spirv] %-40s mode=%-7s subgroup=%u words=%zu xxh3=%016llx\n", test.name,
+                      mode.name, subgroup, compiled.spirv.size(),
+                      static_cast<unsigned long long>(XXH3_64bits(
+                          compiled.spirv.data(), compiled.spirv.size() * sizeof(u32))));
+        }
+      }
+    }
+    return 0;
+  }
+  if (argc == 2 && std::strcmp(argv[1], "--float-mode-observe-only") == 0) {
+    // KYTY_RELAXED_FLOAT: what this device computes under each float mode for the cases whose
+    // emitted code the relaxed modes change. The exact mode must give each case's expected
+    // words; the other modes are compared word by word with the exact mode's readback and
+    // reported: a difference there is the mode's known risk, not a failure. Mode 3 is run when
+    // the device has the 32-bit DenormFlushToZero mode.
+    VulkanHarness vulkan;
+    const bool flush_supported = vulkan.SupportsDenormFlushFloat32();
+    std::printf("[float-mode] device: denorm flush float32 usable=%d, preserve float32=%d, "
+                "independence=%u (0 = 32-bit only, 1 = all, 2 = none)\n",
+                flush_supported, vulkan.DenormPreserveFloat32(), vulkan.DenormIndependence());
+    u32 differing_cases[4] = {};
+    for (auto test :
+         {VectorMinMaxF32NanAndSignedZeroEdges(), VectorMinMaxF32RuntimeEdges(32),
+          VectorMinMaxF32RuntimeEdges(64), VectorMed3F32NanUsesMin3Path(32),
+          VectorMed3F32NanUsesMin3Path(64), VectorSpecialF32FlushesDenormalInputs(),
+          VectorCompareF32DenormalModes(0xc0), VectorCompareF32DenormalModes(0xe0),
+          VectorCompareF32ExposureGuard(), VectorSinCosMaxFiniteSpecialCases(),
+          VectorMadF32FlushesDenorms(), VectorFloatSpecialOps(), VectorFloatArithmeticOps(),
+          VectorMinMaxF64CapturedAndEdges(), FloatModeRuntimeDenormals(),
+          RelaxedFloatNativeOps()}) {
+      // These two have no words that the exact mode must give.
+      const bool has_expected = std::strcmp(test.name, "FloatModeRuntimeDenormals") != 0 &&
+                                std::strcmp(test.name, "RelaxedFloatNativeOps") != 0;
+      test.required_spirv.clear();
+      test.forbidden_spirv.clear();
+      test.max_spirv_words = 0;
+      std::vector<u32> exact;
+      for (const auto &mode : FloatSpirvModes) {
+        if (mode.profile.relaxed_float == 3 && !flush_supported) {
+          continue;
+        }
+        test.profile = &mode.profile;
+        g_float_observe = {.active = true};
+        RunCase(&vulkan, test);
+        const auto actual = std::move(g_float_observe.actual);
+        g_float_observe = {};
+        if (mode.profile.relaxed_float == 0) {
+          if (has_expected) {
+            CompareWords(test, "exact mode readback", test.expected, actual);
+          }
+          exact = actual;
+        }
+        u32 differ = 0;
+        std::string detail;
+        for (size_t i = 0; i < actual.size() && i < exact.size(); i++) {
+          if (actual[i] != exact[i] && ++differ <= 16) {
+            detail += fmt::format(" [{}]{:08x}>{:08x}", i, exact[i], actual[i]);
+          }
+        }
+        differing_cases[mode.profile.relaxed_float] += differ != 0;
+        std::printf("[float-mode] %-38s mode=%-8s words=%zu differ=%u%s\n", test.name,
+                    mode.name, actual.size(), differ, detail.c_str());
+        if (std::strcmp(test.name, "FloatModeRuntimeDenormals") == 0) {
+          std::string words;
+          for (const u32 word : actual)
+            words += fmt::format(" {:08x}", word);
+          std::printf("[float-mode] %-38s mode=%-8s readback:%s\n", test.name, mode.name,
+                      words.c_str());
+        }
+      }
+    }
+    std::printf("[float-mode] cases that differ from the exact mode: relaxed=%u cmpexact=%u "
+                "flush=%u%s\n",
+                differing_cases[1], differing_cases[2], differing_cases[3],
+                flush_supported ? "" : " (flush mode not run: the device does not report it)");
+    std::printf("[gpu]     FloatModeObserve                 ok\n");
+    return 0;
+  }
   if (argc == 2 && std::strcmp(argv[1], "--relaxed-float-only") == 0) {
     VulkanHarness vulkan;
     RunCase(&vulkan, RelaxedFloatNativeOps());
@@ -59180,6 +72938,15 @@ int main(int argc, char **argv) {
   if (argc == 2 && std::strcmp(argv[1], "--program-id-only") == 0) {
     VulkanHarness vulkan;
     CheckStableProgramIds(vulkan);
+    return 0;
+  }
+  if (argc == 2 && std::strcmp(argv[1], "--loop-guard-reference-only") == 0) {
+    PrintLoopGuardReference();
+    return 0;
+  }
+  if (loop_guard_hash_only) {
+    VulkanHarness vulkan;
+    CheckLoopGuardHashFilter(vulkan, argv[0]);
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--shader-cache-only") == 0) {
@@ -59504,6 +73271,21 @@ int main(int argc, char **argv) {
     vulkan.CheckImageEdgeWrites();
     return 0;
   }
+  if (argc == 2 && std::strcmp(argv[1], "--stale-refresh-census-only") == 0) {
+    VulkanHarness vulkan;
+    vulkan.CheckStaleRefreshCensus();
+    return 0;
+  }
+  if (argc == 2 && std::strcmp(argv[1], "--refresh-census-only") == 0) {
+    VulkanHarness vulkan;
+    vulkan.CheckRefreshCensus();
+    return 0;
+  }
+  if (argc == 2 && std::strcmp(argv[1], "--refresh-skip-only") == 0) {
+    VulkanHarness vulkan;
+    vulkan.CheckRefreshSkip();
+    return 0;
+  }
   if (argc == 2 && std::strcmp(argv[1], "--depth-bits-only") == 0) {
     VulkanHarness vulkan;
     vulkan.CheckDepthBitsCopy();
@@ -59782,6 +73564,26 @@ int main(int argc, char **argv) {
     vulkan.CheckHostImageAllocation();
     return 0;
   }
+  if (argc == 2 && std::strcmp(argv[1], "--vma-trace-only") == 0) {
+    VulkanHarness vulkan;
+    vulkan.CheckVmaTracedFunctions();
+    return 0;
+  }
+  if (argc == 2 && std::strcmp(argv[1], "--image-reclaim-only") == 0) {
+    VulkanHarness vulkan;
+    vulkan.CheckImageReclaim();
+    return 0;
+  }
+  if (argc == 2 && std::strcmp(argv[1], "--image-reclaim-gc-only") == 0) {
+    VulkanHarness vulkan;
+    vulkan.CheckImageReclaimCollectors();
+    return 0;
+  }
+  if (argc == 2 && std::strcmp(argv[1], "--vk-free-thread-probe-only") == 0) {
+    VulkanHarness vulkan;
+    vulkan.CheckVkFreeThreadProbe();
+    return 0;
+  }
   if (argc == 2 && std::strcmp(argv[1], "--reset-queue-only") == 0) {
     VulkanHarness vulkan;
     CheckPm4ResetQueue(vulkan.RuntimeRenderer());
@@ -59943,6 +73745,14 @@ int main(int argc, char **argv) {
     VulkanHarness vulkan;
     vulkan.CheckVideoOutHdr10ToSdr();
     return 0;
+  }
+  if (argc == 2 && (std::strcmp(argv[1], "--bda-protect-inject-widen-only") == 0 ||
+                    std::strcmp(argv[1], "--bda-protect-inject-narrow-only") == 0)) {
+    // Expected to end with the verify mode's MISMATCH line and a failure exit code.
+    VulkanHarness vulkan;
+    vulkan.m_bda_inject = std::strstr(argv[1], "widen") != nullptr ? 1 : 2;
+    vulkan.CheckBdaProtectBatch();
+    return 1;
   }
   if (argc == 2 && std::strcmp(argv[1], "--gpu-command-lane-only") == 0) {
     VulkanHarness vulkan;
@@ -60202,6 +74012,17 @@ int main(int argc, char **argv) {
     CheckDynamicRenderingState();
     return 0;
   }
+  if (argc == 2 && (std::strcmp(argv[1], "--shadow-rate-only") == 0 ||
+                    std::strcmp(argv[1], "--shadow-rate-d16-only") == 0 ||
+                    std::strcmp(argv[1], "--shadow-rate-viewports-only") == 0)) {
+    // KYTY_SHADOW_RATE: the case passes with the switch unset and with every value of it.
+    VulkanHarness vulkan;
+    vulkan.CheckShadowRateAtlas(std::strcmp(argv[1], "--shadow-rate-only") == 0
+                                    ? Prospero::DepthFormat::kZ32F
+                                    : Prospero::DepthFormat::kZ16,
+                                std::strcmp(argv[1], "--shadow-rate-viewports-only") == 0);
+    return 0;
+  }
   if (argc == 2 && std::strcmp(argv[1], "--polygon-mode-only") == 0) {
     VulkanHarness vulkan;
     vulkan.CheckRasterization(false);
@@ -60224,6 +74045,7 @@ int main(int argc, char **argv) {
     CheckPs5GameExampleImageClearRuntimeShape();
     VulkanHarness vulkan;
     vulkan.CheckComputeMetaClearClassification();
+    vulkan.CheckComputeMetaClearGuard();
     vulkan.CheckNativeIndirectDispatch();
     vulkan.CheckRenderExecutorColorVolumeDiscovery();
     vulkan.CheckRenderExecutorColorMetadataClear();
@@ -60231,9 +74053,67 @@ int main(int argc, char **argv) {
     vulkan.CheckRenderExecutorStencilBindingDiscovery();
     return 0;
   }
+  if (argc == 2 && std::strcmp(argv[1], "--meta-clear-guard-only") == 0) {
+    VulkanHarness vulkan;
+    vulkan.CheckComputeMetaClearClassification();
+    vulkan.CheckComputeMetaClearGuard();
+    return 0;
+  }
   if (argc == 2 && std::strcmp(argv[1], "--native-indirect-only") == 0) {
     VulkanHarness vulkan;
     vulkan.CheckNativeIndirectDispatch();
+    return 0;
+  }
+  if (argc == 2 && std::strcmp(argv[1], "--dispatch-dims-gpu-only") == 0) {
+    VulkanHarness vulkan;
+    vulkan.CheckDispatchDimsGpu();
+    return 0;
+  }
+  if (argc == 2 && std::strcmp(argv[1], "--cx-regs-clean-only") == 0) {
+    VulkanHarness vulkan;
+    vulkan.CheckCxRegsCleanTable();
+    return 0;
+  }
+  if (argc == 2 && std::strcmp(argv[1], "--chain-class-only") == 0) {
+    VulkanHarness vulkan;
+    CheckChainClassRegisters(vulkan.RuntimeRenderer());
+    vulkan.CheckChainClassDraws();
+    vulkan.CheckChainClassConsumers();
+    return 0;
+  }
+  // The class table against the consumers, alone; and with a class narrowed by the emulator's
+  // KYTY_CHAIN_CLASS_FAULT (with KYTY_CHAIN_CLASS=1), which the test must notice.
+  if (argc == 2 && (std::strcmp(argv[1], "--chain-class-consumers-only") == 0 ||
+                    std::strcmp(argv[1], "--chain-class-consumers-fault-only") == 0)) {
+    VulkanHarness vulkan;
+    vulkan.CheckChainClassConsumers(
+        std::strcmp(argv[1], "--chain-class-consumers-fault-only") == 0);
+    return 0;
+  }
+  // The other two parts of --chain-class-only, each alone.
+  if (argc == 2 && std::strcmp(argv[1], "--chain-class-registers-only") == 0) {
+    VulkanHarness vulkan;
+    CheckChainClassRegisters(vulkan.RuntimeRenderer());
+    return 0;
+  }
+  if (argc == 2 && std::strcmp(argv[1], "--chain-class-draws-only") == 0) {
+    VulkanHarness vulkan;
+    vulkan.CheckChainClassDraws();
+    return 0;
+  }
+  // The pass of --chain-class-only with one serial move left out, which the environment
+  // variable KYTY_CHAIN_CLASS_TEST_FAULT names: the picture must differ (then the status is 0),
+  // or, with -verify-, KYTY_CHAIN_CLASS=verify must end the process (status 321).
+  if (argc == 2 && (std::strcmp(argv[1], "--chain-class-fault-only") == 0 ||
+                    std::strcmp(argv[1], "--chain-class-verify-fault-only") == 0)) {
+    const char *fault = std::getenv("KYTY_CHAIN_CLASS_TEST_FAULT");
+    if (fault == nullptr) {
+      std::fprintf(stderr, "KYTY_CHAIN_CLASS_TEST_FAULT is not set\n");
+      return 2;
+    }
+    VulkanHarness vulkan;
+    vulkan.CheckChainClassDraws(
+        fault, std::strcmp(argv[1], "--chain-class-verify-fault-only") == 0);
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--ordered-dispatch-only") == 0) {
@@ -60266,12 +74146,240 @@ int main(int argc, char **argv) {
     CheckDepthTargetFootprints();
     return 0;
   }
+  if (argc == 2 && std::strcmp(argv[1], "--flip-stats-only") == 0) {
+    VulkanHarness vulkan;
+    vulkan.CheckFlipStats();
+    return 0;
+  }
+  if (argc == 2 && std::strcmp(argv[1], "--ab-trial-only") == 0) {
+    VulkanHarness vulkan;
+    vulkan.CheckAbTrial();
+    return 0;
+  }
+  // Expected to end inside the emulator's verifier (KYTY_FLIP_STATS=verify), not to return.
+  if (argc == 2 && std::strcmp(argv[1], "--flip-stats-inject-bucket-only") == 0) {
+    VulkanHarness vulkan;
+    vulkan.CheckFlipStats(1);
+    return 0;
+  }
+  if (argc == 2 && std::strcmp(argv[1], "--flip-stats-inject-protect-only") == 0) {
+    VulkanHarness vulkan;
+    vulkan.CheckFlipStats(2);
+    return 0;
+  }
+  // KYTY_VBLANK_FLIP0 / KYTY_FLIP_ON_READY: the present thread's ticks by flip rate.
+  if (argc == 2 && std::strcmp(argv[1], "--vblank-flip0-only") == 0) {
+    CheckVblankFlip0();
+    return 0;
+  }
+  // KYTY_FLIP_EVENT_EARLY: the flip event at the request, the flips in flight, the order.
+  if (argc == 2 && std::strcmp(argv[1], "--flip-event-early-only") == 0) {
+    CheckFlipEventEarly();
+    return 0;
+  }
+  // Real draws, real faults and real flips (CommandProcessor::Flip and PrepareCpuFlip).
+  if (argc == 2 && std::strcmp(argv[1], "--flip-stats-draw-only") == 0) {
+    CheckFlipStatsDraw();
+    return 0;
+  }
+  // Expected to end inside the emulator's verifier (KYTY_FLIP_STATS=verify), not to return.
+  if (argc == 2 && std::strcmp(argv[1], "--flip-stats-draw-inject-fault-only") == 0) {
+    CheckFlipStatsDraw(1);
+    return 0;
+  }
+  if (argc == 2 && std::strcmp(argv[1], "--flip-stats-draw-inject-chain-only") == 0) {
+    CheckFlipStatsDraw(2);
+    return 0;
+  }
+  if (argc == 2 && std::strcmp(argv[1], "--flip-stats-draw-inject-serial-only") == 0) {
+    CheckFlipStatsDraw(3);
+    return 0;
+  }
+  if (argc == 2 && std::strcmp(argv[1], "--bda-protect-batch-only") == 0) {
+    VulkanHarness vulkan;
+    vulkan.CheckBdaProtectBatch();
+    return 0;
+  }
+  if (argc == 2 && std::strcmp(argv[1], "--cp-write-nofault-only") == 0) {
+    VulkanHarness vulkan;
+    CheckCpWriteNoFault(vulkan);
+    return 0;
+  }
   if (argc == 2 && std::strcmp(argv[1], "--bda-page-table-only") == 0) {
     VulkanHarness vulkan;
     vulkan.CheckBdaPageTableUploads();
     vulkan.CheckBdaSyncUploads();
     vulkan.CheckFaultBufferScan();
     vulkan.CheckFaultRecordsOverflow();
+    return 0;
+  }
+  if (argc == 2 && std::strcmp(argv[1], "--protect-probe-only") == 0) {
+    // KYTY_PROTECT_PROBE: each mode makes its calls at the asked rate; the fault mode takes its
+    // faults through the production exception route. No GPU is used.
+    namespace Probe = Libs::Graphics::ProtectProbe;
+    Require("ProtectProbe", "fault handler",
+            Common::HostException::InstallHandler(Loader::KytyExceptionHandler),
+            "failed to install the production guest-memory fault route");
+    Require("ProtectProbe", "syntax",
+            !Probe::Start("fast,up") && !Probe::Start("100") && !Probe::Start("100,down") &&
+                !Probe::Start("100,up,abc"),
+            "a malformed KYTY_PROTECT_PROBE started a probe");
+    struct Case {
+      const char *spec;
+      bool tightens_often;
+      bool faults;
+    };
+    for (const Case test : {Case{"20000,pair", true, false}, Case{"20000,up", false, false},
+                            Case{"20000,fault", false, true}, Case{"0,up", false, false},
+                            Case{"20000,up,ab", false, false}}) {
+      const auto &stats = Probe::GetStats();
+      const auto tighten = stats.tighten_calls.load();
+      const auto loosen = stats.loosen_calls.load();
+      const auto faults = stats.faults.load();
+      Require("ProtectProbe", test.spec, Probe::Start(test.spec), "the probe did not start");
+      std::this_thread::sleep_for(std::chrono::milliseconds(600));
+      Probe::Stop();
+      const auto made_tighten = stats.tighten_calls.load() - tighten;
+      const auto made_loosen = stats.loosen_calls.load() - loosen;
+      const auto made_faults = stats.faults.load() - faults;
+      std::printf("[probe]   %-14s tighten=%llu loosen=%llu faults=%llu in 0.6 s\n", test.spec,
+                  static_cast<unsigned long long>(made_tighten),
+                  static_cast<unsigned long long>(made_loosen),
+                  static_cast<unsigned long long>(made_faults));
+      const bool idle = std::strncmp(test.spec, "0,", 2) == 0 ||
+                        std::strstr(test.spec, ",ab") != nullptr; // The carrier bit is clear.
+      if (idle) {
+        Require("ProtectProbe", test.spec, made_tighten + made_loosen + made_faults == 0,
+                "a control phase made protection calls");
+        continue;
+      }
+      const auto expected = test.tightens_often ? 5000u : 10000u; // 20000/s for about 0.55 s
+      Require("ProtectProbe", test.spec,
+              made_loosen > expected / 2 && made_loosen < expected * 3 / 2 &&
+                  (test.tightens_often ? made_tighten == made_loosen
+                                       : made_tighten >= 1 && made_tighten <= 20) &&
+                  (test.faults ? made_faults == made_loosen : made_faults == 0),
+              "the probe did not make its calls at the asked rate");
+    }
+    std::printf("[probe]   %-14s ok\n", "ProtectProbe");
+    return 0;
+  }
+  if (argc == 2 && std::strcmp(argv[1], "--fault-ahead-only") == 0) {
+    VulkanHarness vulkan;
+    vulkan.CheckFaultAhead();
+    return 0;
+  }
+  if (argc == 2 && std::strcmp(argv[1], "--fault-ahead-verify-death") == 0) {
+    // Must end with the verifier's line and a failure exit code.
+    VulkanHarness vulkan;
+    vulkan.CheckFaultAhead(true);
+    return 0;
+  }
+  if (argc == 2 && std::strcmp(argv[1], "--buffer-regrow-only") == 0) {
+    VulkanHarness vulkan;
+    vulkan.CheckBufferRegrow();
+    return 0;
+  }
+  if (argc == 2 && std::strcmp(argv[1], "--chunked-upload-only") == 0) {
+    VulkanHarness vulkan;
+    vulkan.CheckChunkedBdaUpload();
+    return 0;
+  }
+  if (argc == 2 && std::strcmp(argv[1], "--read-wait-stats-only") == 0) {
+    VulkanHarness vulkan;
+    vulkan.CheckReadWaitStats();
+    return 0;
+  }
+  if (argc == 2 && std::strcmp(argv[1], "--srt-wait-fix-only") == 0) {
+    VulkanHarness vulkan;
+    vulkan.CheckSrtWaitFix();
+    return 0;
+  }
+  if (argc == 2 && std::strcmp(argv[1], "--walker-batch-only") == 0) {
+    VulkanHarness vulkan;
+    vulkan.CheckWalkerBatch();
+    return 0;
+  }
+  // With KYTY_SRT_WAIT_FIX=verify this case has to exit with a "difference" line (and with
+  // verify-inject the case above has to, in its second stage).
+  if (argc == 2 && std::strcmp(argv[1], "--srt-wait-fix-detect-only") == 0) {
+    VulkanHarness vulkan;
+    vulkan.CheckSrtWaitFix(true);
+    return 0;
+  }
+  if (argc == 2 && std::strcmp(argv[1], "--unmap-package-only") == 0) {
+    VulkanHarness vulkan;
+    vulkan.CheckUnmapPackage(0);
+    return 0;
+  }
+  if (argc == 2 && std::strcmp(argv[1], "--unmap-ranged-verify-detect-priority-only") == 0) {
+    VulkanHarness vulkan;
+    vulkan.CheckUnmapPackage(1);
+    return 0;
+  }
+  if (argc == 2 && std::strcmp(argv[1], "--unmap-ranged-verify-detect-deferred-only") == 0) {
+    VulkanHarness vulkan;
+    vulkan.CheckUnmapPackage(2);
+    return 0;
+  }
+  if (argc == 2 && std::strcmp(argv[1], "--staged-invalidations-only") == 0) {
+    VulkanHarness vulkan;
+    vulkan.CheckStagedInvalidations(0);
+    return 0;
+  }
+  // These two have to exit with a "stage-inval-verify: UNSAFE" line.
+  if (argc == 2 && std::strcmp(argv[1], "--staged-invalidations-verify-detect-only") == 0) {
+    VulkanHarness vulkan;
+    vulkan.CheckStagedInvalidations(1);
+    return 0;
+  }
+  if (argc == 2 &&
+      std::strcmp(argv[1], "--staged-invalidations-verify-detect-ranged-only") == 0) {
+    VulkanHarness vulkan;
+    vulkan.CheckStagedInvalidations(2);
+    return 0;
+  }
+  if (argc == 2 && std::strcmp(argv[1], "--unmap-dead-census-only") == 0) {
+    VulkanHarness vulkan;
+    vulkan.CheckUnmapDeadCensus();
+    return 0;
+  }
+  if (argc == 2 && std::strcmp(argv[1], "--unmap-defer-only") == 0) {
+    VulkanHarness vulkan;
+    vulkan.CheckUnmapDefer(0);
+    return 0;
+  }
+  // --unmap-defer-detect-<1..5>-only: each has to exit with an "unmap-defer-verify: UNSAFE" line.
+  if (argc == 2 && std::strncmp(argv[1], "--unmap-defer-detect-", 21) == 0 &&
+      argv[1][21] >= '1' && argv[1][21] <= '5' && std::strcmp(argv[1] + 22, "-only") == 0) {
+    VulkanHarness vulkan;
+    vulkan.CheckUnmapDefer(argv[1][21] - '0');
+    return 0;
+  }
+  // A measurement (prints rates), not a case of the suite.
+  if (argc == 2 && std::strcmp(argv[1], "--in-place-read-rate-only") == 0) {
+    VulkanHarness vulkan;
+    vulkan.MeasureInPlaceReadRate();
+    return 0;
+  }
+  if (argc == 2 && std::strcmp(argv[1], "--guest-read-exact-only") == 0) {
+    VulkanHarness vulkan;
+    vulkan.CheckGuestReadExact(0);
+    return 0;
+  }
+  if (argc == 2 && std::strcmp(argv[1], "--guest-read-exact-verify-fault-only") == 0) {
+    VulkanHarness vulkan;
+    vulkan.CheckGuestReadExact(1);
+    return 0;
+  }
+  if (argc == 2 && std::strcmp(argv[1], "--guest-read-exact-store-verify-fault-only") == 0) {
+    VulkanHarness vulkan;
+    vulkan.CheckGuestReadExact(2);
+    return 0;
+  }
+  if (argc == 2 && std::strcmp(argv[1], "--cpu-gather-only") == 0) {
+    VulkanHarness vulkan;
+    vulkan.CheckCpuGather();
     return 0;
   }
   if (argc == 2 && std::strcmp(argv[1], "--buffer-cache-range-only") == 0) {
@@ -60483,6 +74591,7 @@ int main(int argc, char **argv) {
   CheckPm4MemSemaphore(vulkan.RuntimeRenderer());
   CheckPm4WorkloadBlocks(vulkan.RuntimeRenderer());
   CheckPm4WriteDataGds(vulkan);
+  CheckCpWriteNoFault(vulkan);
   CheckPm4DmaDataAddress(vulkan.RuntimeRenderer());
   CheckPm4RewindResume(vulkan.RuntimeRenderer());
   CheckEmbeddedFetchVertexOffset();
@@ -60534,6 +74643,7 @@ int main(int argc, char **argv) {
   vulkan.CheckResolveCache();
   vulkan.CheckGpuTilerCpuParity();
   vulkan.CheckNativeIndirectDispatch();
+  vulkan.CheckDispatchDimsGpu();
   CheckComputeLdsLimit(vulkan);
   CheckTessellationWaveSizes(vulkan);
   CheckStableProgramIds(vulkan);
@@ -60547,6 +74657,15 @@ int main(int argc, char **argv) {
   vulkan.CheckNullTextureDescriptors();
   vulkan.CheckBdaPageTableUploads();
   vulkan.CheckBdaSyncUploads();
+  vulkan.CheckFaultAhead();
+  vulkan.CheckBdaProtectBatch();
+  vulkan.CheckBufferRegrow();
+  vulkan.CheckChunkedBdaUpload();
+  vulkan.CheckReadWaitStats();
+  vulkan.CheckSrtWaitFix();
+  vulkan.CheckGuestReadExact(0);
+  vulkan.CheckCpuGather();
+  vulkan.CheckUnmapPackage(0);
   vulkan.CheckBvhMirror();
   vulkan.CheckRayQueryTraversal();
   vulkan.CheckFaultBufferScan();
@@ -60591,6 +74710,27 @@ int main(int argc, char **argv) {
   vulkan.CheckGpuSuspendPoint();
   vulkan.CheckGpuCommandLane();
   vulkan.CheckScalarLeafCall();
+  // KYTY_FLIP_STATS: the case reads its row file from row 0, and the cases above flip on command
+  // processor threads of their own. Inside the suite it therefore runs with the switch unset
+  // (nothing may be collected); the modes run through --flip-stats-only.
+  if (Common::FlipStats::GetMode() == Common::FlipStats::Mode::Off) {
+    vulkan.CheckFlipStats();
+  }
+  // KYTY_AB_TRIAL: the case puts the mask back and stops the trial, so it is the suite's last
+  // user of it.
+  vulkan.CheckAbTrial();
+  // KYTY_UNMAP_DEAD_CENSUS: a few 256 KiB blocks through the kernel layer, with its own
+  // RenderContext; here at the end for the reason given below.
+  vulkan.CheckUnmapDeadCensus();
+  // KYTY_UNMAP_DEFER: as the census, a few 256 KiB blocks through the kernel layer.
+  vulkan.CheckUnmapDefer(0);
+  // KYTY_STAGE_LARGE_INVALIDATION_READBACKS: after every other case. It uploads 160 MiB of guest
+  // memory whose every dword differs and leaves those bytes behind in released device memory;
+  // a case that reads a texel nothing has written yet passes only while that memory is zero.
+  // Run before ColorResolvePlacedTarget, that case read 0x0a90e354 (a guest dword of this one)
+  // from the unwritten base level of its target and failed. The mask is this case's only shared
+  // state: it sets and clears the carrier bit and puts the mask back, with the trial stopped.
+  vulkan.CheckStagedInvalidations(0);
   if (skipped_device_checks) {
     std::printf(
         "ShaderRecompilerComputeTests: device rasterization checks skipped, this "

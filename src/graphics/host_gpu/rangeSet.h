@@ -95,6 +95,24 @@ public:
 		}
 	}
 
+	// ForEachInRange with the begin of the whole range each part was cut from:
+	// func(begin, last, owner begin).
+	template <typename Func>
+	void ForEachInRangeOwned(uint64_t address, uint64_t size, Func&& func) const {
+		const auto end = End(address, size);
+		auto       it  = m_ranges.upper_bound(address);
+		if (it != m_ranges.begin()) {
+			--it;
+		}
+		for (; it != m_ranges.end() && it->first < end; ++it) {
+			const auto begin = std::max(address, it->first);
+			const auto last  = std::min(end, it->second);
+			if (begin < last) {
+				func(begin, last, it->first);
+			}
+		}
+	}
+
 	[[nodiscard]] bool Empty() const { return m_ranges.empty(); }
 
 	// The range holding `address` as {begin, end}, or {0, 0}.

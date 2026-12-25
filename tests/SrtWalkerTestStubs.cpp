@@ -21,7 +21,8 @@ bool TryReadBacking(uint64_t /*vaddr*/, void* /*data*/, uint64_t /*size*/) {
 	return false;
 }
 
-bool HandleGpuFault(Graphics::PageFaultAccess /*access*/, uint64_t /*fault_vaddr*/) noexcept {
+bool HandleGpuFault(Graphics::PageFaultAccess /*access*/, uint64_t /*fault_vaddr*/,
+                    uint64_t /*fault_rip*/) noexcept {
 	return false;
 }
 
@@ -34,6 +35,11 @@ void TraceGpuDirtyRead(const char* /*what*/, uint64_t /*vaddr*/) noexcept {}
 uint64_t GuestMapEpoch() noexcept { return 0; }
 
 bool GpuWriteInFlightAt(uint64_t /*vaddr*/) noexcept { return false; }
+
+GpuExactRead TryReadGpuExactDword(uint64_t /*vaddr*/, uint32_t& /*value*/, GpuExactMode /*mode*/,
+                                  GpuExactInfo* /*info*/) noexcept {
+	return GpuExactRead::NotGpuThread;
+}
 
 bool SrtDirtyStatsEnabled() noexcept { return false; }
 

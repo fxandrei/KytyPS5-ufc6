@@ -1,0 +1,42 @@
+#version 450
+
+// KYTY_DISPATCH_DIMS_GPU: one invocation converts the three THREAD counts of a guest
+// DISPATCH_INDIRECT (COMPUTE_DISPATCH_INITIATOR_USE_THREAD_DIMENSIONS) into the three GROUP counts
+// of a vkCmdDispatchIndirect and hands the thread counts to the dispatched shader, which masks
+// the threads beyond them. The conversion is Common::DispatchDims::Groups: unsigned 32-bit,
+// rounded up, a group size of 0 counts as 1.
+
+layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Parameters {
+    uint group_size[3]; // The dispatched shader's NUM_THREAD_X/Y/Z.
+    uint args_index;    // First DWORD of the arguments in `arguments`.
+    uint data_index;    // First DWORD of the thread extent in `shader_data`.
+} parameters;
+
+layout(std430, set = 0, binding = 0) readonly buffer Arguments {
+    uint words[];
+} arguments;
+
+// The indirect command, then the thread counts as this invocation read them (verification).
+layout(std430, set = 0, binding = 1) writeonly buffer Slot {
+    uint groups[4];
+    uint threads[4];
+} slot;
+
+// The dispatched shader's data (or scratch bytes when it reads no thread extent).
+layout(std430, set = 0, binding = 2) writeonly buffer ShaderData {
+    uint words[];
+} shader_data;
+
+void main() {
+    for (uint axis = 0u; axis < 3u; ++axis) {
+        const uint threads = arguments.words[parameters.args_index + axis];
+        const uint size = max(parameters.group_size[axis], 1u);
+        slot.groups[axis] = threads / size + (threads % size != 0u ? 1u : 0u);
+        slot.threads[axis] = threads;
+        shader_data.words[parameters.data_index + axis] = threads;
+    }
+    slot.groups[3] = 0u;
+    slot.threads[3] = 0u;
+}

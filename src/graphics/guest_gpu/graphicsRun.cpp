@@ -1,23 +1,29 @@
 #include "graphics/guest_gpu/graphicsRun.h"
 
 #include "common/abSwitch.h"
+#include "common/abTrial.h"
 #include "common/assert.h"
 #include "common/corePlacement.h"
 #include "common/debugCounters.h"
+#include "common/dispatchDims.h"
+#include "common/flipStats.h"
 #include "common/frameTrace.h"
 #include "common/logging/log.h"
 #include "common/profiler.h"
 #include "common/stringUtils.h"
 #include "common/threadSampler.h"
 #include "common/threads.h"
+#include "graphics/guest_gpu/command_processor/chainClass.h"
 #include "graphics/guest_gpu/command_processor/commandProcessor.h"
 #include "graphics/guest_gpu/command_processor/pm4Dispatch.h"
 #include "graphics/guest_gpu/hardwareContext.h"
 #include "graphics/guest_gpu/pm4.h"
+#include "graphics/host_gpu/protectTally.h"
 #include "graphics/host_gpu/renderer/debug.h"
 #include "graphics/host_gpu/renderer/drawPassStats.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
+#include "graphics/host_gpu/renderer/shadowRate.h"
 #include "graphics/host_gpu/renderer/sync.h"
 #include "graphics/presentation/videoOut.h"
 #include "graphics/presentation/window.h"
@@ -46,6 +52,21 @@ namespace Libs::Graphics {
 
 static thread_local Pm4Execution* g_current_execution = nullptr;
 static thread_local GuestGpu*     g_gpu_state         = nullptr;
+
+// pageManager.cpp: every protection call of the page tracker (KYTY_FLIP_STATS=verify reference).
+extern std::atomic<uint64_t> g_page_protect_calls;
+
+// KYTY_FLIP_STATS: the per-flip row (Common::FlipStats), written on the command processor.
+// The packet loop batches this thread's DebugCounters (BatchScope in Process);
+// DebugCounters::Get adds the calling thread's pending batch, so the row sees this flip's draws.
+static void NoteFlipStats(uint8_t kind) {
+	Common::FlipStats::FlipContext context;
+	context.kind       = kind;
+	context.trace_open = Common::FrameTrace::Open();
+	// The verify mode reads its reference itself, before and after its own totals.
+	context.protect_calls = [] { return g_page_protect_calls.load(std::memory_order_relaxed); };
+	Common::FlipStats::OnFlip(context);
+}
 
 GuestGpu::GuestGpu(RenderContext& renderer): m_renderer(renderer) {
 	EXIT_NOT_IMPLEMENTED(!Common::Thread::IsMainThread());
@@ -203,6 +224,10 @@ void CommandProcessor::Reset() {
 	m_dispatch_indirect_args_base_addr = 0;
 	// The registers the draw chain's targets resolve from are reset (AbSwitch DRAW_CHAIN).
 	g_target_state_serial++;
+	if (Common::FlipStats::CollectingChain() && Common::FlipStats::OnCp()) [[unlikely]] {
+		Common::FlipStats::ChainReset();
+	}
+	NoteChainRegistersReplaced(ChainClass::AllReason::Reset);
 }
 
 // Pops a pushed context, then resets the register state the operation bits name.
@@ -218,6 +243,20 @@ void CommandProcessor::ResetQueue(uint32_t op) {
 	}
 	if ((op & Pm4::ResetQueueOp::UcState) != 0) {
 		m_ucfg.Reset();
+	}
+	NoteChainRegistersReplaced(ChainClass::AllReason::Reset);
+}
+
+// KYTY_CHAIN_CLASS: the registers changed without the register handlers, so the remembered values
+// no longer describe them and every kept result is stale.
+void CommandProcessor::NoteChainRegistersReplaced(ChainClass::AllReason reason) {
+	if (ChainClass::Tracking()) {
+		if (reason == ChainClass::AllReason::ContextState &&
+		    (ChainClass::g_test_fault & ChainClass::FAULT_CONTEXT_STATE) != 0) [[unlikely]] {
+			return; // A test of the two lines below.
+		}
+		m_chain_shadow.Forget();
+		ChainClass::BumpAll(reason);
 	}
 }
 
@@ -239,11 +278,18 @@ void CommandProcessor::ApplyContextStateOperation(ContextStateOperation operatio
 			m_ctx.Reset();
 			break;
 	}
+	NoteChainRegistersReplaced(ChainClass::AllReason::ContextState);
 }
 
 void CommandProcessor::BufferInit() {
 	m_draws = 0;
 	GetScheduler().Begin(m_ctx, m_ucfg, m_sh_ctx);
+	// KYTY_CHAIN_CLASS: the serials and the kept results are shared by all processors, the
+	// registers are not: results kept from another processor's registers must not hold here.
+	if (ChainClass::Tracking()) {
+		ChainClass::BumpAll(ChainClass::AllReason::BufferInit);
+		ChainClass::MaybePrintStats();
+	}
 	// Another queue's work may come next in the host command stream.
 	GuestFlush();
 }
@@ -409,11 +455,13 @@ void CommandProcessor::MemSemaphore(uint64_t* counter, bool signal, bool write) 
 	// A shader may read the memory through its address.
 	m_renderer.RequestBdaSync(reinterpret_cast<uint64_t>(counter), sizeof(*counter));
 	if (signal) {
+		const CpWriteScope store(m_renderer, reinterpret_cast<uint64_t>(counter), sizeof(*counter));
 		*counter = write ? 1u : *counter + 1u;
 	} else if (*counter == 0) {
 		// Func 4 (not a WAIT_REG_MEM test) marks a semaphore wait in the blocked-queue report.
 		SuspendOnWait(reinterpret_cast<uint64_t>(counter), sizeof(*counter), 4, 0, ~uint64_t {0}, 0);
 	} else {
+		const CpWriteScope store(m_renderer, reinterpret_cast<uint64_t>(counter), sizeof(*counter));
 		(*counter)--;
 	}
 }
@@ -445,6 +493,10 @@ void CommandProcessor::WriteData(uint64_t dst, const uint32_t* src, uint32_t dw_
 
 	// Completion labels can be reused immediately; memcpy may write a destination twice.
 	auto* output = reinterpret_cast<volatile uint32_t*>(dst);
+	// KYTY_CP_WRITE_NOFAULT: the bytes the loop below stores.
+	const CpWriteScope store(
+	    m_renderer, dst,
+	    dw_num == 0 ? 0 : uint64_t {write_one_address ? 1u : dw_num} * sizeof(uint32_t));
 	for (uint32_t i = 0; i < dw_num; i++) {
 		*output = src[i];
 		output += !write_one_address;
@@ -458,7 +510,8 @@ void CommandProcessor::WriteReferenceClock(uint64_t dst_address, uint32_t num_by
 		EXIT("invalid reference-clock copy, dst=0x%016" PRIx64 " size=%u\n", dst_address,
 		     num_bytes);
 	}
-	const auto value = Sync::ReadReferenceClock();
+	const auto         value = Sync::ReadReferenceClock();
+	const CpWriteScope store(m_renderer, dst_address, num_bytes);
 	std::memcpy(reinterpret_cast<void*>(dst_address), &value, num_bytes);
 	static std::atomic<uint32_t> clock_log_count {0};
 	if (clock_log_count.fetch_add(1) < 64) {
@@ -475,6 +528,9 @@ void CommandProcessor::GetLodStats(volatile uint32_t* dst, uint32_t size, bool r
 	// the report complete.
 	if (dst != nullptr && size >= 64) {
 		const auto slots = std::min((size - 64) / 8, 256u);
+		// KYTY_CP_WRITE_NOFAULT: header dword 0 and the slots from byte 64 on.
+		const CpWriteScope store(m_renderer, reinterpret_cast<uint64_t>(dst),
+		                         slots == 0 ? sizeof(uint32_t) : 64u + uint64_t {slots} * 8u);
 		for (uint32_t slot = 0; slot < slots; slot++) {
 			const auto& counter = counters[slot];
 			dst[16 + slot * 2]  = (slot << 24u) | uint32_t {counter.clamped};
@@ -557,7 +613,13 @@ void GuestGpu::ThreadRun(void* data) {
 	KYTY_PROFILER_THREAD("Thread_Gpu");
 	Common::ThreadSampler::StartForCurrentThread();
 	Common::FrameTrace::Initialize();
+	Common::FlipStats::InitializeCpThread();
+	Common::AbTrial::Initialize(); // KYTY_AB_TRIAL: read before the first flip.
 	g_gpu_state = gpu;
+	// Package W3: this thread's page-protection calls go to the debug counters (perf.csv
+	// cp_protect_*), timed with KYTY_FAULT_STATS=1.
+	t_protect_tally.report = true;
+	t_protect_tally.timed  = FaultStatsEnabled();
 	if (const auto processor = Common::Thread::ReserveCoreForCurrentThread(); processor >= 0) {
 		Log::WriteToConsoleAndLog(fmt::format(
 		    "GPU: command processor assigned to the core of logical processor {}.\n", processor));
@@ -567,6 +629,10 @@ void GuestGpu::ThreadRun(void* data) {
 	bool     own_cores     = false;
 	uint32_t own_record    = 0;
 	bool     boosted       = false;
+	bool     guarded       = false;
+	bool     alt_core      = false;
+	bool     sunk          = false;
+	bool     fenced        = false;
 	for (;;) {
 		// AbSwitch OWN_CORES takes precedence over RESERVE_CORE: the GPU thread and the record
 		// stream's consumer each get a physical core (the id appears once the consumer starts).
@@ -597,6 +663,29 @@ void GuestGpu::ThreadRun(void* data) {
 			Common::CorePlacement::SetCurrentThreadAboveNormal(boost);
 			boosted = boost;
 		}
+		// KYTY_CP_CORE: the reservation moves to the core Windows ranks lowest, and back.
+		if (const bool alt = Common::CorePlacement::AlternateCoreWanted() && !core_reserved && !own;
+		    alt != alt_core) {
+			Common::CorePlacement::SetAlternateCore(alt);
+			alt_core = alt;
+		}
+		// KYTY_SINK_CORES: the highest-ranked cores are left to other programs while this thread is on
+		// the alternate core.
+		if (const bool sink = Common::CorePlacement::SinkWanted() && alt_core; sink != sunk) {
+			Common::CorePlacement::SetSink(sink);
+			sunk = sink;
+		}
+		// KYTY_CP_FENCE: hard affinity keeps this process's other threads off this thread's core.
+		if (const bool fence = Common::CorePlacement::FenceWanted() && alt_core; fence != fenced) {
+			Common::CorePlacement::SetFence(fence);
+			fenced = fence;
+		}
+		// KYTY_CORE_GUARD: the second logical processor of this thread's reserved core stays empty.
+		if (const bool guard = Common::CorePlacement::GuardWanted() && !core_reserved && !own;
+		    guard != guarded) {
+			Common::CorePlacement::SetGuarded(guard);
+			guarded = guard;
+		}
 		Submission                   submission;
 		Common::UniqueFunction<void> command;
 		bool                         should_stop = false;
@@ -606,7 +695,13 @@ void GuestGpu::ThreadRun(void* data) {
 				gpu->m_processing = false;
 				gpu->m_idle.Signal();
 				Common::FrameTrace::Note(Common::FrameTrace::Event::CpIdleBegin);
+				const auto idle_start =
+				    Common::FlipStats::Collecting() ? Common::Tsc::Ticks() | 1u : 0;
 				gpu->m_work_available.Wait(&gpu->m_queue_mutex);
+				if (idle_start != 0) [[unlikely]] {
+					Common::FlipStats::AddCp(Common::FlipStats::IdleTicks,
+					                         Common::Tsc::Ticks() - idle_start);
+				}
 				Common::FrameTrace::Note(Common::FrameTrace::Event::CpIdleEnd);
 			}
 			if (gpu->m_stopping && gpu->m_commands.empty() && gpu->m_submission_count == 0) {
@@ -632,7 +727,13 @@ void GuestGpu::ThreadRun(void* data) {
 					// A wake that came before this wait must not be lost.
 					if (!std::exchange(gpu->m_wake_pending, false)) {
 						Common::FrameTrace::Note(Common::FrameTrace::Event::CpIdleBegin, 1);
+						const auto idle_start =
+						    Common::FlipStats::Collecting() ? Common::Tsc::Ticks() | 1u : 0;
 						gpu->m_work_available.WaitFor(&gpu->m_queue_mutex, 100);
+						if (idle_start != 0) [[unlikely]] {
+							Common::FlipStats::AddCp(Common::FlipStats::IdleTicks,
+							                         Common::Tsc::Ticks() - idle_start);
+						}
 						Common::FrameTrace::Note(Common::FrameTrace::Event::CpIdleEnd, 1);
 					}
 					for (auto& queue: gpu->m_queues) {
@@ -842,9 +943,12 @@ bool GuestGpu::Process(Submission& submission) {
 bool GuestGpu::ProcessTimed(Submission& submission) {
 	const bool first_slice = !submission.started;
 	auto&      cp          = GetProcessor(submission.queue_id);
+	// KYTY_FRAME_TRACE: CP steps outside the PM4 packets emit CpPacketSlow too (SlowOp; the
+	// first slice's BDA sync still carries the previous submit id).
+	namespace FT = Common::FrameTrace;
 	// Game threads wrote what this slice reads before submitting it, or before the wait it resumes
 	// from was satisfied.
-	m_renderer.RequestBdaSync();
+	FT::TimeCpStep(FT::SlowOpBdaSync, cp.GetSubmitId(), [&] { m_renderer.RequestBdaSync(); });
 
 	if (first_slice) {
 		submission.started = true;
@@ -853,7 +957,7 @@ bool GuestGpu::ProcessTimed(Submission& submission) {
 	auto& scheduler = m_renderer.GetCommandScheduler();
 	scheduler.NoteGuestSlice(submission.queue_id, cp.GetSubmitId(), first_slice);
 
-	cp.BufferInit();
+	FT::TimeCpStep(FT::SlowOpBufferInit, cp.GetSubmitId(), [&] { cp.BufferInit(); });
 	bool complete = true;
 
 	switch (submission.type) {
@@ -861,14 +965,17 @@ bool GuestGpu::ProcessTimed(Submission& submission) {
 			complete =
 			    cp.Process(submission.execution, submission.commands) == Pm4ProcessResult::Complete;
 			if (submission.execution.MadeProgress()) {
-				cp.BufferFlush();
+				FT::TimeCpStep(FT::SlowOpSliceFlush, cp.GetSubmitId(), [&] { cp.BufferFlush(); });
 			}
 			break;
-		case SubmissionType::FlipPreparation: cp.PrepareCpuFlip(submission.flip_request_id); break;
+		case SubmissionType::FlipPreparation:
+			FT::TimeCpStep(FT::SlowOpFlipPrep, cp.GetSubmitId(),
+			               [&] { cp.PrepareCpuFlip(submission.flip_request_id); });
+			break;
 		case SubmissionType::SuspendPoint:
 			// Age caches at the frame boundary, not once per command list.
-			m_renderer.RunGarbageCollector();
-			cp.BufferFlush();
+			FT::TimeCpStep(FT::SlowOpGc, cp.GetSubmitId(), [&] { m_renderer.RunGarbageCollector(); });
+			FT::TimeCpStep(FT::SlowOpSuspendFlush, cp.GetSubmitId(), [&] { cp.BufferFlush(); });
 			cp.Reset();
 			// Like completion labels, the point has executed once the CP has submitted every
 			// packet before it, without waiting for the host GPU.
@@ -1066,9 +1173,25 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 	// Two config reads per packet only to decide whether to log it.
 	const bool  debug_dump   = graphics_debug_dump_enabled();
 	auto* const window_stats = IsAsyncComputeQueue() ? nullptr : CpWindowStatsInstance();
+	// KYTY_SHADOW_TIME counts the time between two draw packets as the second one's set-up only
+	// when nothing but register writes ran in between: not across two calls of this function,
+	// pending GPU commands or any packet that ends the draw window.
+	const bool shadow_time = ShadowRate::Timing();
+	if (shadow_time) [[unlikely]] {
+		ShadowRate::NoteCpBoundary();
+	}
 	while (!execution.m_buffer_stack.empty()) {
 		if (g_gpu_state != nullptr && g_gpu_state->HasPendingCommands()) {
 			g_gpu_state->ProcessCommands();
+			// KYTY_CHAIN_CLASS: such work is not a packet. Without the switch nothing moves here
+			// (a packet that follows moves the global serial unless it is a draw); with it all
+			// three serials move, which is stricter.
+			if (ChainClass::Tracking()) {
+				ChainClass::BumpAll(ChainClass::AllReason::Command);
+			}
+			if (shadow_time) [[unlikely]] {
+				ShadowRate::NoteCpBoundary();
+			}
 		}
 		auto& cursor = execution.m_buffer_stack.back();
 		if (cursor.offset_dw == cursor.commands.size()) {
@@ -1115,6 +1238,20 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 		if (!g_target_state_exempt[opcode]) {
 			g_target_state_serial++;
 		}
+		// KYTY_FLIP_STATS: which packet is the first to break the chain before each draw. The
+		// serial goes along for the verify mode ("a breaker in the gap" must equal "the serial
+		// moved in the gap" at every draw packet).
+		if (Common::FlipStats::CollectingChain()) [[unlikely]] {
+			const auto chain = ChainClass::ClassifyPacket(packet, g_target_state_exempt[opcode],
+			                                              IsAsyncComputeQueue());
+			Common::FlipStats::ChainPacket(chain.kind, chain.code, chain.bucket,
+			                               g_target_state_serial);
+		}
+		// KYTY_CHAIN_CLASS: the per-consumer serials. Register writes move them in their handlers,
+		// by register and value; a plain NOP, a marker, SET_BASE and PFP_SYNC_ME do not move them.
+		if (ChainClass::Tracking()) {
+			ChainClass::NotePacket(opcode);
+		}
 
 		if (handler == nullptr) {
 			const auto offset = cursor.offset_dw;
@@ -1131,11 +1268,16 @@ void CommandProcessor::ProcessPm4(Pm4Execution& execution) {
 			EXIT("unknown op\n\t%05" PRIx32 ":\n\tcmd_id = %08" PRIx32 "\n", offset, packet_header);
 		}
 
-		if (!g_cp_op_keeps_draw_window[opcode]) {
-			m_renderer.GetBufferCache().EndDrawWindow();
-		}
-		const auto packet_dw =
-		    handler(*this, packet_header & ~1u, packet + 1, remaining_dw, total_dw) + 1;
+		// KYTY_FRAME_TRACE: CpPacketSlow names the packet behind a long silent CP interval.
+		const auto packet_dw = Common::FrameTrace::TimeCpStep(opcode, m_submit_id, [&] {
+			if (!g_cp_op_keeps_draw_window[opcode]) {
+				m_renderer.GetBufferCache().EndDrawWindow();
+				if (shadow_time) [[unlikely]] {
+					ShadowRate::NoteCpBoundary();
+				}
+			}
+			return handler(*this, packet_header & ~1u, packet + 1, remaining_dw, total_dw) + 1;
+		});
 		EXIT_IF(packet_dw > remaining_dw);
 		if (execution.m_suspended) {
 			execution.m_block.opcode = opcode;
@@ -1256,6 +1398,10 @@ void CommandProcessor::CountDraw() {
 }
 
 void CommandProcessor::DrawIndex(DrawIndexArgs args) {
+	// KYTY_SAMPLE_FRAMES: the sampler's class of this packet (an atlas draw is known later).
+	const Common::ThreadSampler::PacketScope sample_class(Common::ThreadSampler::ClassOtherDraw);
+	// KYTY_SHADOW_TIME: the command processor's time in this draw packet, by depth target.
+	const ShadowRate::DrawTimer shadow_time;
 	CountDraw();
 	args.index_type_and_size = m_index_type_and_size;
 	if (args.instance_count == 0) {
@@ -1321,6 +1467,8 @@ void CommandProcessor::DrawIndirectMulti(uint32_t data_offset, uint32_t max_coun
                                          const volatile uint32_t* count_addr,
                                          uint32_t stride_in_bytes, IndirectDrawRegisters registers,
                                          uint32_t draw_initiator, bool indexed) {
+	const Common::ThreadSampler::PacketScope sample_class(Common::ThreadSampler::ClassOtherDraw);
+	const ShadowRate::DrawTimer shadow_time;
 	CountDraw();
 	EXIT_NOT_IMPLEMENTED((draw_initiator & ~0x20u) != (indexed ? 0u : 2u));
 	EXIT_NOT_IMPLEMENTED(m_draw_indirect_args_base_addr == 0);
@@ -1394,6 +1542,7 @@ void CommandProcessor::DrawIndirectMulti(uint32_t data_offset, uint32_t max_coun
 
 void CommandProcessor::DispatchDirect(uint32_t thread_group_x, uint32_t thread_group_y,
                                       uint32_t thread_group_z, uint32_t mode) {
+	const Common::ThreadSampler::PacketScope sample_class(Common::ThreadSampler::ClassDispatch);
 	m_sh_ctx.SetCsWaveSize(Pm4::ComputeWaveSize(mode));
 	m_renderer.GetRenderExecutor().DispatchDirect(m_submit_id, CurrentBuffer(), thread_group_x,
 	                                              thread_group_y, thread_group_z, mode,
@@ -1448,25 +1597,45 @@ GuestRead CommandProcessor::ReadGuestMemory(uint64_t address, void* data, uint64
                                             GuestReadSite site) {
 	using Common::DebugCounters::Counter;
 	const bool shregs  = site == GuestReadSite::IndirectShRegs;
+	// KYTY_CX_REGS_CLEAN: SET_CONTEXT_REG_INDIRECT tables go through the same tests in the same
+	// order. Their handler counts the tracked ones from the result (CxRegsCleanCounters), so the
+	// panel's counters stay those of the other two sites and an untracked table, the common
+	// case of a packet that runs about 120k times per second in a fight, counts nowhere.
+	const bool cxregs  = site == GuestReadSite::IndirectCxRegs;
 	auto&      buffers = m_renderer.GetBufferCache();
-	Common::DebugCounters::Add(shregs ? Counter::ShRegTableReads : Counter::DispatchArgReads);
+	if (!cxregs) {
+		Common::DebugCounters::Add(shregs ? Counter::ShRegTableReads : Counter::DispatchArgReads);
+	}
 	if (!buffers.IsRegionGpuModified(address, size)) {
 		return {};
 	}
 	if (buffers.HasGpuDirtyBytes(address, size)) {
-		Common::DebugCounters::Add(shregs ? Counter::ShRegTableReadsDirty
-		                                  : Counter::DispatchArgReadsDirty);
-		m_renderer.TraceDirtyRead(shregs ? "sh regs" : "dispatch args", address);
+		if (!cxregs) {
+			Common::DebugCounters::Add(shregs ? Counter::ShRegTableReadsDirty
+			                                  : Counter::DispatchArgReadsDirty);
+		}
+		m_renderer.TraceDirtyRead(cxregs ? "cx regs" : shregs ? "sh regs" : "dispatch args",
+		                          address);
 		return {.state = GuestReadState::GpuDirty};
 	}
-	Common::DebugCounters::Add(shregs ? Counter::ShRegTableReadsClean
-	                                  : Counter::DispatchArgReadsClean);
-	if (!Common::AbSwitch::Enabled(Common::AbSwitch::CP_READ_BACKING) ||
-	    m_renderer.GetTextureCache().HasPendingBackingPublish() ||
-	    !LibKernel::Memory::TryReadBacking(address, data, size)) {
+	if (!cxregs) {
+		Common::DebugCounters::Add(shregs ? Counter::ShRegTableReadsClean
+		                                  : Counter::DispatchArgReadsClean);
+	}
+	// The three conditions in the order and with the short-circuit they had as one test; the
+	// second one is reported to the caller.
+	if (!Common::AbSwitch::Enabled(Common::AbSwitch::CP_READ_BACKING)) {
 		return {.state = GuestReadState::TrackedClean};
 	}
-	Common::DebugCounters::Add(Counter::CpReadsFromBacking);
+	if (m_renderer.GetTextureCache().HasPendingBackingPublish()) {
+		return {.state = GuestReadState::TrackedClean, .publish_pending = true};
+	}
+	if (!LibKernel::Memory::TryReadBacking(address, data, size)) {
+		return {.state = GuestReadState::TrackedClean};
+	}
+	if (!cxregs) {
+		Common::DebugCounters::Add(Counter::CpReadsFromBacking);
+	}
 	return {.state = GuestReadState::TrackedClean, .served = true};
 }
 
@@ -1476,16 +1645,50 @@ void CommandProcessor::ProcessPssr(const Pssr::Request& request) {
 }
 
 void CommandProcessor::DispatchIndirect(uint64_t args_addr, uint32_t mode) {
+	const Common::ThreadSampler::PacketScope sample_class(Common::ThreadSampler::ClassDispatch);
 	EXIT_NOT_IMPLEMENTED(args_addr == 0 || (args_addr & 3u) != 0);
 	if ((mode & Pm4::COMPUTE_DISPATCH_INITIATOR_USE_THREAD_DIMENSIONS) != 0) {
 		vk::DispatchIndirectCommand args {};
 		const auto                  read =
 		    ReadGuestMemory(args_addr, &args, sizeof(args), GuestReadSite::DispatchArgs);
+		// KYTY_DISPATCH_DIMS_GPU: the arguments are GPU-written and not downloaded, so reading
+		// them here waits for the GPU. Dispatch from GPU memory instead; a fallback recorded
+		// nothing and goes on below, unchanged. Arguments the CPU holds never come here.
+		bool verify = false;
+		if (read.state == GuestReadState::GpuDirty && Common::DispatchDims::Active()) [[unlikely]] {
+			auto& executor = m_renderer.GetRenderExecutor();
+			m_sh_ctx.SetCsWaveSize(Pm4::ComputeWaveSize(mode));
+			const auto outcome = executor.DispatchIndirectThreads(
+			    m_submit_id, CurrentBuffer(), args_addr, mode, IsAsyncComputeQueue());
+			if (!Common::DispatchDims::IsFallback(outcome)) {
+				GetScheduler().RecordedWork();
+				// verify: read the arguments the old way now, and compare.
+				verify = executor.DispatchDimsVerifyPending();
+				if (!verify) {
+					return;
+				}
+			}
+		}
 		vk::DispatchIndirectCommand before {};
 		const bool                  compare = read.state == GuestReadState::GpuDirty &&
 		                     LibKernel::Memory::TryReadBacking(args_addr, &before, sizeof(before));
 		if (!read.served) {
+			// perf.csv dargs_waits / dargs_wait_ms: the time of this read where the GPU has
+			// modified the arguments' pages, a wait from 20 us on (as rb_waits_own counts).
+			const bool timed = read.state != GuestReadState::Untracked;
+			const auto start = timed ? std::chrono::steady_clock::now()
+			                         : std::chrono::steady_clock::time_point {};
 			LibKernel::Memory::ReadGuestMemory(args_addr, &args, sizeof(args));
+			if (timed) {
+				const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+				                    std::chrono::steady_clock::now() - start)
+				                    .count();
+				Common::DebugCounters::Add(Common::DebugCounters::Counter::DispatchArgWaitNs,
+				                           static_cast<uint64_t>(ns));
+				if (ns >= 20'000) {
+					Common::DebugCounters::Add(Common::DebugCounters::Counter::DispatchArgWaits);
+				}
+			}
 		}
 		if (compare) {
 			Common::DebugCounters::Add(std::memcmp(&args, &before, sizeof(args)) == 0
@@ -1493,6 +1696,11 @@ void CommandProcessor::DispatchIndirect(uint64_t args_addr, uint32_t mode) {
 			                               : Common::DebugCounters::Counter::DirtyReadsChanged);
 		}
 		TraceGuestRead("dispatch args", args_addr, read, &args.x, 3);
+		if (verify) {
+			m_renderer.GetRenderExecutor().VerifyDispatchDims(
+			    std::span<const uint32_t, 3> {&args.x, 3});
+			return;
+		}
 		DispatchDirect(args.x, args.y, args.z, mode);
 		return;
 	}
@@ -1503,6 +1711,8 @@ void CommandProcessor::DispatchIndirect(uint64_t args_addr, uint32_t mode) {
 }
 
 void CommandProcessor::DrawIndexAuto(DrawAutoArgs args) {
+	const Common::ThreadSampler::PacketScope sample_class(Common::ThreadSampler::ClassOtherDraw);
+	const ShadowRate::DrawTimer shadow_time;
 	CountDraw();
 	if (args.instance_count == 0) {
 		args.instance_count = NumInstances();
@@ -1511,15 +1721,66 @@ void CommandProcessor::DrawIndexAuto(DrawAutoArgs args) {
 	GetScheduler().RecordedWork();
 }
 
+// A wait that began at `start` (WaitStart) is over: its time goes to `duration`.
+static void EndDisplayWait(uint64_t& start, Common::DebugCounters::Counter duration) {
+	if (start != 0) [[unlikely]] {
+		const auto now =
+		    static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+		                              std::chrono::steady_clock::now().time_since_epoch())
+		                              .count());
+		Common::DebugCounters::Add(duration, now > start ? now - start : 0);
+		start = 0;
+	}
+}
+
+// True for the first failed check of a wait (the packet runs again until it passes).
+static bool BeginDisplayWait(uint64_t& start) {
+	if (start != 0) {
+		return false;
+	}
+	start = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+	                                  std::chrono::steady_clock::now().time_since_epoch())
+	                                  .count()) |
+	        1u;
+	return true;
+}
+
 void CommandProcessor::WaitFlipDone(const uint64_t* label) {
+	using Common::DebugCounters::Counter;
 	BufferFlush();
 
 	// Only this guest queue waits; independent compute and host command work can progress.
 	if (!m_renderer.GetVideoOut().IsSafeForRendering(label)) {
 		Common::FrameTrace::Note(Common::FrameTrace::Event::DisplayWait);
-		Common::DebugCounters::Add(Common::DebugCounters::Counter::FlipWaits);
+		Common::DebugCounters::Add(Counter::FlipWaits);
+		if (BeginDisplayWait(m_flip_done_wait_start)) {
+			Common::DebugCounters::Add(Counter::FlipDoneChecks);
+			Common::DebugCounters::Add(Counter::FlipDoneWaits);
+		}
 		SuspendPm4();
+		return;
 	}
+	if (m_flip_done_wait_start == 0) {
+		Common::DebugCounters::Add(Counter::FlipDoneChecks);
+	}
+	EndDisplayWait(m_flip_done_wait_start, Counter::FlipDoneWaitNs);
+}
+
+bool CommandProcessor::FlipSlotFree(int handle) {
+	using Common::DebugCounters::Counter;
+	if (m_renderer.GetVideoOut().HasFlipSlot(handle)) [[likely]] {
+		EndDisplayWait(m_flip_slot_wait_start, Counter::FlipSlotWaitNs);
+		return true;
+	}
+	// KYTY_FLIP_EVENT_EARLY: the title no longer waits for presents, so the wait for the GPU is
+	// here. As in WaitFlipDone only this queue waits, and what it recorded goes to the GPU first.
+	if (BeginDisplayWait(m_flip_slot_wait_start)) {
+		BufferFlush();
+		Common::FrameTrace::Note(Common::FrameTrace::Event::DisplayWait, 1);
+		Common::DebugCounters::Add(Counter::FlipSlotWaits);
+	}
+	SuspendPm4();
+	return false;
 }
 
 void CommandProcessor::ReleaseMem(uint32_t data_sel, uint32_t interrupt_selector, void* address,
@@ -1611,6 +1872,8 @@ void CommandProcessor::ReleaseMem(uint32_t data_sel, uint32_t interrupt_selector
 				note(BufferCache::LabelNote::Path::BesideInOrder);
 			} else {
 				// Its fault downloads the page's GPU-written bytes and makes the page CPU-written.
+				// (KYTY_CP_WRITE_NOFAULT: the scope makes the fault's handler call itself.)
+				const CpWriteScope store(m_renderer, vaddr, size);
 				std::memcpy(address, value, size);
 				note(BufferCache::LabelNote::Path::Mapping);
 			}
@@ -1618,6 +1881,7 @@ void CommandProcessor::ReleaseMem(uint32_t data_sel, uint32_t interrupt_selector
 		}
 		if (!tracked || dirty || m_renderer.GetTextureCache().HasPendingBackingPublish() ||
 		    !LibKernel::Memory::TryWriteBacking(vaddr, value, size)) {
+			const CpWriteScope store(m_renderer, vaddr, size);
 			std::memcpy(address, value, size);
 			note(BufferCache::LabelNote::Path::Mapping);
 		} else {
@@ -1651,7 +1915,9 @@ void CommandProcessor::ReleaseMem(uint32_t data_sel, uint32_t interrupt_selector
 			                                 vk::PipelineStageFlagBits::eHost, {}, 0, nullptr,
 			                                 1, &barrier, 0, nullptr);
 			GetScheduler().Finish();
-			const auto gds = static_cast<uint32_t>(data);
+			const auto         gds = static_cast<uint32_t>(data);
+			const CpWriteScope store(m_renderer, reinterpret_cast<uint64_t>(address),
+			                         uint64_t {gds >> 16u} * sizeof(uint32_t));
 			Sync::ReadGds(*m_renderer.GetBufferCache().GetGdsBuffer(),
 			              static_cast<uint32_t*>(address), gds & 0xffffu, gds >> 16u);
 			break;
@@ -1668,7 +1934,8 @@ void CommandProcessor::ReleaseMem(uint32_t data_sel, uint32_t interrupt_selector
 			                         static_cast<uint64_t>(m_interrupt_event_id), interrupt_context_id);
 			m_renderer.TriggerInterrupt(m_interrupt_event_id, interrupt_context_id);
 		} else {
-			GetScheduler().DeferPriorityOperation(
+			// TriggerInterrupt copies the registrations and posts kernel events: no guest memory.
+			GetScheduler().DeferHostPriorityOperation(
 			    [&renderer = m_renderer, event_id = m_interrupt_event_id, interrupt_context_id] {
 				    renderer.TriggerInterrupt(event_id, interrupt_context_id);
 			    });
@@ -1751,6 +2018,8 @@ void CommandProcessor::TriggerEvent(uint32_t event_type, uint32_t event_index,
 			constexpr uint64_t counter_mask = ready_bit - 1u;
 			auto*              results      = reinterpret_cast<volatile uint64_t*>(event_address);
 			const auto         value        = ready_bit | m_synthetic_occlusion_counter;
+			// KYTY_CP_WRITE_NOFAULT: from the first result to the last one stored.
+			const CpWriteScope store(m_renderer, event_address, 31u * sizeof(uint64_t));
 			for (uint32_t db = 0; db < 16u; db++) {
 				results[db * 2u] = value;
 			}
@@ -1763,11 +2032,24 @@ void CommandProcessor::TriggerEvent(uint32_t event_type, uint32_t event_index,
 }
 
 void CommandProcessor::Flip(int handle, int index, int flip_mode, int64_t flip_arg) {
+	Common::ThreadSampler::NoteCpFrame(0); // KYTY_SAMPLE_FRAMES.
 	if (BufferCache::CountTraceEnabled()) [[unlikely]] {
 		m_renderer.GetBufferCache().NoteTraceFlip();
 	}
 	if (DrawPassStats::Active()) [[unlikely]] {
 		DrawPassStats::NoteFlip();
+	}
+	if (Common::FlipStats::Active()) [[unlikely]] {
+		NoteFlipStats(0);
+	}
+	if (Common::AbTrial::Active()) [[unlikely]] {
+		Common::AbTrial::OnFlip(); // KYTY_AB_TRIAL: the block schedule, after this flip's row.
+	}
+	if (ShadowRate::Active()) [[unlikely]] {
+		ShadowRate::NoteFlip();
+	}
+	if (TextureCache::RefreshCensusActive()) [[unlikely]] {
+		m_renderer.GetTextureCache().NoteRefreshCensusFlip(); // KYTY_REFRESH_CENSUS
 	}
 	if (graphics_debug_dump_enabled()) {
 		LOGF("CommandProcessor::Flip()\n");
@@ -1778,21 +2060,36 @@ void CommandProcessor::Flip(int handle, int index, int flip_mode, int64_t flip_a
 
 	auto& command = CurrentBuffer();
 	auto  request = Sync::PrepareVideoOutFlip(command, handle, index, flip_mode, flip_arg);
-	GetScheduler().DeferPriorityOperation(
+	// CompleteFlip marks the request ready in the flip queue (FlipQueue::Complete): host state
+	// only, no guest memory (KYTY_UNMAP_RANGED: an unmap does not wait for it).
+	GetScheduler().DeferHostPriorityOperation(
 	    [&renderer = m_renderer, request] { renderer.GetVideoOut().CompleteFlip(request); });
 	GetScheduler().Flush();
 }
 
 void CommandProcessor::PrepareCpuFlip(uint64_t request_id) {
+	Common::ThreadSampler::NoteCpFrame(1); // KYTY_SAMPLE_FRAMES.
 	if (BufferCache::CountTraceEnabled()) [[unlikely]] {
 		m_renderer.GetBufferCache().NoteTraceFlip();
 	}
 	if (DrawPassStats::Active()) [[unlikely]] {
 		DrawPassStats::NoteFlip();
 	}
+	if (Common::FlipStats::Active()) [[unlikely]] {
+		NoteFlipStats(1);
+	}
+	if (Common::AbTrial::Active()) [[unlikely]] {
+		Common::AbTrial::OnFlip();
+	}
+	if (ShadowRate::Active()) [[unlikely]] {
+		ShadowRate::NoteFlip();
+	}
+	if (TextureCache::RefreshCensusActive()) [[unlikely]] {
+		m_renderer.GetTextureCache().NoteRefreshCensusFlip(); // KYTY_REFRESH_CENSUS
+	}
 	auto& command = CurrentBuffer();
 	m_renderer.GetVideoOut().PrepareFlip(request_id, command);
-	GetScheduler().DeferPriorityOperation(
+	GetScheduler().DeferHostPriorityOperation(
 	    [this, request_id] { m_renderer.GetVideoOut().CompleteFlip(request_id); });
 	GetScheduler().Flush();
 }

@@ -188,6 +188,13 @@ uint32_t GetFlushDraws();
 bool TessellationEnabled();
 bool OcclusionQueriesEnabled();
 bool RelaxedShaderFloatEnabled();
+// The shader float mode: 0 exact, 1 relaxed (--relaxed-shader-float), 2 relaxed with exact
+// compare operands, 3 relaxed with the host's denormal flush mode. KYTY_RELAXED_FLOAT=0|1|2|3
+// (read once) overrides the option, so a harness with a fixed argument list can choose it.
+// RelaxedShaderFloatEnabled() is "not 0".
+uint32_t ShaderFloatMode();
+// Sets (0..3) or clears (-1) an override that precedes the variable. Tests only.
+void SetShaderFloatModeForTest(int mode);
 bool NativeRtEnabled();
 bool LodStatsEnabled();
 bool TrophyEnabled();

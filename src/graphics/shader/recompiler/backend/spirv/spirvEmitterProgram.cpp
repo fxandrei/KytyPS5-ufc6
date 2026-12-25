@@ -863,7 +863,8 @@ void EmitProgram(EmitterState& state) {
 }
 
 bool LoopGuardActive(const IR::Program& program) {
-	if (LoopGuardLimit() == 0) {
+	// Off, or KYTY_LOOP_GUARD_HASH does not list the program: the SPIR-V of a guard-off build.
+	if (!LoopGuardProgram(program.shader_hash)) {
 		return false;
 	}
 	return program.dispatcher_fallback ||

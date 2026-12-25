@@ -38,6 +38,10 @@ public:
 	void CompleteFlip(uint64_t request_id);
 	void WaitForSubmitSlot(int handle);
 	[[nodiscard]] bool IsSafeForRendering(const uint64_t* label);
+	// KYTY_FLIP_EVENT_EARLY: false while the switch acts and the port has its allowed number of
+	// flips in flight; the command processor then waits at the flip packet, and the next
+	// present wakes the GPU thread. Always true without the switch.
+	[[nodiscard]] bool HasFlipSlot(int handle);
 
 	[[nodiscard]] Impl& State() noexcept;
 
@@ -51,6 +55,24 @@ void                          VideoOutShutdown();
 // The labels the flip and wait packets name a port's buffers by, and the port's bus; nullptr for a
 // closed port.
 uint64_t* VideoOutGetBufferLabels(int handle, int* bus);
+
+// A port's flips as the host has them, since the port was opened (tests, diagnostics). The flip
+// status is what the title has been TOLD; with KYTY_FLIP_EVENT_EARLY that runs ahead of this.
+struct VideoOutHostFlips {
+	uint64_t told          = 0;  // Flips whose event and status the title has been given.
+	uint64_t presented     = 0;  // Flips presented.
+	int64_t  presented_arg = -1; // The flip argument of the last one presented.
+	int32_t  shown_buffer  = -1; // The buffer index on the screen.
+	uint32_t in_flight     = 0;  // Requested and not yet presented.
+	// Its maximum right after a request (counted while the debug counters are enabled).
+	uint32_t in_flight_max = 0;
+	// Of in_flight: told to the title already.
+	uint32_t told_in_flight = 0;
+	// Presents whose place among the presents differs from the place of their flip event among
+	// the events.
+	uint32_t order_errors = 0;
+};
+bool VideoOutGetHostFlips(int handle, VideoOutHostFlips* flips);
 
 KYTY_SYSV_ABI int  VideoOutOpen(int user_id, int bus_type, int index, const void* param);
 KYTY_SYSV_ABI int  VideoOutClose(int handle);

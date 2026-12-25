@@ -13,7 +13,13 @@
 #include <array>
 #include <memory>
 #include <span>
+#include <string>
 #include <vector>
+
+// common/dispatchDims.h (KYTY_DISPATCH_DIMS_GPU).
+namespace Common::DispatchDims {
+enum class Outcome : uint8_t;
+} // namespace Common::DispatchDims
 
 namespace Libs::Graphics {
 
@@ -24,6 +30,7 @@ class Shader;
 } // namespace HW
 
 struct GraphicContext;
+class DispatchDimsGpu;
 struct DrawCallInfo;
 struct DrawEmitInfo;
 struct DrawIndexBufferSource;
@@ -174,6 +181,18 @@ public:
 	                    bool async_compute);
 	void DispatchIndirect(uint64_t submit_id, CommandBuffer& buffer, uint64_t args_addr,
 	                      uint32_t mode, bool async_compute);
+	// KYTY_DISPATCH_DIMS_GPU (common/dispatchDims.h): a DISPATCH_INDIRECT with thread dimensions
+	// whose arguments are GPU-written and not downloaded, dispatched without reading them. Any
+	// fallback outcome: nothing was recorded, and the caller reads the arguments and dispatches
+	// directly, as before. After Taken in the verify mode the caller reads the arguments the old
+	// way and passes them to VerifyDispatchDims.
+	[[nodiscard]] Common::DispatchDims::Outcome DispatchIndirectThreads(uint64_t       submit_id,
+	                                                                     CommandBuffer& buffer,
+	                                                                     uint64_t       args_addr,
+	                                                                     uint32_t       mode,
+	                                                                     bool async_compute);
+	[[nodiscard]] bool DispatchDimsVerifyPending() const noexcept;
+	void               VerifyDispatchDims(std::span<const uint32_t, 3> cpu_args);
 	// A guest synchronization point under AbSwitch GUEST_BARRIERS: all earlier work finishes and
 	// its memory becomes visible before later work starts.
 	void GuestFlush();
@@ -237,6 +256,12 @@ private:
 	// The targets of the previous draw, for a draw that changes none of what they depend on (see
 	// TargetMemo in renderDraw.cpp, AbSwitch DRAW_CHAIN).
 	[[nodiscard]] bool TakeTargetMemo(CommandBuffer& buffer, DrawRenderState& state);
+	void               ApplyTargetMemo();
+	// The targets from the registers, and KYTY_CHAIN_CLASS=verify: taken targets against them.
+	void ResolveDrawTargets(CommandBuffer& buffer, const DrawRenderState& state,
+	                        DrawTargets& targets);
+	void VerifyTakenTargets(CommandBuffer& buffer, const DrawRenderState& state);
+	[[nodiscard]] std::string DeferredAcquireWork();
 	[[nodiscard]] bool TargetMemoBound(const DrawRenderState& state) const;
 	void               KeepTargetMemo(CommandBuffer& buffer, const DrawRenderState& state,
 	                                  const RenderState& rendering, vk::ImageAspectFlags feedback_aspects);
@@ -341,6 +366,17 @@ private:
 		void operator()(DrawPrepState* state) const noexcept;
 	};
 	std::unique_ptr<DrawPrepState, DrawPrepStateDeleter> m_draw_prep;
+	// KYTY_DISPATCH_DIMS_GPU: the host step and its buffers; created on the first such dispatch
+	// (renderCompute.cpp).
+	struct DispatchDimsDeleter {
+		void operator()(DispatchDimsGpu* state) const noexcept;
+	};
+	std::unique_ptr<DispatchDimsGpu, DispatchDimsDeleter> m_dispatch_dims;
+	[[nodiscard]] Common::DispatchDims::Outcome DispatchIndirectAt(uint64_t       submit_id,
+	                                                                CommandBuffer& buffer,
+	                                                                uint64_t       args_addr,
+	                                                                uint32_t mode, bool async_compute,
+	                                                                bool threads);
 
 	friend class CommandProcessor;
 	friend struct RenderExecutorTestAccess;
@@ -350,6 +386,12 @@ private:
                                             uint32_t group_y, uint32_t group_z, uint32_t mode,
                                             ShaderBufferResource& descriptor,
                                             uint32_t& packed_clear, uint64_t& size);
+
+// KYTY_CPU_FILL_DWORD (renderCompute.cpp): how often each outcome of a one-DWORD fill dispatch
+// occurred, and the outcome's name. The index is renderCompute.cpp's FillDwordNote.
+inline constexpr uint32_t FILL_DWORD_NOTES = 11;
+[[nodiscard]] uint64_t    FillDwordNoteCount(uint32_t note) noexcept;
+[[nodiscard]] const char* FillDwordNoteName(uint32_t note) noexcept;
 
 } // namespace Libs::Graphics
 

@@ -2,7 +2,10 @@
 
 #include "common/abSwitch.h"
 #include "common/assert.h"
+#include "common/corePlacement.h"
 #include "common/debugCounters.h"
+#include "common/flipStats.h"
+#include "graphics/host_gpu/renderer/emitRepeat.h"
 
 #include <array>
 #include <atomic>
@@ -420,6 +423,30 @@ thread_local PendingCall t_pending_call;
 } // namespace
 
 // Packets: a header, copies of the arrays the call points to, then the call's closure.
+namespace {
+
+// KYTY_STREAM_SHARE=1: the record thread reads a word of the stream owner's cache line with
+// every packet, as it did before verify_digest left that line. =ab: only while AbSwitch bit 56
+// is clear, so a set bit is the fixed layout. Unset: no read. For measuring the layout change.
+[[nodiscard]] int SharedLineMode() {
+	static const int mode = [] {
+		const char* value = std::getenv("KYTY_STREAM_SHARE");
+		if (value == nullptr || *value == '\0' || std::strcmp(value, "0") == 0) {
+			return 0;
+		}
+		const int parsed = std::strcmp(value, "ab") == 0 ? 2 : 1;
+		std::printf("command-stream: KYTY_STREAM_SHARE=%s -> the consumer reads the owner's line with "
+		            "every packet%s\n",
+		            value, parsed == 2 ? " while AbSwitch bit 56 is clear" : "");
+		std::fflush(stdout);
+		return parsed;
+	}();
+	return mode;
+}
+thread_local uint64_t t_shared_line_sink = 0; // Consumer only.
+
+} // namespace
+
 struct CommandStream::Impl {
 	struct Header {
 		void (*run)(void* closure) = nullptr; // Null: skip to the ring's start.
@@ -446,22 +473,31 @@ struct CommandStream::Impl {
 	}
 
 	std::vector<uint8_t> ring = std::vector<uint8_t>(RingBytes);
+	// Set in the constructor and only read afterwards, by both threads: the consumer reads
+	// verify_digest with every packet. They used to sit in the owner's line below, so every
+	// packet moved that line to the consumer and back (the owner writes pending_write and
+	// packet_count per packet): samples of the CP thread showed it as the two hottest places
+	// of Reserve and Publish.
+	bool verify_digest = false;
+	bool verify_inline = false;
 	// The owner publishes several packets a draw while the consumer runs them, so what each of
 	// them writes has a cache line of its own: sharing one made every packet take the line from
 	// the other thread, on both sides.
 	alignas(64) std::atomic<uint64_t> write {0}; // Bytes appended (published).
 	alignas(64) std::atomic<uint64_t> read {0};  // Consumer: bytes run.
+	uint64_t consumed_seq = 0;                   // Consumer: the last packet's sequence.
 	alignas(64) std::atomic<uint64_t> signal {0};
 	std::atomic<bool> sleeping {false};
-	// Only the stream's owner (see Slot) appends.
+	// Only the stream's owner (see Slot) appends. Nothing the consumer reads or writes may be
+	// added to this line.
 	alignas(64) uint64_t pending_write = 0; // Owner: bytes reserved, not yet published.
 	uint64_t wake_mark                 = 0;
 	uint64_t read_seen                 = 0; // Owner: the consumer's progress when last looked at.
 	uint64_t packet_count              = 0; // Owner: for the statistics.
-	bool     verify_digest             = false;
-	bool     verify_inline             = false;
 	uint64_t next_seq                  = 0; // Owner: the packet order (verification).
-	uint64_t consumed_seq              = 0; // Consumer: the last packet's sequence.
+	// KYTY_STREAM_SHARE (measurement only): the consumer reads this word of the owner's line
+	// with every packet, which is what reading verify_digest there used to do.
+	uint64_t owner_line_probe = 0;
 
 	// Reserves a packet of `bytes` (header and closure included) and returns its start.
 	uint8_t* Reserve(size_t bytes) {
@@ -539,6 +575,11 @@ struct CommandStream::Impl {
 	// Runs one packet with the verification the mode asks for; the caller set t_consuming.
 	void RunVerified(uint8_t* start) {
 		auto* header = reinterpret_cast<Header*>(start);
+		if (const int share = SharedLineMode(); share != 0) [[unlikely]] {
+			if (share == 1 || !Common::AbSwitch::Enabled(Common::AbSwitch::DOWNLOAD_WINDOW_16K)) {
+				t_shared_line_sink += *static_cast<const volatile uint64_t*>(&owner_line_probe);
+			}
+		}
 		if (verify_digest) {
 			EXIT_IF(header->seq != consumed_seq++);
 			// Inline replay hashes the same bytes on the same thread: nothing could corrupt them
@@ -813,6 +854,27 @@ enum class WriteArray { Image, Buffer, TexelBuffer };
 	return copies;
 }
 
+// KYTY_FLIP_STATS, counting only (the command processor's packets): push packets that repeat the
+// previous one (emitRepeat.h). Null on any other thread. On cache lines of its own: the command
+// processor writes it at push rate while collecting.
+struct alignas(Common::FlipStats::Detail::CacheLine) EmitRepeatState {
+	EmitRepeat::Tracker tracker;
+	uint32_t            epoch = 0;
+};
+EmitRepeatState g_emit_repeat;
+
+[[nodiscard]] EmitRepeat::Tracker* EmitTracker() noexcept {
+	if (!Common::FlipStats::OnCp()) {
+		return nullptr;
+	}
+	if (const auto epoch = Common::FlipStats::Detail::g_gate.collect_epoch;
+	    epoch != g_emit_repeat.epoch) {
+		g_emit_repeat.epoch = epoch;
+		g_emit_repeat.tracker.Forget();
+	}
+	return &g_emit_repeat.tracker;
+}
+
 // --- Hooks: routed calls go into the stream; other calls on a routing thread drain it first.
 
 VkResult VKAPI_PTR HookBeginCommandBuffer(VkCommandBuffer                 buffer,
@@ -820,6 +882,11 @@ VkResult VKAPI_PTR HookBeginCommandBuffer(VkCommandBuffer                 buffer
 	if (Routed(buffer)) {
 		RequireNoNext(info->pNext, "a command buffer begin");
 		EXIT_IF(info->pInheritanceInfo != nullptr);
+		if (Common::FlipStats::Collecting()) [[unlikely]] {
+			if (auto* tracker = EmitTracker(); tracker != nullptr) {
+				tracker->Begin(buffer);
+			}
+		}
 		Packet      packet(*t_stream, Bytes<VkCommandBufferBeginInfo>(1));
 		const auto* copy = packet.Copy(info, 1);
 		packet.Commit(
@@ -944,6 +1011,11 @@ void VKAPI_PTR HookCmdBindDescriptorSets(VkCommandBuffer buffer, VkPipelineBindP
                                          const VkDescriptorSet* sets, uint32_t dynamic_count,
                                          const uint32_t* dynamic_offsets) {
 	if (Routed(buffer)) {
+		if (Common::FlipStats::Collecting()) [[unlikely]] {
+			if (auto* tracker = EmitTracker(); tracker != nullptr) {
+				tracker->BindDescriptorSets(buffer, point);
+			}
+		}
 		Packet packet(*t_stream, Bytes<VkDescriptorSet>(count) + Bytes<uint32_t>(dynamic_count));
 		const auto* s = packet.Copy(sets, count);
 		const auto* d = packet.Copy(dynamic_offsets, dynamic_count);
@@ -962,6 +1034,18 @@ void VKAPI_PTR HookCmdPushDescriptorSetKHR(VkCommandBuffer buffer, VkPipelineBin
                                            VkPipelineLayout layout, uint32_t set, uint32_t count,
                                            const VkWriteDescriptorSet* writes) {
 	if (Routed(buffer)) {
+		if (Common::FlipStats::Collecting()) [[unlikely]] {
+			if (auto* tracker = EmitTracker(); tracker != nullptr) {
+				namespace FS      = Common::FlipStats;
+				const bool repeat = tracker->PushDescriptors(buffer, point, layout, set, count, writes);
+				FS::AddCp(FS::EmitPdPackets);
+				FS::AddCp(FS::EmitPdWrites, count);
+				if (repeat) {
+					FS::AddCp(FS::EmitPdRepeat);
+					FS::AddCp(FS::EmitPdRepeatWrites, count);
+				}
+			}
+		}
 		Packet      packet(*t_stream, WritesBytes(count, writes));
 		const auto* copies = CopyWrites(packet, count, writes);
 		packet.Commit(
@@ -976,6 +1060,16 @@ void VKAPI_PTR HookCmdPushConstants(VkCommandBuffer buffer, VkPipelineLayout lay
                                     VkShaderStageFlags stages, uint32_t offset, uint32_t size,
                                     const void* values) {
 	if (Routed(buffer)) {
+		if (Common::FlipStats::Collecting()) [[unlikely]] {
+			if (auto* tracker = EmitTracker(); tracker != nullptr) {
+				namespace FS = Common::FlipStats;
+				FS::AddCp(FS::EmitPcPackets);
+				FS::AddCp(FS::EmitPcBytes, size);
+				if (tracker->PushConstants(buffer, layout, stages, offset, size, values)) {
+					FS::AddCp(FS::EmitPcRepeat);
+				}
+			}
+		}
 		Packet      packet(*t_stream, Bytes<uint8_t>(size));
 		const auto* copy = packet.Copy(static_cast<const uint8_t*>(values), size);
 		packet.Commit(
@@ -1883,11 +1977,24 @@ void CommandStream::Consume(std::stop_token stop) {
 	uint64_t position  = impl.read.load(std::memory_order_relaxed);
 	uint64_t available = position;
 	t_consuming        = &impl;
+	// KYTY_FLIP_STATS: this thread is the record thread; `run_start` is the TSC of the moment it
+	// found work after having none (0 while it has none or the statistics are off).
+	Common::FlipStats::RegisterRecordThread();
+	uint64_t run_start = 0;
+	Common::CorePlacement::NameCurrentThread(L"KytyRecord");
 	for (;;) {
 		// What was published is run before looking for more: the owner writes that line with
 		// every packet.
 		if (position == available) {
 			available = impl.write.load(std::memory_order_acquire);
+			if (position != available) {
+				if (run_start == 0 && Common::FlipStats::Collecting()) [[unlikely]] {
+					run_start = Common::Tsc::Ticks() | 1u;
+				}
+			} else if (run_start != 0) [[unlikely]] {
+				Common::FlipStats::NoteRecordRun(Common::Tsc::Ticks() - run_start);
+				run_start = 0;
+			}
 		}
 		if (position == available) {
 			if (stop.stop_requested()) {

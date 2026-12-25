@@ -1,10 +1,13 @@
 #include "graphics/presentation/performanceOverlay.h"
 
 #include "common/abSwitch.h"
+#include "common/abTrial.h"
 #include "common/debugCounters.h"
 #include "common/emulatorConfig.h"
 #include "common/hostStats.h"
 #include "graphics/host_gpu/graphicContext.h"
+#include "graphics/host_gpu/renderer/refreshSkip.h"
+#include "graphics/shader/recompiler/backend/spirv/SpirvEmitter.h"
 #include "imgui.h"
 #include "kernel/memory.h"
 
@@ -244,9 +247,115 @@ void PerfCsvThread(const std::stop_token& stop, std::FILE* file) {
 	    "tex_plan_miss,tex_info_hit,tex_info_miss,read_fast_hits,read_fast_misses,read_fast_img,"
 	    "cs_hint_hit,cs_hint_stage,cs_hint_miss,cs_pipe_memo,disp_tiny,disp_ms,disp_prog_ms,"
 	    "disp_bind_ms,"
-	    "disp_commit_ms\n",
+	    "disp_commit_ms,"
+	    // Package B0 (c60-counters): KYTY_FLIP_STATS / KYTY_FRAME_TRACE_TSC life columns
+	    // (2026-12-24), 0 while those are off.
+	    "fs_rows,fs_faults,fs_protect_calls,record_run_ms,ft_tsc_packets,"
+	    // c60-programs: KYTY_SRT_WAIT_FIX.
+	    "srt_dirty_loads,srt_exact_served,srt_exact_waited,srt_exact_fallbacks,srt_dirty_ms,"
+	    "srt_exact_backing,srt_verify_reads,srt_verify_informative,"
+	    // KYTY_GUEST_READ_EXACT, per second: exact reads served (clean, older), refused by
+	    // reason, the waits of the older ones, and the GPU thread's readback waits by caller.
+	    "gre_clean,gre_older,gre_undecodable,gre_nowait,gre_genuine,gre_limit,gre_guard,"
+	    "gre_older_ms,rb_wait_guest_ms,rb_wait_own_ms,rb_wait_inval_ms,"
+	    // Per second: served CMP/TEST (part of gre_clean/gre_older); exact stores served and
+	    // refused by reason; submits by a first serve; readback commands that waited >= 20 us
+	    // by caller; readback commands that published a window with exact serves, those of
+	    // them that waited and their wait, and of those the ones whose window was at its limit.
+	    "gre_cmp,gre_st_served,gre_st_undecodable,gre_st_nowait,gre_st_genuine,gre_st_limit,"
+	    "gre_st_guard,gre_flush,rb_waits_guest,rb_waits_own,rb_waits_inval,rb_served_windows,"
+	    "rb_waits_served,rb_wait_served_ms,rb_waits_limit,rb_wait_limit_ms,"
+	    // Per second, as every column (combat-60 package "faults"): guest write faults handled,
+	    // those that marked pages ahead, pages marked ahead, such pages uploaded before they
+	    // faulted, pages and KiB uploaded (BDA synchronization; all buffer uploads), the page
+	    // tracker's protection calls and pages on the command processor and on other threads,
+	    // pages KYTY_FAULT_AHEAD_VERIFY compared.
+	    "fa_write_faults,fa_ahead_faults,fa_ahead_pages,fa_ahead_uploaded,fa_sync_pages,"
+	    "fa_upload_kb,fa_protect_calls_cp,fa_protect_pages_cp,fa_protect_calls_other,"
+	    "fa_protect_pages_other,fa_verified,"
+	    // KYTY_SHADOW_RATE (c60-shadow): all zero unless it is set.
+	    "shadow_views,shadow_views_skipped,shadow_draws_skipped,shadow_clears_converted,"
+	    "shadow_fb_layout,shadow_fb_persist,shadow_fb_foreign,shadow_fb_program,shadow_fb_other,"
+	    // c60-chain: KYTY_CHAIN_CLASS, all zero unless it is set.
+	    "chain_cls_t,chain_cls_d,chain_cls_p,chain_bump_t,chain_bump_d,chain_bump_p,"
+	    "chain_bump_all,chain_eq_writes,chain_none_writes,chain_verified,"
+	    "chain_ver_t,chain_ver_d,chain_ver_p,"
+	    // Package W3 (2026-12-24): page protection on the CP thread, the BDA walk, CP faults.
+	    "cp_protect_calls,cp_protect_host,cp_protect_pages,cp_protect_ms,cp_tighten_calls,"
+	    "bda_syncs,bda_batched,bda_regions,bda_pages,bda_protect_calls,bda_protect_host,"
+	    "bda_protect_pages,bda_protect_ms,bda_calls_per_range,bda_calls_batched,bda_walk_ms,"
+	    "bda_copy_ms,bda_verified,cp_write_faults,cp_read_faults,cp_write_prepared,"
+	    "cp_write_checks,bda_merged_runs,bda_host_per_range,bda_host_batched,"
+	    // c60-shadow build 3: KYTY_SHADOW_TIME, all zero unless it is set.
+	    "shadow_cp_draws,shadow_cp_ms,shadow_cp_hook_ms,shadow_cp_pre_ms,shadow_skip_cp_draws,"
+	    "shadow_skip_cp_ms,shadow_skip_cp_pre_ms,other_draw_cp_draws,other_draw_cp_ms,"
+	    "other_draw_cp_hook_ms,other_draw_cp_pre_ms,"
+	    // c60-chain after review: appended here, the columns before it keep their places.
+	    "chain_ver_acq,"
+	    // Integrated build 8: KYTY_VBLANK_FLIP0 and KYTY_FLIP_ON_READY, all zero unless set.
+	    "vblank_fine_ticks,vblank_fine_flips,flip_ready_wakes,flip_ready_flips,"
+	    // pkg-exactread 3A, appended here. KYTY_CPU_GATHER, per second: dispatches of the listed
+	    // copy programs, those carried out by the command processor, those left to the GPU with the
+	    // switch on, and verify's comparisons by result. KYTY_CPU_FILL_DWORD: the same for proven
+	    // one-DWORD fills.
+	    "cg_seen,cg_consumed,cg_refused,cg_verified,cg_mismatch,"
+	    "fd_seen,fd_consumed,fd_refused,fd_verified,fd_mismatch,"
+	    // c60-dargs, appended here: KYTY_DISPATCH_DIMS_GPU (the first three are zero unless it is
+	    // set), and the command processor's waits inside the dispatch-argument read (with or
+	    // without it).
+	    "ddg_taken,ddg_skipped,ddg_fallback,dargs_waits,dargs_wait_ms,"
+	    // c60-unmap (2026-12-24), per second: unmap commands on the GPU thread and their time;
+	    // KYTY_UNMAP_RANGED's immediate returns (verify: drains the rule would not have made,
+	    // and their time); the buffer cache's invalidation at unmaps (ms), its downloads of
+	    // GPU-written bytes and their KiB by kind of memory (kept, zeroed = flexible, released
+	    // = pooled); KYTY_UNMAP_DISCARD's dropped downloads and KiB (verify: would be dropped).
+	    "unmap_cmds,unmap_cmd_ms,unmap_ranged_skips,unmap_ranged_skip_ms,unmap_inval_ms,"
+	    "unmap_dl,unmap_dl_kept_kb,unmap_dl_zeroed_kb,unmap_dl_released_kb,unmap_discards,"
+	    "unmap_discard_kb,"
+	    // KYTY_RELAXED_FLOAT: the effective shader float mode (0 exact, 1 relaxed, 2 relaxed with
+	    // exact compares, 3 relaxed with the host's denormal flush; constant in a run), then per
+	    // second: modules compiled under a relaxed mode, emitter sites changed in them, modules
+	    // declaring the host flush.
+	    "float_mode,float_modules,float_sites,float_flush_modules,"
+	    "flip_early,flip_early_held,flips_in_flight_max,flip_done_checks,flip_done_waits,"
+	    "flip_done_wait_ms,flip_slot_waits,flip_slot_wait_ms,"
+	    // KYTY_REFRESH_SKIP: the mode (0 off, 1 on, 2 verify, 3 ab) and whether the alias class is
+	    // on (both constant in a run), then per second: MiB of image uploads left out by class
+	    // (cover; alias as color target, as color target with metadata, as written storage
+	    // image), the uploads left out, and of verify the cover events read back and those with a
+	    // texel that was not stored. Per flip: divide by the row's flips.
+	    "rskip_mode,rskip_alias,rskip_cover_mb,rskip_alias_rt_mb,rskip_alias_meta_mb,"
+	    "rskip_alias_st_mb,rskip_n,rskip_verified,rskip_verify_bad,"
+	    // c60-unmap build 2 (KYTY_STAGE_LARGE_INVALIDATION_READBACKS), per second: invalidation
+	    // readbacks with at least the staging threshold of GPU-written bytes that were read in
+	    // place (count, KiB, ms of the read and publication), that went through the staged copy
+	    // (count, KiB, ms with the wait), and verify's comparisons (count, KiB). Of the staged
+	    // ones: those that read bytes in place while their copy was queued (count, KiB read in
+	    // place) and those that needed no byte of the copy (KYTY_STAGE_INVALIDATION_RACE).
+	    "inval_big_bar,inval_big_bar_kb,inval_big_bar_ms,inval_big_staged,inval_big_staged_kb,"
+	    "inval_big_staged_ms,inval_stage_verified,inval_stage_verified_kb,"
+	    "inval_race,inval_race_kb,inval_race_done,"
+	    // combat-60 package "unmap", build 3 step A (KYTY_UNMAP_DEAD_CENSUS=1, zero without it):
+	    // unmap commands whose download held GPU-written bytes (count, KiB), and those whose
+	    // direct memory was then released unread (dead), mapped again (live) or had another
+	    // mapping at the unmap (alias), in the row where that became known.
+	    "unmap_rb,unmap_rb_kb,unmap_rb_dead,unmap_rb_dead_kb,unmap_rb_live,unmap_rb_live_kb,"
+	    "unmap_rb_alias,unmap_rb_alias_kb,"
+	    // combat-60 package "unmap", build 3 step B1 (KYTY_UNMAP_DEFER, zero without it): unmap
+	    // commands whose GPU-written bytes stayed in their buffer (count, KiB; verify: would have
+	    // stayed), the records a release of their direct memory ended, those the buffer cache
+	    // resolved (published; verify: compared) with the KiB it wrote, and verify's comparisons.
+	    "unmap_defer,unmap_defer_kb,unmap_defer_drop,unmap_defer_drop_kb,unmap_defer_pub,"
+	    "unmap_defer_pub_kb,unmap_defer_verified,unmap_defer_verified_kb\n",
 	    file);
 	const char*              ab_file = std::getenv("KYTY_AB_FILE");
+	// KYTY_AB_TRIAL changes its bits of the mask by flips: a mask read from the file would
+	// overwrite them (and the bits outside the trial would no longer be constant in it).
+	if (Common::AbTrial::Initialize() && ab_file != nullptr) {
+		std::printf("ab-trial: KYTY_AB_FILE (%s) is not read while the trial is on\n", ab_file);
+		std::fflush(stdout);
+		ab_file = nullptr;
+	}
 	uint64_t                 ab      = Common::AbSwitch::Mask();
 	Common::HostStatsSampler sampler;
 	(void)sampler.Sample(); // CPU usage needs a previous sample.
@@ -375,6 +484,158 @@ void PerfCsvThread(const std::stop_token& stop, std::FILE* file) {
 		             rate(Counter::DispatchesTiny), rate(Counter::DispatchNs) / 1e6,
 		             rate(Counter::DispatchProgramNs) / 1e6, rate(Counter::DispatchBindNs) / 1e6,
 		             rate(Counter::DispatchCommitNs) / 1e6);
+		std::fprintf(file, ",%.0f,%.0f,%.0f,%.2f,%.0f", rate(Counter::FlipStatsRows),
+		             rate(Counter::FlipStatsFaults), rate(Counter::FlipStatsProtectCalls),
+		             rate(Counter::RecordRunNs) / 1e6, rate(Counter::FrameTraceTscPackets));
+		// KYTY_SRT_WAIT_FIX: guarded walker loads of GPU-written bytes, how the exact read served
+		// them, and their elapsed time; then the served loads that came from the backing, and in
+		// verify mode the compared reads and those whose download waited for a newer GPU tick.
+		std::fprintf(file, ",%.0f,%.0f,%.0f,%.0f,%.3f,%.0f,%.0f,%.0f", rate(Counter::SrtDirtyLoads),
+		             rate(Counter::SrtExactServed), rate(Counter::SrtExactWaited),
+		             rate(Counter::SrtExactFallbacks), rate(Counter::SrtDirtyLoadNs) / 1e6,
+		             rate(Counter::SrtExactBacking), rate(Counter::SrtVerifyReads),
+		             rate(Counter::SrtVerifyInformative));
+		std::fprintf(file, ",%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.3f,%.3f,%.3f,%.3f",
+		             rate(Counter::GuestExactServedClean), rate(Counter::GuestExactServedOlder),
+		             rate(Counter::GuestExactUndecodable), rate(Counter::GuestExactNoWait),
+		             rate(Counter::GuestExactGenuine), rate(Counter::GuestExactServeLimit),
+		             rate(Counter::GuestExactGuard), rate(Counter::GuestExactOlderWaitNs) / 1e6,
+		             rate(Counter::ReadbackWaitGuestNs) / 1e6,
+		             rate(Counter::ReadbackWaitOwnNs) / 1e6,
+		             rate(Counter::ReadbackWaitInvalidateNs) / 1e6);
+		std::fprintf(file, ",%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.3f,%.0f,%.3f",
+		             rate(Counter::GuestExactServedCompare), rate(Counter::GuestExactStoreServed),
+		             rate(Counter::GuestExactStoreUndecodable),
+		             rate(Counter::GuestExactStoreNoWait), rate(Counter::GuestExactStoreGenuine),
+		             rate(Counter::GuestExactStoreLimit), rate(Counter::GuestExactStoreGuard),
+		             rate(Counter::GuestExactFlush), rate(Counter::ReadbackWaitsGuest),
+		             rate(Counter::ReadbackWaitsOwn), rate(Counter::ReadbackWaitsInvalidate),
+		             rate(Counter::ReadbackServedWindows), rate(Counter::ReadbackWaitsServed),
+		             rate(Counter::ReadbackWaitServedNs) / 1e6, rate(Counter::ReadbackWaitsLimit),
+		             rate(Counter::ReadbackWaitLimitNs) / 1e6);
+		std::fprintf(file, ",%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f",
+		             rate(Counter::FaWriteFaults), rate(Counter::FaAheadFaults),
+		             rate(Counter::FaAheadPages), rate(Counter::FaAheadUploaded),
+		             rate(Counter::FaSyncPages), rate(Counter::BufferUploadBytes) / 1024.0,
+		             rate(Counter::FaProtectCallsCp), rate(Counter::FaProtectPagesCp),
+		             rate(Counter::FaProtectCallsOther), rate(Counter::FaProtectPagesOther),
+		             rate(Counter::FaVerifiedPages));
+		// KYTY_SHADOW_RATE: all zero unless it is set.
+		std::fprintf(file, ",%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f",
+		             rate(Counter::ShadowViews), rate(Counter::ShadowViewsSkipped),
+		             rate(Counter::ShadowDrawsSkipped), rate(Counter::ShadowClearsConverted),
+		             rate(Counter::ShadowFallbackLayout), rate(Counter::ShadowFallbackPersist),
+		             rate(Counter::ShadowFallbackForeign), rate(Counter::ShadowFallbackProgram),
+		             rate(Counter::ShadowFallbackOther));
+		// KYTY_CHAIN_CLASS: draws the class rule kept beyond the global serial, per consumer; the
+		// serial bumps per class and of all three; value-equal and unclassed register writes; the
+		// verify mode's checks.
+		std::fprintf(file, ",%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f",
+		             rate(Counter::ChainClassKeptTargets), rate(Counter::ChainClassKeptDynamic),
+		             rate(Counter::ChainClassKeptPipeline), rate(Counter::ChainClassBumpTargets),
+		             rate(Counter::ChainClassBumpDynamic), rate(Counter::ChainClassBumpPipeline),
+		             rate(Counter::ChainClassBumpAll), rate(Counter::ChainClassEqualWrites),
+		             rate(Counter::ChainClassNoneWrites), rate(Counter::ChainClassVerified),
+		             rate(Counter::ChainClassVerifiedTargets),
+		             rate(Counter::ChainClassVerifiedDynamic),
+		             rate(Counter::ChainClassVerifiedPipeline));
+		std::fprintf(file, ",%.0f,%.0f,%.0f,%.3f,%.0f", rate(Counter::CpProtectCalls),
+		             rate(Counter::CpProtectHost), rate(Counter::CpProtectPages),
+		             rate(Counter::CpProtectNs) / 1e6, rate(Counter::CpTightenCalls));
+		std::fprintf(file, ",%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.3f,%.0f,%.0f,%.3f,%.3f,%.0f",
+		             rate(Counter::BdaSyncs), rate(Counter::BdaSyncsBatched),
+		             rate(Counter::BdaRegions), rate(Counter::BdaPages),
+		             rate(Counter::BdaProtectCalls), rate(Counter::BdaProtectHost),
+		             rate(Counter::BdaProtectPages), rate(Counter::BdaProtectNs) / 1e6,
+		             rate(Counter::BdaCallsPerRange), rate(Counter::BdaCallsBatched),
+		             rate(Counter::BdaWalkNs) / 1e6, rate(Counter::BdaCopyNs) / 1e6,
+		             rate(Counter::BdaVerified));
+		std::fprintf(file, ",%.0f,%.0f,%.0f,%.0f", rate(Counter::CpWriteFaults),
+		             rate(Counter::CpReadFaults), rate(Counter::CpWritePrepared),
+		             rate(Counter::CpWriteChecks));
+		std::fprintf(file, ",%.0f,%.0f,%.0f", rate(Counter::BdaMergedRuns),
+		             rate(Counter::BdaHostPerRange), rate(Counter::BdaHostBatched));
+		// KYTY_SHADOW_TIME: draw packets and command-processor milliseconds per second.
+		std::fprintf(file, ",%.0f,%.3f,%.3f,%.3f,%.0f,%.3f,%.3f,%.0f,%.3f,%.3f,%.3f",
+		             rate(Counter::ShadowCpDraws), rate(Counter::ShadowCpNs) / 1e6,
+		             rate(Counter::ShadowCpHookNs) / 1e6, rate(Counter::ShadowCpPreNs) / 1e6,
+		             rate(Counter::ShadowSkipCpDraws), rate(Counter::ShadowSkipCpNs) / 1e6,
+		             rate(Counter::ShadowSkipCpPreNs) / 1e6, rate(Counter::OtherDrawCpDraws),
+		             rate(Counter::OtherDrawCpNs) / 1e6, rate(Counter::OtherDrawCpHookNs) / 1e6,
+		             rate(Counter::OtherDrawCpPreNs) / 1e6);
+		// KYTY_CHAIN_CLASS=verify: kept target draws whose repeated acquire had deferred work.
+		std::fprintf(file, ",%.0f", rate(Counter::ChainClassVerifiedAcquireWork));
+		// KYTY_VBLANK_FLIP0: fine ticks and the flips presented on them; KYTY_FLIP_ON_READY: wakes
+		// and the flips presented on them.
+		std::fprintf(file, ",%.0f,%.0f,%.0f,%.0f", rate(Counter::VblankFineTicks),
+		             rate(Counter::VblankFineFlips), rate(Counter::FlipReadyWakes),
+		             rate(Counter::FlipReadyFlips));
+		std::fprintf(file, ",%.0f,%.0f,%.0f,%.0f,%.0f", rate(Counter::CpuGatherSeen),
+		             rate(Counter::CpuGatherConsumed), rate(Counter::CpuGatherRefused),
+		             rate(Counter::CpuGatherVerified), rate(Counter::CpuGatherMismatch));
+		std::fprintf(file, ",%.0f,%.0f,%.0f,%.0f,%.0f", rate(Counter::CpuFillDwordSeen),
+		             rate(Counter::CpuFillDwordConsumed), rate(Counter::CpuFillDwordRefused),
+		             rate(Counter::CpuFillDwordVerified), rate(Counter::CpuFillDwordMismatch));
+		// KYTY_DISPATCH_DIMS_GPU and the dispatch-argument read's waits.
+		std::fprintf(file, ",%.0f,%.0f,%.0f,%.0f,%.3f", rate(Counter::DispatchDimsGpuTaken),
+		             rate(Counter::DispatchDimsGpuSkipped), rate(Counter::DispatchDimsGpuFallback),
+		             rate(Counter::DispatchArgWaits), rate(Counter::DispatchArgWaitNs) / 1e6);
+		// c60-unmap.
+		std::fprintf(file, ",%.0f,%.3f,%.0f,%.3f,%.3f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f",
+		             rate(Counter::UnmapCommands), rate(Counter::UnmapCommandNs) / 1e6,
+		             rate(Counter::UnmapRangedSkips), rate(Counter::UnmapRangedSkipNs) / 1e6,
+		             rate(Counter::UnmapInvalidateNs) / 1e6, rate(Counter::UnmapDownloads),
+		             rate(Counter::UnmapDownloadBytesKept) / 1024.0,
+		             rate(Counter::UnmapDownloadBytesZeroed) / 1024.0,
+		             rate(Counter::UnmapDownloadBytesReleased) / 1024.0,
+		             rate(Counter::UnmapDiscards), rate(Counter::UnmapDiscardBytes) / 1024.0);
+		std::fprintf(file, ",%u,%.0f,%.0f,%.0f",
+		             static_cast<unsigned>(ShaderRecompiler::Spirv::ReportedFloatMode()),
+		             rate(Counter::RelaxedFloatModules), rate(Counter::RelaxedFloatSites),
+		             rate(Counter::HostFlushModules));
+		// KYTY_FLIP_EVENT_EARLY: flips told to the title at the request and those held to the
+		// present; the row's most flips of a port in flight (a maximum, not a rate); wait
+		// packets for a display buffer, those that waited and their milliseconds per second;
+		// flip packets held back by the in-flight bound and their milliseconds per second.
+		std::fprintf(file, ",%.0f,%.0f,%llu,%.0f,%.0f,%.3f,%.0f,%.3f",
+		             rate(Counter::FlipEventsEarly), rate(Counter::FlipEventsEarlyHeld),
+		             static_cast<unsigned long long>(Common::DebugCounters::TakeMax(
+		                 Common::DebugCounters::RowMax::FlipsInFlight)),
+		             rate(Counter::FlipDoneChecks), rate(Counter::FlipDoneWaits),
+		             rate(Counter::FlipDoneWaitNs) / 1e6, rate(Counter::FlipSlotWaits),
+		             rate(Counter::FlipSlotWaitNs) / 1e6);
+		std::fprintf(file, ",%u,%u,%.2f,%.2f,%.2f,%.2f,%.0f,%.0f,%.0f",
+		             static_cast<unsigned>(RefreshSkip::g_reported_mode.load()) & 3u,
+		             static_cast<unsigned>(RefreshSkip::g_reported_mode.load()) >> 2u,
+		             rate(Counter::RefreshSkipCoverBytes) / MIB,
+		             rate(Counter::RefreshSkipAliasTargetBytes) / MIB,
+		             rate(Counter::RefreshSkipAliasMetaBytes) / MIB,
+		             rate(Counter::RefreshSkipAliasStorageBytes) / MIB,
+		             rate(Counter::RefreshSkips), rate(Counter::RefreshSkipVerified),
+		             rate(Counter::RefreshSkipVerifyBad));
+		// c60-unmap build 2.
+		std::fprintf(file, ",%.0f,%.0f,%.3f,%.0f,%.0f,%.3f,%.0f,%.0f",
+		             rate(Counter::InvalLargeInPlace),
+		             rate(Counter::InvalLargeInPlaceBytes) / 1024.0,
+		             rate(Counter::InvalLargeInPlaceNs) / 1e6, rate(Counter::InvalLargeStaged),
+		             rate(Counter::InvalLargeStagedBytes) / 1024.0,
+		             rate(Counter::InvalLargeStagedNs) / 1e6, rate(Counter::InvalStageVerified),
+		             rate(Counter::InvalStageVerifiedBytes) / 1024.0);
+		std::fprintf(file, ",%.0f,%.0f,%.0f", rate(Counter::InvalStageRaced),
+		             rate(Counter::InvalStageRacedBytes) / 1024.0,
+		             rate(Counter::InvalStageRaceDone));
+		std::fprintf(file, ",%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f", rate(Counter::UnmapRbCommands),
+		             rate(Counter::UnmapRbBytes) / 1024.0, rate(Counter::UnmapRbDead),
+		             rate(Counter::UnmapRbDeadBytes) / 1024.0, rate(Counter::UnmapRbLive),
+		             rate(Counter::UnmapRbLiveBytes) / 1024.0, rate(Counter::UnmapRbAlias),
+		             rate(Counter::UnmapRbAliasBytes) / 1024.0);
+		std::fprintf(file, ",%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f,%.0f", rate(Counter::UnmapDefer),
+		             rate(Counter::UnmapDeferBytes) / 1024.0, rate(Counter::UnmapDeferDropped),
+		             rate(Counter::UnmapDeferDroppedBytes) / 1024.0,
+		             rate(Counter::UnmapDeferPublished),
+		             rate(Counter::UnmapDeferPublishedBytes) / 1024.0,
+		             rate(Counter::UnmapDeferVerified),
+		             rate(Counter::UnmapDeferVerifiedBytes) / 1024.0);
 		std::fputc('\n', file);
 		std::fflush(file);
 		// The variant applies from the next row on, so every row measures a single variant.

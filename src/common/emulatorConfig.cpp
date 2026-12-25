@@ -3,8 +3,11 @@
 #include "common/abSwitch.h"
 #include "common/assert.h"
 #include "common/debugCounters.h"
+#include "common/vblankGrid.h"
 
 #include <algorithm>
+#include <atomic>
+#include <cstdio>
 #include <cstdlib>
 #include <memory>
 
@@ -158,10 +161,12 @@ uint32_t GetVblankFrequency() {
 		const char* v = std::getenv("KYTY_VBLANK_ALT");
 		return v != nullptr ? static_cast<uint32_t>(std::atoi(v)) : 0u;
 	}();
+	// The alternative may go up to 480 (2026-12-24); the configured frequency keeps its range.
 	if (alt != 0 && Common::AbSwitch::Enabled(Common::AbSwitch::RECORD_BINDINGS_PAYLOAD)) {
-		return std::clamp(alt, 30u, 360u);
+		return std::clamp(alt, Common::VblankGrid::MIN_HZ, Common::VblankGrid::MAX_HZ);
 	}
-	return std::clamp(g_config->vblank_frequency, 30u, 360u);
+	return std::clamp(g_config->vblank_frequency, Common::VblankGrid::MIN_HZ,
+	                  Common::VblankGrid::MAX_CONFIG_HZ);
 }
 
 uint32_t GetConsoleLanguage() {
@@ -260,8 +265,38 @@ bool OcclusionQueriesEnabled() {
 	return g_config->occlusion_queries_enabled;
 }
 
+static std::atomic<int> g_shader_float_test_mode {-1};
+
+void SetShaderFloatModeForTest(int mode) {
+	g_shader_float_test_mode.store(mode >= 0 && mode <= 3 ? mode : -1, std::memory_order_relaxed);
+}
+
+uint32_t ShaderFloatMode() {
+	// KYTY_RELAXED_FLOAT=0|1|2|3 (2026-12-24, measurement switch): the float mode without the
+	// command line. Unset or empty: the option decides. Anything else: one line, then the option.
+	static const int forced = [] {
+		const char* text = std::getenv("KYTY_RELAXED_FLOAT");
+		if (text == nullptr || text[0] == '\0') {
+			return -1;
+		}
+		if (text[0] >= '0' && text[0] <= '3' && text[1] == '\0') {
+			return text[0] - '0';
+		}
+		std::printf("shader float: KYTY_RELAXED_FLOAT=%s is not 0, 1, 2 or 3: ignored\n", text);
+		std::fflush(stdout);
+		return -1;
+	}();
+	if (const int test = g_shader_float_test_mode.load(std::memory_order_relaxed); test >= 0) {
+		return static_cast<uint32_t>(test);
+	}
+	if (forced >= 0) {
+		return static_cast<uint32_t>(forced);
+	}
+	return g_config != nullptr && g_config->relaxed_shader_float ? 1u : 0u;
+}
+
 bool RelaxedShaderFloatEnabled() {
-	return g_config->relaxed_shader_float;
+	return ShaderFloatMode() != 0;
 }
 
 bool NativeRtEnabled() {

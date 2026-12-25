@@ -52,6 +52,12 @@ struct PreparedBindings {
 	vk::DescriptorBufferInfo              shader_data_buffer;
 	vk::DescriptorBufferInfo              shared_memory;
 	std::vector<uint32_t>                 shader_data;
+	// KYTY_REFRESH_SKIP: texels from the origin of level 0 that the dispatch being prepared stores
+	// to every image its program writes (0: not a proven cover dispatch), and whether every stored
+	// alpha is 1.0. RenderExecutor::DispatchDirect sets them before RebindImages, every time.
+	uint32_t cover_width     = 0;
+	uint32_t cover_height    = 0;
+	bool     cover_alpha_one = false;
 };
 
 [[nodiscard]] vk::DescriptorType

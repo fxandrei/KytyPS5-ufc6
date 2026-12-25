@@ -13,6 +13,7 @@
 #include "common/threadSampler.h"
 #include "common/threads.h"
 #include "common/timeProbe.h"
+#include "common/vblankGrid.h"
 #include "graphics/guest_gpu/gpu_defs.h"
 #include "graphics/guest_gpu/graphicsRun.h"
 #include "graphics/guest_gpu/tile.h"
@@ -202,6 +203,23 @@ struct VideoOutConfig {
 	uint64_t                            output_mode         = VIDEO_OUT_OUTPUT_MODE_DEFAULT;
 	uint64_t                            pre_vblanks         = 0;
 	uint64_t                            flip_vblank = 0; // vblank_status.count at the last flip.
+	// The present thread's schedule time (FlipQueue::SetGrid) of the tick of the last flip, or
+	// at which the port was opened. Read by the flip rule only with KYTY_VBLANK_FINE.
+	int64_t                                                              flip_grid = 0;
+	// The buffer on the screen: flip_status.currentBuffer unless KYTY_FLIP_EVENT_EARLY told the
+	// title of a flip that is still to be presented.
+	int shown_buffer = -1;
+	// KYTY_FLIP_EVENT_EARLY: requests the title has been told of that are still in the queue.
+	// They are no longer in flip_status.flipPendingNum.
+	uint32_t told_in_flight = 0;
+	// For VideoOutGetHostFlips: flips told and presented since the port was opened, the last
+	// presented flip's argument, the most requests the port had in the queue, and the presents
+	// whose place among the presents was not the place of their flip event among the events.
+	uint64_t                                                             tells         = 0;
+	uint64_t                                                             presents      = 0;
+	int64_t                                                              presented_arg = -1;
+	uint32_t                                                             in_flight_max = 0;
+	uint32_t                                                             order_errors  = 0;
 	VideoOutFlipStatus                  flip_status;
 	VideoOutVblankStatus                vblank_status;
 	std::array<VideoOutBuffer, VIDEO_OUT_BUFFER_NUM_MAX>                 buffers;
@@ -217,14 +235,40 @@ public:
 	~FlipQueue();
 	KYTY_CLASS_NO_COPY(FlipQueue);
 
+	// `early`: KYTY_FLIP_EVENT_EARLY acts on this request (TellEarly follows its Prepare).
 	bool Reserve(VideoOutConfig& cfg, int index, int64_t flip_arg, FlipRequestSource source,
-	             uint64_t& request_id);
+	             bool early, uint64_t& request_id);
+	// KYTY_FLIP_EVENT_EARLY, with the port locked: gives the title the flip event and status of
+	// a request that was reserved with `early`, if the order allows (EarlyTellAtRequest).
+	void TellEarly(VideoOutConfig& cfg, uint64_t request_id);
+	// KYTY_FLIP_EVENT_EARLY, with the port locked: whether the command processor may request
+	// one more flip of the port (EarlySlotFree). False: the next present wakes the GPU thread.
+	bool HasSlot(VideoOutConfig& cfg, uint32_t flips);
+	// With the port locked: its requests in the queue.
+	[[nodiscard]] uint32_t InFlight(VideoOutConfig& cfg);
 	void Cancel(VideoOutConfig& cfg);
 	void Prepare(uint64_t request_id, Graphics::CommandBuffer& buffer);
 	void Complete(uint64_t request_id);
 	void WaitForSubmitSlot(VideoOutConfig& cfg);
 	bool Flip();
 	bool IsSafeForRendering(VideoOutConfig& cfg, int index);
+	// For the present thread, before a tick or a wake presents: the schedule time of the tick (on
+	// a wake, of the tick to come), and the vblank period while KYTY_VBLANK_FINE's flip rule is
+	// in force (0: the vblank-count rule).
+	void SetGrid(std::chrono::nanoseconds tick, std::chrono::nanoseconds fine_period) noexcept {
+		m_grid_tick.store(tick.count(), std::memory_order_relaxed);
+		m_fine_period.store(fine_period.count(), std::memory_order_relaxed);
+	}
+	[[nodiscard]] int64_t GridTick() const noexcept {
+		return m_grid_tick.load(std::memory_order_relaxed);
+	}
+	// KYTY_FLIP_ON_READY, for the present thread: while `wake` is set, Complete() ends a
+	// WaitReady() in progress (or the next one) when it makes a flip ready.
+	void WakeOnReady(bool wake) noexcept { m_wake_on_ready.store(wake, std::memory_order_relaxed); }
+	// True: a flip became ready before `time` had passed.
+	bool WaitReady(std::chrono::nanoseconds time) {
+		return m_ready_event.WaitFor(static_cast<uint64_t>(time.count()));
+	}
 
 private:
 	enum class RequestState { Reserved, Ready, Presenting };
@@ -242,8 +286,14 @@ private:
 		RequestState                state;
 		Graphics::Presenter::Frame* frame;
 		bool                        premultiplied_alpha;
+		bool                        early;    // KYTY_FLIP_EVENT_EARLY acted when it was reserved.
+		bool                        told;     // The title has its flip event and status already.
+		uint64_t                    tell_seq; // Its place among the port's flip events.
 	};
 	void SignalDoneLocked();
+	// The title's part of a flip, with the port and the queue locked: the flip status and the
+	// flip event. At the present, or with KYTY_FLIP_EVENT_EARLY at the request.
+	static void TellLocked(VideoOutConfig& cfg, Request& r);
 
 	Graphics::Presenter& m_presenter;
 	const uint32_t       m_width;
@@ -255,8 +305,101 @@ private:
 	std::list<Request>   m_cpu_requests;
 	std::list<Request>   m_cancelled_requests;
 	bool                 m_gpu_waiting     = false;
+	bool                 m_slot_waiting    = false; // HasSlot failed: as m_gpu_waiting.
 	uint64_t             m_next_request_id = 1;
+	Common::WakeEvent    m_ready_event;
+	std::atomic<bool>    m_wake_on_ready {false};
+	std::atomic<int64_t> m_grid_tick {0};
+	std::atomic<int64_t> m_fine_period {0};
 };
+
+// KYTY_VBLANK_FINE, KYTY_VBLANK_FLIP0 and KYTY_FLIP_ON_READY (common/vblankGrid.h), read once.
+struct PacingSettings {
+	Common::VblankGrid::Fine    fine;
+	Common::VblankGrid::Flip0   flip0;
+	Common::VblankGrid::OnReady on_ready = Common::VblankGrid::OnReady::Off;
+	// KYTY_FLIP_EVENT_EARLY. Not part of Any(): the present thread does nothing for it.
+	Common::VblankGrid::EarlyEvent early;
+
+	[[nodiscard]] bool Any() const noexcept {
+		return fine.hz != 0 || flip0.hz != 0 || on_ready != Common::VblankGrid::OnReady::Off;
+	}
+};
+
+// What the switches ask of the present thread at this tick.
+struct PacingState {
+	uint32_t divisor  = 1;     // Ticks per vblank period.
+	bool     on_ready = false; // A flip that becomes ready wakes the present thread.
+	bool     fine     = false; // KYTY_VBLANK_FINE divides: its flip rule is in force.
+	bool     events   = false; // KYTY_VBLANK_FLIP0=..,events divides: every tick is a vblank.
+};
+
+static const PacingSettings& GetPacingSettings() {
+	static const PacingSettings settings = [] {
+		namespace Grid = Common::VblankGrid;
+		PacingSettings result;
+		const char*    fine = std::getenv("KYTY_VBLANK_FINE");
+		result.fine         = Grid::ParseFine(fine);
+		if (result.fine.bad) {
+			std::printf("video out: KYTY_VBLANK_FINE=%s is not <Hz>[,ab]: ignored\n", fine);
+			result.fine = {};
+		} else if (result.fine.hz != 0) {
+			std::printf("video out: KYTY_VBLANK_FINE: flips on a %u Hz grid at every flip rate, "
+			            "flip rate R not closer than R + 1 vblank periods; vblank counts and "
+			            "events stay at the vblank frequency (%s)\n",
+			            result.fine.hz, result.fine.ab ? "while AbSwitch bit 15 is set" : "fixed");
+		}
+		const char* flip0    = std::getenv("KYTY_VBLANK_FLIP0");
+		result.flip0         = Grid::ParseFlip0(flip0);
+		if (result.flip0.bad) {
+			std::printf("video out: KYTY_VBLANK_FLIP0=%s is not <Hz>[,ab][,events]: ignored\n",
+			            flip0);
+			result.flip0 = {};
+		} else if (result.flip0.hz != 0) {
+			std::printf(
+			    "video out: KYTY_VBLANK_FLIP0: a %u Hz grid while the flip rate is 0 (%s; "
+			    "%s)\n",
+			    result.flip0.hz,
+			    result.flip0.events
+			        ? "vblank counts and events at that rate too"
+			        : "for flips only, vblank counts and events stay at the vblank frequency",
+			    result.flip0.ab ? "while AbSwitch bit 15 is set" : "fixed");
+		}
+		const char* ready = std::getenv("KYTY_FLIP_ON_READY");
+		result.on_ready   = Grid::ParseOnReady(ready);
+		if (result.on_ready == Grid::OnReady::Bad) {
+			std::printf("video out: KYTY_FLIP_ON_READY=%s is not 1 or ab: ignored\n", ready);
+			result.on_ready = Grid::OnReady::Off;
+		} else if (result.on_ready != Grid::OnReady::Off) {
+			std::printf("video out: KYTY_FLIP_ON_READY: while the flip rate is 0 a flip is "
+			            "presented when it becomes ready (%s)\n",
+			            result.on_ready == Grid::OnReady::Ab ? "while AbSwitch bit 58 is set"
+			                                                 : "fixed");
+		}
+		const char* early = std::getenv("KYTY_FLIP_EVENT_EARLY");
+		result.early      = Grid::ParseEarlyEvent(early);
+		if (result.early.bad) {
+			std::printf("video out: KYTY_FLIP_EVENT_EARLY=%s is not 1 or ab, optionally with "
+			            ",<flips in flight 1..%u>: ignored\n",
+			            early, Grid::EARLY_FLIPS_MAX);
+			result.early = {};
+		} else if (result.early.on) {
+			std::printf("video out: KYTY_FLIP_EVENT_EARLY: while the flip rate is 0 the title gets "
+			            "the flip event and flip status of an end-of-pipe flip at the request, at "
+			            "most %u flips of a port in flight (%s)\n",
+			            result.early.flips,
+			            result.early.ab ? "while AbSwitch bit 15 is set" : "fixed");
+			if (result.early.ab && (result.fine.ab || result.flip0.ab)) {
+				std::printf("video out: KYTY_FLIP_EVENT_EARLY=ab and the ,ab form of "
+				            "KYTY_VBLANK_FINE / KYTY_VBLANK_FLIP0 share AbSwitch bit 15: they "
+				            "switch together\n");
+			}
+		}
+		std::fflush(stdout);
+		return result;
+	}();
+	return settings;
+}
 
 struct VideoOutDriver::Impl {
 public:
@@ -287,6 +430,12 @@ public:
 	void VblankBegin();
 	void VblankEnd();
 	void PresentThread(std::stop_token token);
+	[[nodiscard]] PacingState ReadPacing(const PacingSettings& settings, uint32_t vblank_hz);
+	// A port is open and every open port has flip rate 0, asked for by the title and applied.
+	[[nodiscard]] bool EveryOpenPortAtFlipRateZero();
+	// KYTY_FLIP_EVENT_EARLY acts now: it is on, its bit is set and the flip rates are 0.
+	[[nodiscard]] bool EarlyEventActive();
+	void               TellFlipEarly(int handle, uint64_t request_id);
 
 	const uint32_t width; // The output size of every port.
 	const uint32_t height;
@@ -495,10 +644,13 @@ static int DeleteVideoOutEvent(int handle, EventQueue::KernelEqueue eq, VideoOut
 
 // A flip is due once flip_rate + 1 vblanks have passed since the last flip, so a late frame flips
 // at the next vblank.
-static bool IsFlipDueLocked(const VideoOutConfig& cfg) {
-	const auto interval = static_cast<uint64_t>(cfg.flip_rate) + 1;
-
-	return interval <= 1 || cfg.vblank_status.count - cfg.flip_vblank >= interval;
+// With KYTY_VBLANK_FINE (`fine_period` not 0) the same number of vblank periods is measured on
+// the present thread's schedule, whose ticks are then finer than a vblank: Grid::FlipDue.
+static bool IsFlipDueLocked(const VideoOutConfig& cfg, int64_t grid_tick, int64_t fine_period) {
+	return Common::VblankGrid::FlipDue(static_cast<uint64_t>(cfg.flip_rate),
+	                                   cfg.vblank_status.count - cfg.flip_vblank, fine_period != 0,
+	                                   std::chrono::nanoseconds(grid_tick - cfg.flip_grid),
+	                                   std::chrono::nanoseconds(fine_period));
 }
 
 static bool IsValidBufferIndex(int index) {
@@ -530,6 +682,8 @@ static int ReserveFlipRequest(VideoOutDriver::Impl& driver, int handle, int inde
 	if (!IsValidBufferIndex(index)) {
 		return VIDEO_OUT_ERROR_INVALID_INDEX;
 	}
+	// KYTY_FLIP_EVENT_EARLY: read before the port is locked (the flip rates of every port).
+	const bool early = source == FlipRequestSource::GpuEop && driver.EarlyEventActive();
 
 	Common::LockGuard lock(video_out->mutex);
 	if ((video_out->master != nullptr) != (flip_mode == VIDEO_OUT_FLIP_MODE_SLAVE) ||
@@ -542,7 +696,7 @@ static int ReserveFlipRequest(VideoOutDriver::Impl& driver, int handle, int inde
 	     video_out->bus != VIDEO_OUT_BUS_TYPE_HMD2_MAIN)) {
 		return VIDEO_OUT_ERROR_INVALID_INDEX;
 	}
-	if (!driver.GetFlipQueue().Reserve(*video_out, index, flip_arg, source, request_id)) {
+	if (!driver.GetFlipQueue().Reserve(*video_out, index, flip_arg, source, early, request_id)) {
 		return VIDEO_OUT_ERROR_FLIP_QUEUE_FULL;
 	}
 	return OK;
@@ -673,8 +827,18 @@ int VideoOutDriver::Impl::Open(int bus_type, int index) {
 	config.flip_status               = VideoOutFlipStatus();
 	config.flip_status.flipArg       = -1;
 	config.flip_status.currentBuffer = -1;
+	config.shown_buffer              = -1;
+	config.told_in_flight            = 0;
+	config.tells                     = 0;
+	config.presents                  = 0;
+	config.presented_arg             = -1;
+	config.in_flight_max             = 0;
+	config.order_errors              = 0;
 	config.pre_vblanks               = 0;
 	config.flip_vblank               = 0;
+	// As the count above: the first flip of a port with a flip rate waits its vblank periods
+	// from the tick after the open.
+	config.flip_grid                 = m_flip_queue.GridTick();
 	config.vblank_status             = VideoOutVblankStatus();
 
 	return handle;
@@ -812,16 +976,104 @@ void VideoOutDriver::Impl::VblankEnd() {
 	}
 }
 
+// KYTY_VBLANK_FINE divides the period at every flip rate. KYTY_VBLANK_FLIP0 (where the first does
+// not divide) and KYTY_FLIP_ON_READY change something only while every open port has flip rate 0,
+// asked for by the title and applied (KYTY_FLIP_RATE may apply another one).
+PacingState VideoOutDriver::Impl::ReadPacing(const PacingSettings& settings, uint32_t vblank_hz) {
+	namespace Grid   = Common::VblankGrid;
+	const bool carrier = Common::AbSwitch::Enabled(Grid::FLIP0_AB_BIT);
+	const bool flip0   = settings.flip0.hz != 0 && (!settings.flip0.ab || carrier);
+	const bool ready   = settings.on_ready == Grid::OnReady::On ||
+	                   (settings.on_ready == Grid::OnReady::Ab &&
+	                    Common::AbSwitch::Enabled(Grid::ON_READY_AB_BIT));
+	PacingState state;
+	if (settings.fine.hz != 0 && (!settings.fine.ab || carrier)) {
+		state.divisor = Grid::Divisor(settings.fine.hz, vblank_hz);
+		state.fine    = state.divisor > 1;
+	}
+	if ((!flip0 || state.fine) && !ready) {
+		return state;
+	}
+	if (!EveryOpenPortAtFlipRateZero()) {
+		return state;
+	}
+	if (flip0 && !state.fine) {
+		state.divisor = Grid::Divisor(settings.flip0.hz, vblank_hz);
+		state.events  = settings.flip0.events && state.divisor > 1;
+	}
+	state.on_ready = ready;
+	return state;
+}
+
+bool VideoOutDriver::Impl::EveryOpenPortAtFlipRateZero() {
+	bool              any_open = false;
+	bool              all_zero = true;
+	Common::LockGuard lock(m_mutex);
+	for (int handle = 1; handle < VIDEO_OUT_NUM_MAX; handle++) {
+		auto& ctx = m_video_out_ctx[handle];
+		if (ctx.opened) {
+			Common::LockGuard port(ctx.mutex);
+			any_open = true;
+			all_zero &= ctx.flip_rate == 0 && ctx.requested_flip_rate == 0;
+		}
+	}
+	return any_open && all_zero;
+}
+
+bool VideoOutDriver::Impl::EarlyEventActive() {
+	const auto& early = GetPacingSettings().early;
+	if (!early.on) [[likely]] {
+		return false;
+	}
+	if (early.ab && !Common::AbSwitch::Enabled(Common::VblankGrid::EARLY_AB_BIT)) {
+		return false;
+	}
+	return EveryOpenPortAtFlipRateZero();
+}
+
+void VideoOutDriver::Impl::TellFlipEarly(int handle, uint64_t request_id) {
+	auto* cfg = Get(handle);
+	if (cfg == nullptr) {
+		return; // Closed since the request: Cancel removed it.
+	}
+	Common::LockGuard lock(cfg->mutex);
+	m_flip_queue.TellEarly(*cfg, request_id);
+}
+
 void VideoOutDriver::Impl::PresentThread(std::stop_token token) {
-	using Clock = std::chrono::steady_clock;
+	using Clock    = std::chrono::steady_clock;
+	namespace Grid = Common::VblankGrid;
+	using Counter  = Common::DebugCounters::Counter;
+
+	// KYTY_VBLANK_FINE, KYTY_VBLANK_FLIP0 and KYTY_FLIP_ON_READY. With none set, `pacing` stays
+	// {1, false, false, false}, every tick is a vblank tick one period after the last and the
+	// thread sleeps as it always did.
+	const PacingSettings& settings = GetPacingSettings();
+	PacingState           pacing;
+	Grid::Grid            grid;
+	bool                  vblank_tick = true;
+	Clock::time_point     last_flip {};
+	// The schedule time of the tick to come (during a tick: of that tick): the sum of the waits
+	// Grid::Next gave so far. The flip queue marks a flip with it; KYTY_VBLANK_FINE's flip rule
+	// measures the distance between two flips on it.
+	std::chrono::nanoseconds grid_tick {0};
+	const auto               publish = [&](std::chrono::nanoseconds period) {
+		m_flip_queue.SetGrid(grid_tick, pacing.fine ? period : std::chrono::nanoseconds {0});
+	};
 
 	std::chrono::nanoseconds total_wait {};
 	while (!token.stop_requested()) {
 		// Read per vblank: KYTY_VBLANK_ALT can switch the rate at run time (emulatorConfig.cpp).
-		const auto period      = Clock::duration(std::chrono::seconds(1)) / Config::GetVblankFrequency();
-		const auto sleep_begin = Clock::now();
+		const uint32_t vblank_hz   = Config::GetVblankFrequency();
+		const auto     period      = Clock::duration(std::chrono::seconds(1)) / vblank_hz;
+		const auto     sleep_begin = Clock::now();
+		bool           woken       = false;
 		if (total_wait.count() > 0) {
-			Common::Thread::SleepNano(static_cast<uint64_t>(total_wait.count()));
+			if (pacing.on_ready) [[unlikely]] {
+				woken = m_flip_queue.WaitReady(total_wait);
+			} else {
+				Common::Thread::SleepNano(static_cast<uint64_t>(total_wait.count()));
+			}
 		}
 		if (token.stop_requested()) {
 			break;
@@ -829,8 +1081,53 @@ void VideoOutDriver::Impl::PresentThread(std::stop_token token) {
 		const auto frame_begin = Clock::now();
 		total_wait -= frame_begin - sleep_begin;
 
+		if (woken) [[unlikely]] {
+			// KYTY_FLIP_ON_READY: not a tick. A flip became ready; it goes out now unless the flip
+			// rate is no longer 0 or the last flip went out less than a vblank period ago. The
+			// next tick stays where it was.
+			Common::DebugCounters::Add(Counter::FlipReadyWakes);
+			pacing = ReadPacing(settings, vblank_hz);
+			m_flip_queue.WakeOnReady(pacing.on_ready);
+			publish(period); // A flip presented now is marked with the tick to come.
+			if (pacing.on_ready && Grid::OnReadyDue(frame_begin - last_flip, period) &&
+			    m_flip_queue.Flip()) {
+				last_flip = frame_begin;
+				Common::DebugCounters::Add(Counter::FlipReadyFlips);
+			}
+			total_wait -= Clock::now() - frame_begin;
+			continue;
+		}
+		if (!vblank_tick) [[unlikely]] {
+			// KYTY_VBLANK_FINE, KYTY_VBLANK_FLIP0: a tick between two vblanks. It presents a ready
+			// flip that is due, with its flip event and flip status, and nothing else: no vblank
+			// is counted or announced. If the switch stopped dividing since this tick was planned
+			// (KYTY_VBLANK_FLIP0: the flip rate left 0; either: its bit was cleared), it presents
+			// nothing either, and the vblank tick follows at its own time.
+			pacing = ReadPacing(settings, vblank_hz);
+			m_flip_queue.WakeOnReady(pacing.on_ready);
+			publish(period);
+			Common::DebugCounters::Add(Counter::VblankFineTicks);
+			if (pacing.divisor > 1 && m_flip_queue.Flip()) {
+				last_flip = frame_begin;
+				Common::DebugCounters::Add(Counter::VblankFineFlips);
+			}
+			const auto next = grid.Next(period, pacing.divisor);
+			vblank_tick     = next.vblank;
+			grid_tick += next.wait;
+			publish(period);
+			total_wait += next.wait - (Clock::now() - frame_begin);
+			if (total_wait.count() < 0) {
+				Common::DebugCounters::Add(Counter::LateVblanks);
+			}
+			continue;
+		}
+
+		publish(period);
 		VblankBegin();
 		bool presented = m_flip_queue.Flip();
+		if (presented) {
+			last_flip = frame_begin;
+		}
 		if (!presented && m_presenter.NeedsSystemOverlayRefresh()) {
 			if (!m_presenter.PresentLastFrame()) {
 				m_presenter.Present(m_presenter.PrepareBlankFrame(width, height, true));
@@ -864,7 +1161,19 @@ void VideoOutDriver::Impl::PresentThread(std::stop_token token) {
 			Common::FrameTrace::Note(Common::FrameTrace::Event::Vblank, count, presented ? 1 : 0);
 		}
 
-		total_wait += period - (Clock::now() - frame_begin);
+		if (settings.Any()) [[unlikely]] {
+			// The flip rate and the carrier bits as they are now: a change acts from the next
+			// tick on (Grid::Next keeps the vblank ticks one period apart through it).
+			pacing = ReadPacing(settings, vblank_hz);
+			m_flip_queue.WakeOnReady(pacing.on_ready);
+		}
+		// With ",events" the fine ticks are vblank ticks: the period itself is divided.
+		const auto next = pacing.events ? grid.Next(period / pacing.divisor, 1)
+		                                : grid.Next(period, pacing.divisor);
+		vblank_tick     = next.vblank;
+		grid_tick += next.wait;
+		publish(period);
+		total_wait += next.wait - (Clock::now() - frame_begin);
 		if (total_wait.count() < 0) {
 			Common::DebugCounters::Add(Common::DebugCounters::Counter::LateVblanks);
 		}
@@ -872,7 +1181,7 @@ void VideoOutDriver::Impl::PresentThread(std::stop_token token) {
 }
 
 bool FlipQueue::Reserve(VideoOutConfig& cfg, int index, int64_t flip_arg, FlipRequestSource source,
-                        uint64_t& request_id) {
+                        bool early, uint64_t& request_id) {
 	Common::LockGuard lock(m_mutex);
 
 	// A newer slave request replaces the one not yet captured by a master flip.
@@ -896,7 +1205,9 @@ bool FlipQueue::Reserve(VideoOutConfig& cfg, int index, int64_t flip_arg, FlipRe
 		}
 		SignalDoneLocked();
 	}
-	if (cfg.flip_status.flipPendingNum >= VIDEO_OUT_FLIP_QUEUE_CAPACITY) {
+	// The requests in the queue: the pending ones and those the title was told of already.
+	if (static_cast<size_t>(cfg.flip_status.flipPendingNum) + cfg.told_in_flight >=
+	    VIDEO_OUT_FLIP_QUEUE_CAPACITY) {
 		Common::DebugCounters::Add(Common::DebugCounters::Counter::FlipsRejected);
 		return false;
 	}
@@ -913,6 +1224,7 @@ bool FlipQueue::Reserve(VideoOutConfig& cfg, int index, int64_t flip_arg, FlipRe
 	r.submit_ptc = LibKernel::KernelGetProcessTimeCounter();
 	r.source     = source;
 	r.state      = RequestState::Reserved;
+	r.early      = early;
 	if (cfg.slave_count != 0) {
 		for (auto* queue: {&m_requests, &m_cpu_requests}) {
 			for (auto& slave: *queue) {
@@ -935,8 +1247,84 @@ bool FlipQueue::Reserve(VideoOutConfig& cfg, int index, int64_t flip_arg, FlipRe
 	if (source == FlipRequestSource::GpuEop) {
 		cfg.flip_status.gcQueueNum++;
 	}
+	if (Common::DebugCounters::Enabled()) {
+		const auto belongs   = [&cfg](const auto& request) { return request.cfg == &cfg; };
+		const auto in_flight = static_cast<uint32_t>(
+		    std::count_if(m_requests.begin(), m_requests.end(), belongs) +
+		    std::count_if(m_cpu_requests.begin(), m_cpu_requests.end(), belongs));
+		cfg.in_flight_max = std::max(cfg.in_flight_max, in_flight);
+		Common::DebugCounters::NoteMax(Common::DebugCounters::RowMax::FlipsInFlight, in_flight);
+	}
 
 	return true;
+}
+
+void FlipQueue::TellLocked(VideoOutConfig& cfg, Request& r) {
+	r.tell_seq = ++cfg.tells;
+	cfg.flip_status.count++;
+	cfg.flip_status.processTime              = LibKernel::KernelGetProcessTime();
+	cfg.flip_status.processTimeCounter       = LibKernel::KernelGetProcessTimeCounter();
+	cfg.flip_status.submitProcessTimeCounter = r.submit_ptc;
+	cfg.flip_status.flipArg                  = r.flip_arg;
+	cfg.flip_status.currentBuffer            = r.index;
+	cfg.flip_status.flipPendingNum--;
+	cfg.flip_status.gcQueueNum -= r.source == FlipRequestSource::GpuEop;
+	TriggerVideoOutEvents(cfg, VideoOutEventKind::Flip, reinterpret_cast<void*>(r.flip_arg));
+}
+
+void FlipQueue::TellEarly(VideoOutConfig& cfg, uint64_t request_id) {
+	using Common::DebugCounters::Counter;
+	Common::LockGuard lock(m_mutex);
+	const auto        request = std::find_if(m_requests.begin(), m_requests.end(),
+	                                         [request_id](const auto& r) { return r.id == request_id; });
+	if (request == m_requests.end() || !request->early || request->cfg != &cfg ||
+	    request->generation != cfg.generation) {
+		return; // Not asked for, or cancelled while it was prepared.
+	}
+	uint32_t in_flight    = 0;
+	uint32_t untold_older = 0;
+	for (const auto* queue: {&m_requests, &m_cpu_requests}) {
+		for (const auto& r: *queue) {
+			if (r.cfg == &cfg) {
+				in_flight++;
+				untold_older += r.id < request_id && !r.told ? 1 : 0;
+			}
+		}
+	}
+	const bool synchronized =
+	    request->master != nullptr || request->group != request->id || cfg.slave_count != 0;
+	if (!Common::VblankGrid::EarlyTellAtRequest(request->early,
+	                                            request->source == FlipRequestSource::GpuEop,
+	                                            synchronized, untold_older)) {
+		Common::DebugCounters::Add(Counter::FlipEventsEarlyHeld);
+		return; // Told at its present, behind the older ones.
+	}
+	request->told = true;
+	cfg.told_in_flight++;
+	TellLocked(cfg, *request);
+	Common::FrameTrace::Note(Common::FrameTrace::Event::FlipEventEarly, request_id, in_flight);
+	Common::DebugCounters::Add(Counter::FlipEventsEarly);
+}
+
+bool FlipQueue::HasSlot(VideoOutConfig& cfg, uint32_t flips) {
+	Common::LockGuard lock(m_mutex);
+	// Prepared requests only: their presents need nothing more of the command processor. A port
+	// with a flip master or slaves is not held: its flips can wait for a CPU flip that the GPU
+	// thread still has to prepare.
+	const auto in_flight = static_cast<uint32_t>(std::count_if(
+	    m_requests.begin(), m_requests.end(), [&cfg](const auto& r) { return r.cfg == &cfg; }));
+	const bool free      = cfg.master != nullptr || cfg.slave_count != 0 ||
+	                  Common::VblankGrid::EarlySlotFree(in_flight, flips);
+	m_slot_waiting = !free;
+	return free;
+}
+
+uint32_t FlipQueue::InFlight(VideoOutConfig& cfg) {
+	Common::LockGuard lock(m_mutex);
+	const auto        belongs = [&cfg](const auto& request) { return request.cfg == &cfg; };
+	return static_cast<uint32_t>(
+	    std::count_if(m_requests.begin(), m_requests.end(), belongs) +
+	    std::count_if(m_cpu_requests.begin(), m_cpu_requests.end(), belongs));
 }
 
 FlipQueue::~FlipQueue() {
@@ -983,6 +1371,7 @@ void FlipQueue::Cancel(VideoOutConfig& cfg) {
 	Common::LockGuard lock(cfg.mutex);
 	cfg.flip_status.flipPendingNum = 0;
 	cfg.flip_status.gcQueueNum     = 0;
+	cfg.told_in_flight             = 0;
 }
 
 void FlipQueue::Prepare(uint64_t request_id, Graphics::CommandBuffer& buffer) {
@@ -1071,6 +1460,9 @@ void FlipQueue::Complete(uint64_t request_id) {
 		request->state = RequestState::Ready;
 		m_mutex.Unlock();
 		Common::FrameTrace::Note(Common::FrameTrace::Event::FlipReady, request_id);
+		if (m_wake_on_ready.load(std::memory_order_relaxed)) [[unlikely]] {
+			m_ready_event.Set(); // KYTY_FLIP_ON_READY: the present thread presents it.
+		}
 		return;
 	}
 	auto  cancelled = std::find_if(m_cancelled_requests.begin(), m_cancelled_requests.end(),
@@ -1101,8 +1493,9 @@ void FlipQueue::SignalDoneLocked() {
 	m_done_cond_var.SignalAll();
 	// A stalled GPU cannot drain and shut down without re-checking under m_mutex, so it is alive
 	// here.
-	if (m_gpu_waiting) {
-		m_gpu_waiting = false;
+	if (m_gpu_waiting || m_slot_waiting) {
+		m_gpu_waiting  = false;
+		m_slot_waiting = false;
 		m_presenter.Renderer().GetGpu().Wake();
 	}
 }
@@ -1111,7 +1504,7 @@ void FlipQueue::SignalDoneLocked() {
 bool FlipQueue::IsSafeForRendering(VideoOutConfig& cfg, int index) {
 	Common::LockGuard lock(m_mutex);
 	auto matches = [&cfg, index](const auto& r) { return r.cfg == &cfg && r.index == index; };
-	bool safe    = cfg.flip_status.currentBuffer != index &&
+	bool safe    = cfg.shown_buffer != index &&
 	            std::none_of(m_requests.begin(), m_requests.end(), matches) &&
 	            std::none_of(m_cpu_requests.begin(), m_cpu_requests.end(), matches);
 	// Run-ahead: Prepare records the copy of a display buffer into a presenter frame in the flip's
@@ -1164,6 +1557,8 @@ bool FlipQueue::Flip() {
 	// stay valid.
 	std::sort(requests.begin(), requests.begin() + count,
 	          [](const auto& a, const auto& b) { return a.cfg->bus < b.cfg->bus; });
+	const int64_t grid_tick   = m_grid_tick.load(std::memory_order_relaxed);
+	const int64_t fine_period = m_fine_period.load(std::memory_order_relaxed);
 	bool                                                                                 due = true;
 	std::array<Graphics::Presenter::Layer, VideoOutDriver::Impl::VIDEO_OUT_BUSES.size()> layers {};
 	size_t                      layer_count = 0;
@@ -1173,7 +1568,7 @@ bool FlipQueue::Flip() {
 		Common::LockGuard lock(r.cfg->mutex);
 		due &= r.cfg->generation == r.generation;
 		if (r.id == group) {
-			due &= IsFlipDueLocked(*r.cfg);
+			due &= IsFlipDueLocked(*r.cfg, grid_tick, fine_period);
 		}
 		if (r.cfg->bus == VIDEO_OUT_BUS_TYPE_MAIN &&
 		    g_headset_mirror.load(std::memory_order_relaxed)) {
@@ -1214,16 +1609,20 @@ bool FlipQueue::Flip() {
 			continue;
 		}
 		auto& r = *it;
-		r.cfg->flip_vblank = r.cfg->vblank_status.count;
-		r.cfg->flip_status.count++;
-		r.cfg->flip_status.processTime              = LibKernel::KernelGetProcessTime();
-		r.cfg->flip_status.processTimeCounter       = LibKernel::KernelGetProcessTimeCounter();
-		r.cfg->flip_status.submitProcessTimeCounter = r.submit_ptc;
-		r.cfg->flip_status.flipArg                  = r.flip_arg;
-		r.cfg->flip_status.currentBuffer            = r.index;
-		r.cfg->flip_status.flipPendingNum--;
-		r.cfg->flip_status.gcQueueNum -= r.source == FlipRequestSource::GpuEop;
-		TriggerVideoOutEvents(*r.cfg, VideoOutEventKind::Flip, reinterpret_cast<void*>(r.flip_arg));
+		r.cfg->flip_vblank  = r.cfg->vblank_status.count;
+		r.cfg->flip_grid    = grid_tick;
+		r.cfg->shown_buffer = r.index;
+		if (r.told) {
+			// KYTY_FLIP_EVENT_EARLY: the title has this flip's event and status since its request.
+			EXIT_IF(r.cfg->told_in_flight == 0);
+			r.cfg->told_in_flight--;
+		} else {
+			TellLocked(*r.cfg, r);
+		}
+		r.cfg->presented_arg = r.flip_arg;
+		if (r.tell_seq != ++r.cfg->presents) {
+			r.cfg->order_errors++;
+		}
 		it = m_requests.erase(it);
 	}
 	SignalDoneLocked();
@@ -1596,8 +1995,45 @@ int VideoOutDriver::SubmitFlipFromGpu(Graphics::CommandBuffer& buffer, int handl
 		return result;
 	}
 	m_impl->GetFlipQueue().Prepare(request_id, buffer);
+	// KYTY_FLIP_EVENT_EARLY: the copy of the display buffer is recorded; the title may be told.
+	if (GetPacingSettings().early.on) [[unlikely]] {
+		m_impl->TellFlipEarly(handle, request_id);
+	}
 
 	return OK;
+}
+
+bool VideoOutDriver::HasFlipSlot(int handle) {
+	const auto& early = GetPacingSettings().early;
+	if (!early.on) [[likely]] {
+		return true;
+	}
+	if (!m_impl->EarlyEventActive()) {
+		return true;
+	}
+	auto* cfg = m_impl->Get(handle);
+	if (cfg == nullptr) {
+		return true; // The flip itself reports the handle.
+	}
+	Common::LockGuard lock(cfg->mutex);
+	return m_impl->GetFlipQueue().HasSlot(*cfg, early.flips);
+}
+
+bool VideoOutGetHostFlips(int handle, VideoOutHostFlips* flips) {
+	auto* ctx = DriverState().Get(handle);
+	if (ctx == nullptr || flips == nullptr) {
+		return false;
+	}
+	Common::LockGuard lock(ctx->mutex);
+	flips->told           = ctx->tells;
+	flips->presented      = ctx->presents;
+	flips->presented_arg  = ctx->presented_arg;
+	flips->shown_buffer   = ctx->shown_buffer;
+	flips->in_flight      = DriverState().GetFlipQueue().InFlight(*ctx);
+	flips->in_flight_max  = ctx->in_flight_max;
+	flips->told_in_flight = ctx->told_in_flight;
+	flips->order_errors   = ctx->order_errors;
+	return true;
 }
 
 void VideoOutDriver::PrepareFlip(uint64_t request_id, Graphics::CommandBuffer& buffer) {

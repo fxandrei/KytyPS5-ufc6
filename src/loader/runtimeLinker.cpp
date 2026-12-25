@@ -6,6 +6,7 @@
 #include "common/debugCounters.h"
 #include "common/emulatorConfig.h"
 #include "common/file.h"
+#include "common/flipStats.h"
 #include "common/fpEnv.h"
 #include "common/hostException.h"
 #include "common/logging/log.h"
@@ -16,6 +17,7 @@
 #include "common/threads.h"
 #include "common/virtualMemory.h"
 #include "graphics/host_gpu/pageManager.h"
+#include "graphics/host_gpu/protectProbe.h"
 #include "graphics/shader/recompiler/ir/passes/SrtWalker.h"
 #include "kernel/fileSystem.h"
 #include "kernel/memory.h"
@@ -23,6 +25,7 @@
 #include "loader/elf.h"
 #include "loader/gamePatch.h"
 #include "loader/guestInstructionPatcher.h"
+#include "loader/guestReadExact.h"
 #include "loader/symbolDatabase.h"
 #include "loader/x64InstructionEmulator.h"
 
@@ -626,6 +629,12 @@ static bool IsReadableRange(uint64_t addr, uint64_t size) {
 bool KytyExceptionHandler(const Common::HostException::ExceptionInfo& exception_info) {
 	const auto* info = &exception_info;
 
+	if (info->type == Common::HostException::ExceptionType::SingleStep) {
+		// KYTY_GUEST_READ_EXACT=verify: the step this thread armed behind a store. Any other
+		// single step is not this handler's, as before.
+		return Loader::GuestReadExact::OnSingleStep(info->native_context);
+	}
+
 	if (info->type == Common::HostException::ExceptionType::IllegalInstruction &&
 	    Loader::X64InstructionEmulator::TryEmulate(info->native_context)) {
 		Common::DebugCounters::Add(Common::DebugCounters::Counter::EmulatedInstructions);
@@ -642,6 +651,11 @@ bool KytyExceptionHandler(const Common::HostException::ExceptionInfo& exception_
 			case CoreAccess::Execute: access = GpuAccess::Execute; break;
 			case CoreAccess::Unknown: return false;
 		}
+		// KYTY_PROTECT_PROBE=..,fault: the probe's write faults on its own pages. Without one this
+		// is one load and one predictable branch.
+		if (Libs::Graphics::ProtectProbe::OwnsFault(info->access_violation_vaddr)) [[unlikely]] {
+			return true;
+		}
 		if (const auto length = Libs::Graphics::ShaderRecompiler::IR::SrtWalkerLoadLength(
 		        info->exception_address); length != 0 && access == GpuAccess::Read) {
 			Common::DebugCounters::Add(Common::DebugCounters::Counter::SrtWalkerFaults);
@@ -656,7 +670,15 @@ bool KytyExceptionHandler(const Common::HostException::ExceptionInfo& exception_
 			Libs::LibKernel::Memory::TraceGpuDirtyRead("srt", info->r10);
 			uint32_t before = 0;
 			const bool have_before = Libs::LibKernel::Memory::TryReadBacking(info->r10, &before, sizeof(before));
-			if (Libs::LibKernel::Memory::HandleGpuFault(access, info->access_violation_vaddr)) {
+			// KYTY_FLIP_STATS: a guarded walker load that waits for the GPU's bytes (fault path).
+			const auto walker_start =
+			    Common::FlipStats::Collecting() ? Common::Tsc::Ticks() | 1u : 0;
+			const bool walker_handled = Libs::LibKernel::Memory::HandleGpuFault(
+			    access, info->access_violation_vaddr, info->exception_address);
+			if (walker_start != 0) [[unlikely]] {
+				Common::FlipStats::NoteWalkerDirty(Common::Tsc::Ticks() - walker_start);
+			}
+			if (walker_handled) {
 				Common::DebugCounters::Add(Common::DebugCounters::Counter::GpuFaults);
 				uint32_t after = 0;
 				if (have_before && Libs::LibKernel::Memory::TryReadBacking(info->r10, &after, sizeof(after))) {
@@ -669,7 +691,26 @@ bool KytyExceptionHandler(const Common::HostException::ExceptionInfo& exception_
 			Loader::X64InstructionEmulator::CompleteLoad(info->native_context, length, 0);
 			return true;
 		}
-		if (Libs::LibKernel::Memory::HandleGpuFault(access, info->access_violation_vaddr)) {
+		// KYTY_GUEST_READ_EXACT: a load of exactly the bytes it reads, when that avoids a wait
+		// for another write of the page; everything else falls through to the unchanged path.
+		if (access == GpuAccess::Read && Libs::LibKernel::Memory::GuestReadExact::Active() &&
+		    Loader::GuestReadExact::TryServe(info->native_context, info->access_violation_vaddr,
+		                                     info->exception_address)) [[unlikely]] {
+			Common::DebugCounters::Add(Common::DebugCounters::Counter::GpuFaults);
+			return true;
+		}
+		// The same for a store into a GPU-written page that touches no GPU-written byte. Most
+		// write faults are of pages the CPU alone writes: one look at the tracker skips them.
+		if (access == GpuAccess::Write && Libs::LibKernel::Memory::GuestReadExact::Active() &&
+		    Libs::LibKernel::Memory::IsGpuWrittenPageHint(info->access_violation_vaddr) &&
+		    Loader::GuestReadExact::TryServeStore(info->native_context, info->access_violation_vaddr,
+		                                          info->exception_address)) [[unlikely]] {
+			Common::DebugCounters::Add(Common::DebugCounters::Counter::GpuFaults);
+			return true;
+		}
+		// The faulting instruction goes along as an argument (KYTY_READ_WAIT_STATS reads it).
+		if (Libs::LibKernel::Memory::HandleGpuFault(access, info->access_violation_vaddr,
+		                                            info->exception_address)) {
 			Common::DebugCounters::Add(Common::DebugCounters::Counter::GpuFaults);
 			return true;
 		}

@@ -4,6 +4,7 @@
 #include "common/abi.h"
 #include "common/assert.h"
 #include "common/debugCounters.h"
+#include "common/flipStats.h"
 #if defined(TRACY_ENABLE)
 // Standalone walker tests do not link the profiling runtime.
 #include "common/profiler.h"
@@ -13,6 +14,7 @@
 #include "kernel/memory.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <bit>
 #include <chrono>
@@ -201,6 +203,157 @@ uint8_t g_srt_load_check = 0;
 // Counted where SrtWalkerFaults is; only these slow paths pay for it.
 std::atomic<uint64_t> g_walker_guarded_loads {0};
 
+// KYTY_SRT_WAIT_FIX (2026-12-24), read once. A guarded load of GPU-written bytes downloads its
+// own DWORD only (Memory::TryReadGpuExactDword): the GPU's four bytes from the mapped guest
+// buffer, published to the backing store, instead of the download of the 4 KiB readback window,
+// which waits for every write in flight over any GPU-written byte of the window. In UFC 6 the
+// walkers of the strand-hair dispatches read a count whose write had completed and waited about
+// 2.3 ms for the previous dispatch's output next to it.
+//   unset, 0:      off.
+//   1:             on; a DWORD the exact read refuses takes the download as before.
+//   verify:        the exact read without its publication, then the download; one line and exit
+//                  when their values differ. The download's value is the one used.
+//   verify-inject: the negative control of verify. A write still running over the DWORD is not
+//                  waited for, so the exact read can be stale and the run is expected to exit
+//                  with a difference line.
+//   ab:            on while AbSwitch bit 56 (DOWNLOAD_WINDOW_16K) is set. That bit's own reader,
+//                  BufferCache's ReadbackWindow, tests bit 57 first, so the carrier is inert only
+//                  while bit 57 is set: `ab` is refused when it is not, the load tests both bits,
+//                  and `ab` is refused when KYTY_WALKER_PREFETCH=ab asks for the same carrier.
+enum class WaitFix : uint8_t { Off, On, Verify, VerifyInject, Ab };
+bool g_wait_fix_ab_refused = false; // Written once, by WaitFixMode's initializer.
+
+void PrintWaitFixStats() noexcept;
+
+// Both `ab` switches of this file ride AbSwitch bit 56.
+bool EnvIsAb(const char* name) {
+	const char* value = std::getenv(name);
+	return value != nullptr && std::strcmp(value, "ab") == 0;
+}
+
+// The carrier bit is set, and its own reader is still switched off by bit 57.
+bool CarrierBitSet() noexcept {
+	constexpr uint64_t both = Common::AbSwitch::Bit(Common::AbSwitch::DOWNLOAD_WINDOW_16K) |
+	                          Common::AbSwitch::Bit(Common::AbSwitch::DOWNLOAD_WINDOW_4K);
+	return (Common::AbSwitch::Mask() & both) == both;
+}
+
+WaitFix WaitFixMode() {
+	static const WaitFix mode = [] {
+		const char* value = std::getenv("KYTY_SRT_WAIT_FIX");
+		auto        parsed = WaitFix::Off;
+		if (value == nullptr || std::strcmp(value, "0") == 0 || *value == '\0') {
+			return parsed;
+		}
+		const char* text = "off (unknown value)";
+		if (std::strcmp(value, "1") == 0) {
+			parsed = WaitFix::On;
+			text   = "on";
+		} else if (std::strcmp(value, "verify") == 0) {
+			parsed = WaitFix::Verify;
+			text   = "verify";
+		} else if (std::strcmp(value, "verify-inject") == 0) {
+			parsed = WaitFix::VerifyInject;
+			text   = "verify, negative control: a write still running over the DWORD is not "
+			         "waited for; a difference line and exit are the expected result";
+		} else if (std::strcmp(value, "ab") == 0) {
+			if (!Common::AbSwitch::Enabled(Common::AbSwitch::DOWNLOAD_WINDOW_4K)) {
+				text = "off: ab refused, AbSwitch bit 57 is clear, so carrier bit 56 selects the "
+				       "readback window";
+			} else if (EnvIsAb("KYTY_WALKER_PREFETCH")) {
+				text = "off: ab refused, KYTY_WALKER_PREFETCH=ab asks for the same carrier bit 56";
+			} else {
+				parsed = WaitFix::Ab;
+				text   = "on while AbSwitch bit 56 is set (and bit 57 stays set)";
+			}
+			g_wait_fix_ab_refused = parsed != WaitFix::Ab;
+		}
+		std::printf("srt-wait-fix: KYTY_SRT_WAIT_FIX=%s -> %s\n", value, text);
+		std::fflush(stdout);
+		if (parsed != WaitFix::Off) {
+			std::atexit([] { PrintWaitFixStats(); }); // Not reached through EXIT or a kill.
+		}
+		return parsed;
+	}();
+	return mode;
+}
+
+// What the exact read answered, by outcome, in every mode but off; verify's comparisons. Printed
+// at the first load, every 4096 loads the switch saw, and at a regular exit.
+std::array<std::atomic<uint64_t>, static_cast<size_t>(Libs::LibKernel::Memory::GpuExactRead::Count)>
+                      g_wait_fix_outcomes {};
+std::atomic<uint64_t> g_wait_fix_loads {0};
+std::atomic<uint64_t> g_wait_fix_equal {0};
+std::atomic<uint64_t> g_wait_fix_informative {0};
+
+void PrintWaitFixStats() noexcept {
+	using Outcome    = Libs::LibKernel::Memory::GpuExactRead;
+	const auto count = [](Outcome outcome) {
+		return g_wait_fix_outcomes[static_cast<size_t>(outcome)].load(std::memory_order_relaxed);
+	};
+	std::printf("srt-wait-fix: %" PRIu64 " loads; served %" PRIu64 " in place (%" PRIu64
+	            " after their own writer, %" PRIu64 " early), %" PRIu64 " from the backing; not "
+	            "served: thread/unmapped %" PRIu64 ", bits off %" PRIu64 ", partly GPU-written %"
+	            PRIu64 ", untracked page %" PRIu64 ", no mapped buffer %" PRIu64
+	            ", publication pending %" PRIu64 ", ring lost %" PRIu64 "\n",
+	            g_wait_fix_loads.load(std::memory_order_relaxed),
+	            count(Outcome::Served) + count(Outcome::ServedWaited) + count(Outcome::ServedEarly),
+	            count(Outcome::ServedWaited), count(Outcome::ServedEarly),
+	            count(Outcome::ServedBacking), count(Outcome::NotGpuThread),
+	            count(Outcome::Unsupported), count(Outcome::PartlyDirty), count(Outcome::NotTracked),
+	            count(Outcome::NoBuffer), count(Outcome::PublishPending), count(Outcome::RingLost));
+	const auto mode = WaitFixMode();
+	if (mode == WaitFix::Verify || mode == WaitFix::VerifyInject) {
+		// Informative: the download waited for a GPU tick the exact read had not waited for (a
+		// write to other bytes of the window), and still published the same DWORD. The other
+		// comparisons read the same mapped bytes twice.
+		std::printf("srt-wait-fix-verify: %" PRIu64 " reads equal, %" PRIu64 " of them informative "
+		            "(the download waited for a newer GPU tick)\n",
+		            g_wait_fix_equal.load(std::memory_order_relaxed),
+		            g_wait_fix_informative.load(std::memory_order_relaxed));
+	}
+	std::fflush(stdout);
+}
+
+void NoteWaitFixOutcome(Libs::LibKernel::Memory::GpuExactRead outcome) noexcept {
+	g_wait_fix_outcomes[static_cast<size_t>(outcome)].fetch_add(1, std::memory_order_relaxed);
+}
+
+void NoteWaitFixLoadDone() noexcept {
+	const auto loads = g_wait_fix_loads.fetch_add(1, std::memory_order_relaxed) + 1;
+	if (loads == 1 || (loads & 4095u) == 0) {
+		PrintWaitFixStats();
+	}
+}
+
+void VerifyWaitFix(uint64_t address, uint32_t exact, Libs::LibKernel::Memory::GpuExactRead outcome,
+                   const Libs::LibKernel::Memory::GpuExactInfo& info, bool ordinary_ok,
+                   uint32_t ordinary) noexcept {
+	using Outcome = Libs::LibKernel::Memory::GpuExactRead;
+	using Counter = Common::DebugCounters::Counter;
+	if (!ordinary_ok || exact != ordinary) {
+		std::printf("srt-wait-fix-verify: difference at 0x%" PRIx64 " reader %016" PRIx64
+		            " writer %016" PRIx64 ": exact %08x (%s), download %08x%s%s\n",
+		            address, t_walker_shader, info.writer, exact,
+		            outcome == Outcome::ServedWaited    ? "after its own writer"
+		            : outcome == Outcome::ServedBacking ? "from the backing"
+		            : outcome == Outcome::ServedEarly   ? "its writer not waited for: injected"
+		                                                : "no wait",
+		            ordinary, ordinary_ok ? "" : " (the download failed)",
+		            WaitFixMode() == WaitFix::VerifyInject ? " [negative control]" : "");
+		PrintWaitFixStats();
+		EXIT("SRT wait fix verify: the exact read differs from the download (addr=0x%016" PRIx64
+		     ")\n",
+		     address);
+	}
+	g_wait_fix_equal.fetch_add(1, std::memory_order_relaxed);
+	Common::DebugCounters::Add(Counter::SrtVerifyReads);
+	if (info.window_tick != 0 && outcome != Outcome::ServedBacking) {
+		g_wait_fix_informative.fetch_add(1, std::memory_order_relaxed);
+		Common::DebugCounters::Add(Counter::SrtVerifyInformative);
+	}
+}
+
 // A guest load from a page that faults on reads, without the fault: the same completion as the
 // fault path of Loader's exception handler (clean bytes from the backing store, else the GPU's
 // bytes), and zero where that path skips the load.
@@ -219,6 +372,40 @@ uint32_t SrtWalkerReadGuestDword(uint64_t address) noexcept {
 		return value;
 	}
 	Mem::TraceGpuDirtyRead("srt", address);
+	Common::DebugCounters::Add(Counter::SrtDirtyLoads);
+	const Common::DebugCounters::ScopedTimer dirty_timer(Counter::SrtDirtyLoadNs);
+	// KYTY_SRT_WAIT_FIX: the download of this DWORD alone, without its window's wait.
+	auto fix = WaitFixMode();
+	if (fix == WaitFix::Ab) {
+		fix = CarrierBitSet() ? WaitFix::On : WaitFix::Off;
+	}
+	uint32_t          exact      = 0;
+	bool              have_exact = false;
+	Mem::GpuExactRead outcome    = Mem::GpuExactRead::Count;
+	Mem::GpuExactInfo info;
+	if (fix != WaitFix::Off) {
+		outcome = Mem::TryReadGpuExactDword(address, exact,
+		                                    fix == WaitFix::On       ? Mem::GpuExactMode::Publish
+		                                    : fix == WaitFix::Verify ? Mem::GpuExactMode::Probe
+		                                                             : Mem::GpuExactMode::ProbeEarly,
+		                                    fix == WaitFix::On ? nullptr : &info);
+		NoteWaitFixOutcome(outcome);
+		if (Mem::Served(outcome)) {
+			Common::DebugCounters::Add(Counter::SrtExactServed);
+			if (outcome == Mem::GpuExactRead::ServedWaited) {
+				Common::DebugCounters::Add(Counter::SrtExactWaited);
+			} else if (outcome == Mem::GpuExactRead::ServedBacking) {
+				Common::DebugCounters::Add(Counter::SrtExactBacking);
+			}
+			if (fix == WaitFix::On) {
+				NoteWaitFixLoadDone();
+				return exact;
+			}
+			have_exact = true; // Verify: the download follows and has to agree.
+		} else {
+			Common::DebugCounters::Add(Counter::SrtExactFallbacks);
+		}
+	}
 #if defined(TRACY_ENABLE)
 	KYTY_PROFILER_BLOCK("SRT: GPU dirty readback");
 #endif
@@ -229,9 +416,28 @@ uint32_t SrtWalkerReadGuestDword(uint64_t address) noexcept {
 	const auto cover = stats ? Mem::SrtDirtyCoverAt(address) : Mem::SrtDirtyCover {};
 	const auto start = stats ? std::chrono::steady_clock::now()
 	                         : std::chrono::steady_clock::time_point {};
-	if (!Mem::HandleGpuFault(PageFaultAccess::Read, address) ||
-	    !Mem::TryReadBacking(address, &value, sizeof(value))) {
+	// KYTY_FLIP_STATS: a guarded load the backing store could not serve, and its wait.
+	const auto flip_start = Common::FlipStats::Collecting() ? Common::Tsc::Ticks() | 1u : 0;
+	const bool handled    = Mem::HandleGpuFault(PageFaultAccess::Read, address);
+	const bool completed  = handled && Mem::TryReadBacking(address, &value, sizeof(value));
+	if (flip_start != 0) [[unlikely]] {
+		// A handled fault whose bytes cannot be read is not counted as GpuFaults below.
+		Common::FlipStats::NoteWalkerDirty(Common::Tsc::Ticks() - flip_start, handled && !completed);
+	}
+	if (!completed) {
+		if (have_exact) [[unlikely]] {
+			VerifyWaitFix(address, exact, outcome, info, false, 0);
+		}
+		if (fix != WaitFix::Off) [[unlikely]] {
+			NoteWaitFixLoadDone();
+		}
 		return 0;
+	}
+	if (have_exact) [[unlikely]] {
+		VerifyWaitFix(address, exact, outcome, info, true, value);
+	}
+	if (fix != WaitFix::Off) [[unlikely]] {
+		NoteWaitFixLoadDone();
 	}
 	if (stats) [[unlikely]] {
 		Mem::SrtDirtyRead read;
@@ -362,19 +568,118 @@ void LoadGuest(Xbyak::CodeGenerator& code, const Xbyak::RegExp& address, bool op
 
 // AbSwitch SRT_WALKER_FAST: environment switches read once.
 // KYTY_VERIFY_WALKER=1 runs the reference and the fast walker on every walk and exits on a
-// difference; KYTY_WALKER_PREFETCH=1 adds the fast walker's entry prefetches.
+// difference; KYTY_WALKER_PREFETCH adds the fast walker's entry prefetches.
 bool EnvFlag(const char* name) {
 	const char* value = std::getenv(name);
 	return value != nullptr && *value == '1';
 }
 
-bool VerifyWalkerEnabled() {
-	static const bool enabled = EnvFlag("KYTY_VERIFY_WALKER");
-	return enabled;
+// KYTY_WALKER_PREFETCH, read once (walkers are compiled with what it says):
+//   unset, 0: no prefetch is emitted.
+//   1:        the prefetches, unconditionally.
+//   verify:   as 1, and every walk runs as under KYTY_VERIFY_WALKER=1: the reference walker,
+//             which has no prefetch, and the fast one; one line and exit when they differ.
+//   ab:       the prefetches behind a test of AbSwitch bits 56 and 57 in the generated code
+//             (carrier DOWNLOAD_WINDOW_16K, inert only while bit 57 is set). Refused when bit 57
+//             is clear at startup and when KYTY_SRT_WAIT_FIX=ab asks for the same carrier.
+//             WalkSrt itself is unchanged.
+enum class WalkerPrefetch : uint8_t { Off, On, Verify, Ab };
+
+WalkerPrefetch WalkerPrefetchMode() {
+	static const WalkerPrefetch mode = [] {
+		const char* value = std::getenv("KYTY_WALKER_PREFETCH");
+		if (value == nullptr) {
+			return WalkerPrefetch::Off;
+		}
+		auto parsed = std::strcmp(value, "verify") == 0 ? WalkerPrefetch::Verify
+		              : std::strcmp(value, "ab") == 0   ? WalkerPrefetch::Ab
+		              : *value == '1'                   ? WalkerPrefetch::On
+		                                                : WalkerPrefetch::Off;
+		const char* refused = nullptr;
+		if (parsed == WalkerPrefetch::Ab) {
+			if (!Common::AbSwitch::Enabled(Common::AbSwitch::DOWNLOAD_WINDOW_4K)) {
+				refused = "AbSwitch bit 57 is clear, so carrier bit 56 selects the readback window";
+			} else if (EnvIsAb("KYTY_SRT_WAIT_FIX")) {
+				refused = "KYTY_SRT_WAIT_FIX=ab asks for the same carrier bit 56";
+			}
+		}
+		if (refused != nullptr) {
+			parsed = WalkerPrefetch::Off;
+			std::printf("walker-prefetch: KYTY_WALKER_PREFETCH=%s -> off: ab refused, %s\n", value,
+			            refused);
+			std::fflush(stdout);
+		} else if (parsed != WalkerPrefetch::Off) {
+			std::printf("walker-prefetch: KYTY_WALKER_PREFETCH=%s -> %s\n", value,
+			            parsed == WalkerPrefetch::On       ? "on"
+			            : parsed == WalkerPrefetch::Verify ? "on, every walk verified"
+			                                               : "on while AbSwitch bit 56 is set (and "
+			                                                 "bit 57 stays set)");
+			std::fflush(stdout);
+		}
+		return parsed;
+	}();
+	return mode;
 }
 
-bool WalkerPrefetchEnabled() {
-	static const bool enabled = EnvFlag("KYTY_WALKER_PREFETCH");
+// KYTY_WALKER_BATCH (integrated build 11), read once; walkers are compiled with what it says.
+// A walk spends its time fetching code it runs once: every scalar SRT read is a call of its own
+// thunk, some 130 bytes of code per read that no cache level below the last holds from one walk
+// to the next. With the switch, the reads of a block that are plain guest loads (LoadAddressU32
+// of a user-data base pair plus a constant, referenced there for the first time in the walk body)
+// are not emitted as code: their operands go into a table behind the walker's code, and one
+// routine that every walker shares (BatchRoutine) evaluates the block's run of them. It makes the
+// stores of the thunk and of the walk body in the same order (capture, slot, state, flat SRT), so
+// the scratch, the flat SRT and the captured addresses are the other variants' in every outcome;
+// KYTY_VERIFY_WALKER compares them on every walk. Nothing is kept from one walk to the next.
+//   unset, 0: off; walkers are compiled as before.
+//   1:        the fast variant is compiled with the tables.
+//   verify:   as 1, and every walk runs as under KYTY_VERIFY_WALKER=1: the reference walker and
+//             the one with the tables; one line and exit when they differ.
+//   ab:       a third variant with the tables is compiled beside the fast one; WalkSrt runs it
+//             while AbSwitch bit 56 is set and bit 57 still keeps that carrier's own reader off
+//             (the carrier of KYTY_WALKER_PREFETCH=ab and KYTY_SRT_WAIT_FIX=ab: they switch
+//             together when two of them say `ab`). Refused when bit 57 is clear at startup.
+// The fast variant must exist for any of it (AbSwitch SRT_WALKER_FAST when the walker is compiled).
+enum class WalkerBatch : uint8_t { Off, On, Verify, Ab };
+
+void PrintWalkerBatchStats() noexcept;
+
+WalkerBatch WalkerBatchMode() {
+	static const WalkerBatch mode = [] {
+		const char* value = std::getenv("KYTY_WALKER_BATCH");
+		if (value == nullptr || *value == '\0' || std::strcmp(value, "0") == 0) {
+			return WalkerBatch::Off;
+		}
+		auto        parsed = std::strcmp(value, "1") == 0        ? WalkerBatch::On
+		                     : std::strcmp(value, "verify") == 0 ? WalkerBatch::Verify
+		                     : std::strcmp(value, "ab") == 0     ? WalkerBatch::Ab
+		                                                         : WalkerBatch::Off;
+		const char* text   = parsed == WalkerBatch::On       ? "on"
+		                     : parsed == WalkerBatch::Verify ? "on, every walk verified"
+		                     : parsed == WalkerBatch::Ab
+		                         ? "on while AbSwitch bit 56 is set (and bit 57 stays set)"
+		                         : "off: the value is not 1, verify or ab";
+		if (parsed == WalkerBatch::Ab &&
+		    !Common::AbSwitch::Enabled(Common::AbSwitch::DOWNLOAD_WINDOW_4K)) {
+			parsed = WalkerBatch::Off;
+			text   = "off: ab refused, AbSwitch bit 57 is clear, so carrier bit 56 selects the "
+			         "readback window";
+		}
+		std::printf("walker-batch: KYTY_WALKER_BATCH=%s -> %s\n", value, text);
+		std::fflush(stdout);
+		if (parsed != WalkerBatch::Off) {
+			std::atexit([] { PrintWalkerBatchStats(); });
+			std::at_quick_exit([] { PrintWalkerBatchStats(); });
+		}
+		return parsed;
+	}();
+	return mode;
+}
+
+bool VerifyWalkerEnabled() {
+	static const bool enabled = EnvFlag("KYTY_VERIFY_WALKER") ||
+	                            WalkerPrefetchMode() == WalkerPrefetch::Verify ||
+	                            WalkerBatchMode() == WalkerBatch::Verify;
 	return enabled;
 }
 
@@ -591,14 +896,405 @@ private:
 // plain user data are folded at emission. Registers: rdi user data, rsi flat buffer, rdx scratch
 // plus m_bias, r8 capture cursor.
 // The walker's code plus what AbSwitch SRT_PREWALK_MEMO needs to know about its inputs.
+// KYTY_WALKER_MAP=<file> (diagnostic, 2026-12-24): where each compiled walker's code lies, so a
+// sampler's bare JIT addresses can be named (combat-60/pkg-counters/tools/walker_map_join.py).
+// Appended at walker creation: one W line per walker, one R line per region of a variant, one
+// T line per thunk and (integrated build 9) one L line per guest load, named d<n> by the number of
+// guest loads its address comes through. Compile-time only; the walk itself is untouched. The sink
+// is a member of the walker's code object (WalkerCode::map), deliberately not a thread_local of
+// this file (see the note at t_walker_shader).
+// A walker's variants: the reference, the fast one (AbSwitch SRT_WALKER_FAST) and the fast one
+// with tables (KYTY_WALKER_BATCH). The map names them ref, fast and batch.
+enum class WalkerVariant : uint8_t { Reference, Fast, Batch };
+
+struct WalkerMapRegion {
+	char             kind; // 'R' region, 'T' thunk
+	std::string_view name; // region name or the thunk's value opcode
+	WalkerVariant    variant;
+	size_t           offset; // code offset where it starts
+};
+
+void NoteWalkerMap(std::vector<WalkerMapRegion>* map, char kind, std::string_view name,
+                   WalkerVariant variant, size_t offset) {
+	if (map != nullptr) [[unlikely]] {
+		map->push_back({kind, name, variant, offset});
+	}
+}
+
+const char* WalkerMapPath() {
+	static const char* const path = [] {
+		const char* value = std::getenv("KYTY_WALKER_MAP");
+		return value != nullptr && *value != '\0' ? value : nullptr;
+	}();
+	return path;
+}
+
+// Integrated build 9, with KYTY_WALKER_MAP only: what a sampled run needs beside the map to say
+// where inside the walkers the time goes.
+//  - <file>.code: each walker's code as it runs, appended at its creation as one record
+//    (u64 sequence, u64 base, u64 size, then the bytes), so the instruction at a sample's address
+//    can be decoded offline.
+//  - an H line at the head of the map: the addresses the generated code refers to.
+//  - <file>.calls: per walker its walks and the guest reads those walks captured, rewritten whole
+//    about every 4 s and when the process ends by itself ("seq walks reads" per line, walkers
+//    that never ran left out). The counts are plain (not locked) additions: exact while one
+//    thread walks, as the command processor does.
+// The three files are started anew by the first walker a process compiles (the map used to be
+// appended to whatever the file held).
+struct WalkerMapCounts {
+	std::atomic<uint64_t> walks {0};
+	std::atomic<uint64_t> reads {0};
+};
+
+std::mutex                  g_walker_map_mutex;
+uint64_t                    g_walker_map_sequence = 0;
+std::deque<WalkerMapCounts> g_walker_map_counts; // By sequence; elements never move.
+
+// Appends one snapshot of every walker's walks and captured reads to <map>.calls:
+//   S ns=<steady clock> unix_ms=<wall clock> walkers=<lines that follow>
+//   <sequence> <walks> <captured reads>      (walkers that have walked, totals since the start)
+//   E
+// ns is std::chrono::steady_clock, which this toolchain's library reads from
+// QueryPerformanceCounter (ns = counter * 1e9 / frequency): the sampler's frame rows carry the
+// same counter, so two snapshots give the walks of the frames between them. A snapshot without its
+// E line was cut off by the end of the process.
+void WriteWalkerCalls() {
+	const std::lock_guard lock(g_walker_map_mutex);
+	std::string           text;
+	uint64_t              lines = 0;
+	for (size_t seq = 0; seq < g_walker_map_counts.size(); seq++) {
+		const auto walks = g_walker_map_counts[seq].walks.load(std::memory_order_relaxed);
+		if (walks != 0) {
+			text += fmt::format("{} {} {}\n", seq, walks,
+			                    g_walker_map_counts[seq].reads.load(std::memory_order_relaxed));
+			lines++;
+		}
+	}
+	const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+	                    std::chrono::steady_clock::now().time_since_epoch())
+	                    .count();
+	const auto unix_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+	                         std::chrono::system_clock::now().time_since_epoch())
+	                         .count();
+	text = fmt::format("S ns={} unix_ms={} walkers={}\n", ns, unix_ms, lines) + text + "E\n";
+	std::FILE* const file = std::fopen((std::string(WalkerMapPath()) + ".calls").c_str(), "ab");
+	if (file == nullptr) return;
+	std::fwrite(text.data(), 1, text.size(), file);
+	std::fclose(file);
+}
+
+void NoteWalkerMapWalk(WalkerMapCounts& counts, uint64_t reads) {
+	const auto relaxed = std::memory_order_relaxed;
+	counts.walks.store(counts.walks.load(relaxed) + 1, relaxed);
+	counts.reads.store(counts.reads.load(relaxed) + reads, relaxed);
+	static std::atomic<uint64_t> total {0};
+	const uint64_t               n = total.load(relaxed) + 1;
+	total.store(n, relaxed);
+	if ((n & 0xfffu) != 0) return;
+	static std::atomic<int64_t> next_ms {0};
+	const int64_t               now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                               std::chrono::steady_clock::now().time_since_epoch())
+	                           .count();
+	int64_t due = next_ms.load(relaxed);
+	if (now_ms >= due && next_ms.compare_exchange_strong(due, now_ms + 4000, relaxed)) {
+		WriteWalkerCalls();
+	}
+}
+
+// What a W line says of its walker beside the code. The routine of KYTY_WALKER_BATCH is written
+// as a walker of its own (hash 0, stage -1), so its samples can be named like any walker's.
+struct WalkerMapIdentity {
+	uint64_t hash        = 0;
+	int      stage       = -1;
+	uint64_t plan        = 0;
+	size_t   fast_entry  = 0;
+	size_t   batch_entry = 0;
+};
+
+uint64_t BatchRoutineAddress();
+
+WalkerMapCounts* WriteWalkerMap(const WalkerMapIdentity& identity, const Xbyak::CodeGenerator& code,
+                                const std::vector<WalkerMapRegion>& regions) {
+	const std::lock_guard lock(g_walker_map_mutex);
+	uint64_t&             sequence = g_walker_map_sequence;
+	// One slot per sequence number, whether or not the files can be written.
+	auto* const counts = &g_walker_map_counts.emplace_back();
+	// The process's first walker starts the three files anew: the addresses of another run mean
+	// nothing in this one.
+	const char* const mode = sequence == 0 ? "wb" : "ab";
+	if (sequence == 0) {
+		std::remove((std::string(WalkerMapPath()) + ".calls").c_str());
+	}
+	std::FILE* const file = std::fopen(WalkerMapPath(), mode);
+	if (file == nullptr) {
+		sequence++;
+		return counts;
+	}
+	if (sequence == 0) {
+		// A last snapshot of the counts when the process ends by itself (a run that is stopped
+		// from outside keeps the periodic ones, one every 4 s of walking).
+		std::atexit([] { WriteWalkerCalls(); });
+		std::at_quick_exit([] { WriteWalkerCalls(); });
+		std::fprintf(file,
+		             "H read_guest=%" PRIx64 " read_optional=%" PRIx64 " load_check=%" PRIx64
+		             " lookup_regions=%" PRIx64,
+		             reinterpret_cast<uint64_t>(&SrtWalkerReadGuestDword),
+		             reinterpret_cast<uint64_t>(&SrtWalkerReadOptionalDword),
+		             reinterpret_cast<uint64_t>(&g_srt_load_check),
+		             reinterpret_cast<uint64_t>(&PageManager::AccessLookup()->regions));
+		if (WalkerBatchMode() != WalkerBatch::Off) {
+			// The routine every table run calls (mov rax, imm64; call rax).
+			std::fprintf(file, " batch_routine=%" PRIx64, BatchRoutineAddress());
+		}
+		std::fputc('\n', file);
+	}
+	if (std::FILE* const bytes = std::fopen((std::string(WalkerMapPath()) + ".code").c_str(), mode);
+	    bytes != nullptr) {
+		const uint64_t header[3] {sequence, reinterpret_cast<uint64_t>(code.getCode()),
+		                          code.getSize()};
+		std::fwrite(header, sizeof(header), 1, bytes);
+		std::fwrite(code.getCode(), 1, code.getSize(), bytes);
+		std::fclose(bytes);
+	}
+	const auto base    = reinterpret_cast<uint64_t>(code.getCode());
+	const auto unix_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+	                         std::chrono::system_clock::now().time_since_epoch())
+	                         .count();
+	// plan = the ResourcePlan's address: the plan id of this process.
+	std::fprintf(file,
+	             "W seq=%" PRIu64 " base=%" PRIx64 " size=%zx fast_entry=%zx hash=%016" PRIx64
+	             " stage=%d plan=%" PRIx64 " unix_ms=%lld",
+	             sequence, base, code.getSize(), identity.fast_entry, identity.hash, identity.stage,
+	             identity.plan, static_cast<long long>(unix_ms));
+	if (identity.batch_entry != 0) {
+		// KYTY_WALKER_BATCH=ab: where the third variant starts.
+		std::fprintf(file, " batch_entry=%zx", identity.batch_entry);
+	}
+	std::fputc('\n', file);
+	for (const auto& region: regions) {
+		std::fprintf(file, "%c seq=%" PRIu64 " offset=%zx variant=%s name=%.*s\n", region.kind,
+		             sequence, region.offset,
+		             region.variant == WalkerVariant::Batch  ? "batch"
+		             : region.variant == WalkerVariant::Fast ? "fast"
+		                                                     : "ref",
+		             static_cast<int>(region.name.size()), region.name.data());
+	}
+	std::fclose(file);
+	sequence++;
+	return counts;
+}
+
 struct WalkerCode final : Xbyak::CodeGenerator {
 	WalkerCode(): Xbyak::CodeGenerator(4096, Xbyak::AutoGrow) {}
+	std::vector<WalkerMapRegion>* map = nullptr; // KYTY_WALKER_MAP, while compiling only
+	WalkerMapCounts*              counts = nullptr; // KYTY_WALKER_MAP: this walker's counts
 	uint64_t user_data_mask       = 0;     // user-data DWORDs the walker reads
 	bool     user_data_mask_valid = false; // all of them are below 64
 	// AbSwitch SRT_WALKER_FAST: code offset of the fast variant's entry (0: not compiled). The
 	// reference variant starts at offset 0 of the same buffer, so SrtWalkerLoadLength covers both.
 	size_t fast_entry = 0;
+	// KYTY_WALKER_BATCH=ab: code offset of the variant with tables (0: not compiled as a third
+	// variant; with =1 and =verify the fast variant itself has the tables).
+	size_t batch_entry = 0;
 };
+
+// One read of a table of KYTY_WALKER_BATCH, as the shared routine reads it. state, slot and base
+// are the displacements from rdx (the scratch plus the walker's bias) of the value's state byte,
+// of its slot and of the slot that holds its user-data base; constant is added to the base;
+// dest is the byte offset in the flat SRT that receives the value's low DWORD.
+struct BatchEntry {
+	int32_t state;
+	int32_t slot;
+	int32_t base;
+	int32_t constant;
+	int32_t dest;
+};
+static_assert(sizeof(BatchEntry) == 20);
+
+// Compile-time totals of KYTY_WALKER_BATCH for the line at exit and for tests: variants compiled
+// with tables, their table runs and the reads in them, and the scalar SRT reads of those variants
+// that stayed code (a value referenced before, a read through another read, a buffer read, ...).
+std::atomic<uint64_t> g_batch_walkers {0};
+std::atomic<uint64_t> g_batch_runs {0};
+std::atomic<uint64_t> g_batch_reads {0};
+std::atomic<uint64_t> g_batch_code_reads {0};
+// Run-time counts of the routine's paths beside the plain one, added by the routine itself
+// without a lock (walks of two threads can lose a count; they say which paths ran, and how often
+// about): a value another value's thunk had evaluated, a page that was not the cached one, the
+// read helper for a page with a read watcher, and an address with a bit above 47.
+uint64_t g_batch_evaluated = 0;
+uint64_t g_batch_misses    = 0;
+uint64_t g_batch_slow      = 0;
+uint64_t g_batch_unknown   = 0;
+
+void PrintWalkerBatchStats() noexcept {
+	std::printf("walker-batch: exit walkers=%" PRIu64 " runs=%" PRIu64 " table_reads=%" PRIu64
+	            " code_reads=%" PRIu64 " ran: evaluated=%" PRIu64 " page_misses=%" PRIu64
+	            " helper_reads=%" PRIu64 " unknown=%" PRIu64 "\n",
+	            g_batch_walkers.load(), g_batch_runs.load(), g_batch_reads.load(),
+	            g_batch_code_reads.load(), g_batch_evaluated, g_batch_misses, g_batch_slow,
+	            g_batch_unknown);
+	std::fflush(stdout);
+}
+
+// The routine of KYTY_WALKER_BATCH, one for the process. In: r11 = the first entry of a run,
+// r9 = the run's end; rdi, rsi, rdx, r8 and rbx as in the fast walker that calls it. Out: eax = 0,
+// or 1 when a value has no result (the caller fails the walk, as it does after a thunk that left
+// its state at 1). It uses rax, rcx, r9, r10 and r11, which the walk body keeps nothing in.
+// For each entry it does what the body's Fetch, the read's thunk (EmitRead for LoadAddressU32 with
+// a cached page implying the 48-bit test, LoadGuestFast, EmitColdLoads) and the body's store do:
+//   state 0: the address is the base slot plus the constant; the page test against rbx and, on a
+//            miss, the lookup of EmitColdLoads with the same decisions in the same order; the
+//            load is mov eax, [r10] (41 8b 02), the form the exception handler completes
+//            (SrtWalkerLoadLength knows this routine's range); then the capture, the slot and
+//            state 2. The thunk's state 1 is stored only where it can be seen afterwards: when
+//            the 48-bit test fails and the value stays without a result.
+//   state 2: the slot's value. Any other state: no result.
+//   then the value's low DWORD goes to the flat SRT.
+struct BatchRoutine final : Xbyak::CodeGenerator {
+	BatchRoutine(): Xbyak::CodeGenerator(4096, Xbyak::AutoGrow) {
+		auto&       c      = *this;
+		const auto  Near   = Xbyak::CodeGenerator::T_NEAR;
+		const auto* lookup = PageManager::AccessLookup();
+		const int   shift  = static_cast<int>(lookup->page_shift);
+		const auto  field  = [&c](size_t offset) { return c.dword[c.r11 + offset]; };
+		// rax is free wherever a path is counted; no flag is live there.
+		const auto count = [&c](const uint64_t& counter) {
+			c.mov(c.rax, reinterpret_cast<uint64_t>(&counter));
+			c.inc(c.qword[c.rax]);
+		};
+		Xbyak::Label loop, evaluated, load, done, store, miss, cache, reload, slow, unknown, failed;
+		c.L(loop);
+		c.movsxd(c.rcx, field(offsetof(BatchEntry, state)));
+		c.cmp(c.byte[c.rdx + c.rcx], 0);
+		c.jne(evaluated, Near);
+		c.movsxd(c.rax, field(offsetof(BatchEntry, base)));
+		c.mov(c.r10, c.qword[c.rdx + c.rax]);
+		c.movsxd(c.rax, field(offsetof(BatchEntry, constant)));
+		c.add(c.r10, c.rax);
+		c.mov(c.rax, c.r10);
+		c.shr(c.rax, shift);
+		c.cmp(c.rax, c.rbx);
+		c.jne(miss, Near);
+		c.L(load);
+		load_offset = c.getSize();
+		c.mov(c.eax, c.dword[c.r10]);
+		c.L(done);
+		c.mov(c.qword[c.r8], c.r10);
+		c.add(c.r8, 8);
+		c.movsxd(c.r10, field(offsetof(BatchEntry, slot)));
+		c.mov(c.qword[c.rdx + c.r10], c.rax);
+		c.mov(c.byte[c.rdx + c.rcx], 2);
+		c.L(store);
+		c.movsxd(c.rcx, field(offsetof(BatchEntry, dest)));
+		c.mov(c.dword[c.rsi + c.rcx], c.eax);
+		c.add(c.r11, static_cast<uint32_t>(sizeof(BatchEntry)));
+		c.cmp(c.r11, c.r9);
+		c.jb(loop, Near);
+		c.xor_(c.eax, c.eax);
+		c.ret();
+		c.L(evaluated);
+		c.cmp(c.byte[c.rdx + c.rcx], 2);
+		c.jne(failed, Near);
+		count(g_batch_evaluated);
+		c.movsxd(c.r10, field(offsetof(BatchEntry, slot)));
+		c.mov(c.rax, c.qword[c.rdx + c.r10]);
+		c.jmp(store, Near);
+		// The page is not the cached one: EmitColdLoads, with rax and rcx as its scratch (the
+		// state's displacement is read again before the entry goes on).
+		cold_offset = c.getSize();
+		c.L(miss);
+		count(g_batch_misses);
+		c.mov(c.rcx, c.r10);
+		c.shr(c.rcx, 48);
+		c.jnz(unknown, Near);
+		c.mov(c.rcx, c.r10);
+		c.shr(c.rcx, static_cast<int>(lookup->region_shift));
+		c.cmp(c.rcx, static_cast<uint32_t>(lookup->region_count));
+		c.jae(reload, Near);
+		c.mov(c.rax, reinterpret_cast<uint64_t>(&g_srt_load_check));
+		c.cmp(c.byte[c.rax], 0);
+		c.je(cache, Near);
+		c.mov(c.rax, reinterpret_cast<uint64_t>(&lookup->regions));
+		c.mov(c.rax, c.qword[c.rax]);
+		c.test(c.rax, c.rax);
+		c.jz(reload, Near);
+		c.mov(c.rax, c.qword[c.rax + c.rcx * 8]);
+		c.test(c.rax, c.rax);
+		c.jz(reload, Near);
+		c.mov(c.rcx, c.r10);
+		c.shr(c.rcx, shift);
+		c.and_(c.ecx, lookup->page_mask);
+		const auto page = c.rcx * static_cast<int>(lookup->page_stride);
+		c.test(c.byte[c.rax + page + lookup->pages_offset], lookup->access_mask);
+		c.jnz(slow, Near);
+		c.L(cache);
+		c.mov(c.rbx, c.r10);
+		c.shr(c.rbx, shift);
+		c.L(reload);
+		c.movsxd(c.rcx, field(offsetof(BatchEntry, state)));
+		c.jmp(load, Near);
+		c.L(slow);
+		count(g_batch_slow);
+		// The helper keeps rbx, rsi and rdi; EmitGuestSlowCall saves rdx, r8 and r10 and aligns
+		// the stack whatever its depth.
+		c.push(c.r9);
+		c.push(c.r11);
+		EmitGuestSlowCall(c, false);
+		c.pop(c.r11);
+		c.pop(c.r9);
+		// The read helper may have changed page states: forget the cached page.
+		c.mov(c.rbx, ~uint64_t {0});
+		c.movsxd(c.rcx, field(offsetof(BatchEntry, state)));
+		c.jmp(done, Near);
+		c.L(unknown);
+		count(g_batch_unknown);
+		c.movsxd(c.rcx, field(offsetof(BatchEntry, state)));
+		c.mov(c.byte[c.rdx + c.rcx], 1);
+		c.L(failed);
+		c.mov(c.eax, 1);
+		c.ret();
+		readyRE();
+		EXIT_IF(Xbyak::GetError() != 0);
+	}
+	size_t load_offset = 0; // the guest load
+	size_t cold_offset = 0; // the page lookup and the helper call
+};
+
+// Written once, when the routine is made; SrtWalkerLoadLength reads them on the faulting thread.
+std::atomic<uint64_t> g_batch_routine_base {0};
+std::atomic<uint64_t> g_batch_routine_size {0};
+
+const BatchRoutine& GetBatchRoutine() {
+	static const BatchRoutine* const routine = [] {
+		// Never freed: walkers that call it live as long as the process.
+		auto* made = new BatchRoutine();
+		g_batch_routine_base.store(reinterpret_cast<uint64_t>(made->getCode()));
+		g_batch_routine_size.store(made->getSize());
+		return made;
+	}();
+	return *routine;
+}
+
+uint64_t BatchRoutineAddress() {
+	return reinterpret_cast<uint64_t>(GetBatchRoutine().getCode());
+}
+
+// KYTY_WALKER_MAP: the routine as a walker of its own, once, before the first walker that calls it.
+void NoteBatchRoutineInMap() {
+	static const bool written = [] {
+		const auto&                        routine = GetBatchRoutine();
+		const std::vector<WalkerMapRegion> regions {
+		    {'R', "batch_loop", WalkerVariant::Batch, 0},
+		    {'L', "d1", WalkerVariant::Batch, routine.load_offset},
+		    {'R', "batch_cold", WalkerVariant::Batch, routine.cold_offset},
+		    {'R', "end", WalkerVariant::Batch, routine.getSize()},
+		};
+		WriteWalkerMap({}, routine, regions);
+		return true;
+	}();
+	static_cast<void>(written);
+}
 
 // The fast variant (AbSwitch SRT_WALKER_FAST) emits the same thunks, states, slots, captures and
 // scratch stores as the reference, so both produce identical scratch, flat SRT and captures. It
@@ -616,8 +1312,10 @@ struct WalkerCode final : Xbyak::CodeGenerator {
 //   user-data base pair, right after the base is formed (no architectural effect).
 class WalkerCompiler {
 public:
-	WalkerCompiler(ResourcePlan& plan, Xbyak::CodeGenerator& code, bool fast = false)
-	    : m_plan(plan), m_code(code), m_fast(fast), m_memo(1) {}
+	// batch: KYTY_WALKER_BATCH, the fast variant with tables.
+	WalkerCompiler(ResourcePlan& plan, Xbyak::CodeGenerator& code, bool fast = false,
+	               bool batch = false)
+	    : m_plan(plan), m_code(code), m_fast(fast), m_batch(fast && batch), m_memo(1) {}
 
 	void Compile(std::span<const Value> values);
 
@@ -645,6 +1343,11 @@ private:
 		// Only block conditions use the value, so it may read as unknown (EmitRead).
 		bool optional = false;
 	};
+	// KYTY_WALKER_BATCH: one run of reads, emitted behind the code.
+	struct Table {
+		Xbyak::Label            begin;
+		std::vector<BatchEntry> entries;
+	};
 	// An out-of-line thunk call for a walk body reference to a value the body referenced before.
 	struct Stub {
 		Operand             operand;
@@ -670,6 +1373,11 @@ private:
 	}
 	static bool MayBeUnknown(const Operand& operand) {
 		return operand.kind == Kind::Unknown || operand.kind == Kind::Node;
+	}
+	WalkerVariant Variant() const {
+		return m_batch  ? WalkerVariant::Batch
+		       : m_fast ? WalkerVariant::Fast
+		                : WalkerVariant::Reference;
 	}
 
 	uint32_t Context(Value mask) {
@@ -698,6 +1406,8 @@ private:
 	void EmitNode(uint32_t index);
 	void EmitRead(const Node& node);
 	void EmitStrict(const Node& node);
+	// KYTY_WALKER_MAP: through how many guest loads an operand's value comes (0: none).
+	uint32_t ReadDepth(const Operand& operand);
 	// Fast variant (m_fast) helpers.
 	template <class Address>
 	void ZeroFast(const Address& at, uint32_t offset, uint32_t size);
@@ -706,10 +1416,16 @@ private:
 	void EmitPrefetches(uint64_t low, uint64_t high);
 	// Whether a cached page (below region_count << region_shift) implies a clear bit 48+ address.
 	static bool CachedPageImplies48();
+	// KYTY_WALKER_BATCH (m_batch) helpers.
+	bool BatchRead(const Operand& operand, BatchEntry& entry) const;
+	void FlushBatch(std::vector<BatchEntry>& run, const Xbyak::Label& unknown);
+	void EmitBatchTables();
 
 	ResourcePlan&                                     m_plan;
 	Xbyak::CodeGenerator&                             m_code;
 	bool                                              m_fast = false;
+	bool                                              m_batch = false;
+	std::deque<Table>                                 m_tables;
 	std::deque<ColdLoad>                              m_cold_loads;
 	uint32_t                                          m_prefetches = 0;
 	std::vector<Value>                                m_masks {Value {}};
@@ -728,7 +1444,34 @@ private:
 	uint64_t m_user_mask = 0;     // user-data DWORDs Load reads (bit i = DWORD i), when all are < 64
 	bool     m_user_wide = false; // a read DWORD is >= 64: m_user_mask is incomplete
 	bool     m_body = true;
+	// KYTY_WALKER_MAP (null without it): the map's sink, and ReadDepth's results per node.
+	std::vector<WalkerMapRegion>* m_map = nullptr;
+	std::vector<int32_t>          m_depths;
 };
+
+uint32_t WalkerCompiler::ReadDepth(const Operand& operand) {
+	if (operand.kind != Kind::Node) return 0;
+	const auto index = static_cast<size_t>(operand.value);
+	if (m_depths.size() < m_nodes.size()) m_depths.resize(m_nodes.size(), -1);
+	if (m_depths[index] >= 0) return static_cast<uint32_t>(m_depths[index]);
+	m_depths[index]   = 0; // A value that refers to itself (a phi) adds nothing.
+	const auto& node  = m_nodes[index];
+	uint32_t    depth = 0;
+	if (node.result != Operand {Kind::Node, static_cast<uint64_t>(index)}) {
+		depth = ReadDepth(node.result); // Folded to another operand.
+	} else {
+		for (const auto& arg: node.args)
+			depth = std::max(depth, ReadDepth(arg));
+		const auto op = node.inst->GetOpcode();
+		// The opcodes EmitRead emits a guest load for.
+		if (op == ValueOpcode::LoadAddressU32 || op == ValueOpcode::ReadConstBuffer ||
+		    op == ValueOpcode::LoadBufferU32) {
+			depth++;
+		}
+	}
+	m_depths[index] = static_cast<int32_t>(depth);
+	return depth;
+}
 
 void WalkerCompiler::AddOutput(Value value, uint32_t gate) {
 	const auto* inst = value.Resolve().TryInstruction();
@@ -1071,6 +1814,72 @@ bool WalkerCompiler::CachedPageImplies48() {
 	       lookup->region_count <= (uint64_t {1} << (48u - lookup->region_shift));
 }
 
+// KYTY_WALKER_BATCH: whether the operand is a read the shared routine evaluates, and its entry
+// without the destination. The conditions are those under which EmitRead emits, for the value's
+// thunk, exactly the code the routine stands for: a LoadAddressU32 that is its own result and
+// not optional (no unknown result), whose base is a user-data pair kept in a base slot (Layout),
+// whose offset is a constant that folds into the displacement, with the 48-bit test on the page
+// lookup's miss path. Such a thunk calls no other value.
+bool WalkerCompiler::BatchRead(const Operand& operand, BatchEntry& entry) const {
+	if (!m_batch || operand.kind != Kind::Node || !CachedPageImplies48()) return false;
+	const auto& node = m_nodes[operand.value];
+	const auto& args = node.args;
+	if (node.inst->GetOpcode() != ValueOpcode::LoadAddressU32 || node.optional ||
+	    node.result != operand || args.size() != 3u || args[0].kind != Kind::UserData ||
+	    args[1].kind != Kind::UserData || args[2].kind != Kind::Constant)
+		return false;
+	const auto base = m_bases.find({args[0].value, args[1].value});
+	if (base == m_bases.end()) return false;
+	// EmitRead's address arithmetic.
+	const auto immediate = static_cast<int64_t>(static_cast<int32_t>(
+	                           m_plan.memory_info[node.inst->Flags<MemoryFlags>().index].offset)) &
+	                       ~int64_t {3};
+	const auto constant = int64_t {static_cast<uint32_t>(args[2].value) & ~3u} + immediate;
+	if (constant + 4 > INT32_MAX || constant < INT32_MIN) return false;
+	// At(offset) is rdx - m_bias + offset.
+	const auto displacement = [this](uint32_t offset) {
+		return static_cast<int32_t>(static_cast<int64_t>(offset) - static_cast<int64_t>(m_bias));
+	};
+	entry.state    = displacement(node.state);
+	entry.slot     = displacement(node.slot);
+	entry.base     = displacement(base->second);
+	entry.constant = static_cast<int32_t>(constant);
+	return true;
+}
+
+// KYTY_WALKER_BATCH: the call of the shared routine for the reads collected in `run` (no code
+// when there is none), and the jump to `unknown` when one of them has no result.
+void WalkerCompiler::FlushBatch(std::vector<BatchEntry>& run, const Xbyak::Label& unknown) {
+	if (run.empty()) return;
+	auto& c       = m_code;
+	auto& table   = m_tables.emplace_back();
+	table.entries = std::move(run);
+	run.clear();
+	c.lea(c.r11, c.ptr[c.rip + table.begin]);
+	c.lea(c.r9, c.ptr[c.r11 + table.entries.size() * sizeof(BatchEntry)]);
+	c.mov(c.rax, BatchRoutineAddress());
+	c.call(c.rax);
+	c.test(c.eax, c.eax);
+	c.jnz(unknown, Near);
+	g_batch_runs.fetch_add(1, std::memory_order_relaxed);
+	g_batch_reads.fetch_add(table.entries.size(), std::memory_order_relaxed);
+}
+
+// The tables' data, behind every piece of code of the variant.
+void WalkerCompiler::EmitBatchTables() {
+	auto& c = m_code;
+	c.align(16);
+	for (auto& table: m_tables) {
+		c.L(table.begin);
+		for (const auto& entry: table.entries) {
+			for (const auto field:
+			     {entry.state, entry.slot, entry.base, entry.constant, entry.dest}) {
+				c.dd(static_cast<uint32_t>(field));
+			}
+		}
+	}
+}
+
 // The fast variant's guest load, r10 = the address: on the cached page, mov eax, [r10] (41 8b 02,
 // the form SrtWalkerLoadLength and the fault handler complete); otherwise the out-of-line lookup.
 void WalkerCompiler::LoadGuestFast(bool optional, bool check48) {
@@ -1163,7 +1972,25 @@ void WalkerCompiler::EmitPrefetches(uint64_t low, uint64_t high) {
 		if (std::ranges::none_of(constants, [&](int64_t other) { return (other >> 4) == (constant >> 4); }))
 			constants.push_back(constant);
 	}
+	if (constants.empty()) return;
+	// KYTY_WALKER_PREFETCH=ab: the group is skipped unless the carrier bit is set and bit 57 still
+	// keeps the carrier's own reader off. The generated code reads the mask itself (bits 56 and 57
+	// are bits 0 and 1 of its byte 7), so no C++ on the walk's path changes. r11 is scratch at the
+	// walker's entry, as in LoadGuestFast.
+	const bool   ab = WalkerPrefetchMode() == WalkerPrefetch::Ab;
+	Xbyak::Label skip;
+	if (ab) {
+		static_assert(sizeof(Common::AbSwitch::g_mask) == sizeof(uint64_t));
+		static_assert(Common::AbSwitch::DOWNLOAD_WINDOW_16K == 56);
+		static_assert(Common::AbSwitch::DOWNLOAD_WINDOW_4K == 57);
+		c.mov(c.r11, reinterpret_cast<uint64_t>(&Common::AbSwitch::g_mask));
+		c.movzx(c.r11d, c.byte[c.r11 + 7]);
+		c.and_(c.r11d, 3);
+		c.cmp(c.r11d, 3);
+		c.jne(skip, Near);
+	}
 	for (const auto constant: constants) c.prefetcht0(c.ptr[c.rax + static_cast<size_t>(constant)]);
+	if (ab) c.L(skip);
 	m_prefetches += static_cast<uint32_t>(constants.size());
 }
 
@@ -1433,6 +2260,18 @@ void WalkerCompiler::EmitRead(const Node& node) {
 			c.cmp(c.r11, c.rcx);
 			c.ja(zero, Near);
 		}
+		if (m_map != nullptr) [[unlikely]] {
+			// KYTY_WALKER_MAP: an L line where each guest load's code begins, named by the number
+			// of guest loads its address comes through, this one included (d1: an address made of
+			// user data alone).
+			static constexpr std::array<std::string_view, 8> names {"d1", "d2", "d3", "d4",
+			                                                        "d5", "d6", "d7", "d8+"};
+			uint32_t                                         depth = 0;
+			for (size_t i = 0; i < 3 && i < args.size(); i++)
+				depth = std::max(depth, ReadDepth(args[i]));
+			NoteWalkerMap(m_map, 'L', names[std::min<size_t>(depth, names.size() - 1)], Variant(),
+			              c.getSize());
+		}
 		// The guest load (mov eax, [r10]) with the local SRT_LOAD_CHECK page test, see LoadGuest.
 		if (m_fast) {
 			LoadGuestFast(node.optional, check48_on_miss);
@@ -1681,6 +2520,9 @@ void WalkerCompiler::EmitStrict(const Node& node) {
 }
 
 void WalkerCompiler::Compile(std::span<const Value> values) {
+	if (auto* const walker_code = dynamic_cast<WalkerCode*>(&m_code); walker_code != nullptr) {
+		m_map = walker_code->map;
+	}
 	auto&       c         = m_code;
 	const auto& sources   = m_plan.descriptor_sources;
 	const auto& blocks    = m_plan.control_flow;
@@ -1743,7 +2585,9 @@ void WalkerCompiler::Compile(std::span<const Value> values) {
 	for (const auto& [pair, slot]: m_bases) {
 		Base({Kind::UserData, pair.first}, {Kind::UserData, pair.second});
 		c.mov(c.qword[At(slot)], c.rax);
-		if (m_fast && WalkerPrefetchEnabled()) EmitPrefetches(pair.first, pair.second);
+		if (m_fast && WalkerPrefetchMode() != WalkerPrefetch::Off) {
+			EmitPrefetches(pair.first, pair.second);
+		}
 	}
 	Zero(m_reach, m_states_end - m_reach);
 	if (m_fast) {
@@ -1824,17 +2668,37 @@ void WalkerCompiler::Compile(std::span<const Value> values) {
 		}
 	}
 	if (resources) {
+		// KYTY_WALKER_BATCH: the table reads collected since the last code of the block. A read
+		// goes into the run when the routine can evaluate it (BatchRead) and the body has not
+		// referenced its value before (a value referenced before is one state test and one load
+		// here, less than an entry costs); anything else is emitted as before, behind the call
+		// for the run so far, so the reads keep their order. The run never crosses a block.
+		std::vector<BatchEntry> run;
 		const auto flat = [&](uint32_t slot) {
 			const auto offset = slot < reads.size() ? m_plan.srt_reads[slot].flat_offset : UINT32_MAX;
 			if (offset >= reads.size()) {
+				FlushBatch(run, fail);
 				c.jmp(fail, Near);
 				return;
+			}
+			if (m_batch) {
+				BatchEntry entry {};
+				if (BatchRead(reads[slot], entry) && !m_nodes[reads[slot].value].called) {
+					entry.dest = static_cast<int32_t>(offset * sizeof(uint32_t));
+					// As Branch notes a body reference: later ones test the state first.
+					m_nodes[reads[slot].value].called = true;
+					run.push_back(entry);
+					return;
+				}
+				FlushBatch(run, fail);
+				g_batch_code_reads.fetch_add(1, std::memory_order_relaxed);
 			}
 			Fetch(reads[slot], fail);
 			c.mov(c.dword[c.rsi + offset * sizeof(uint32_t)], c.eax);
 		};
 		if (blocks.empty()) {
 			for (uint32_t slot = 0; slot < reads.size(); ++slot) flat(slot);
+			FlushBatch(run, fail);
 		}
 		for (uint32_t block = 0; block < blocks.size(); ++block) {
 			if (blocks[block].srt_reads.empty()) continue;
@@ -1842,6 +2706,7 @@ void WalkerCompiler::Compile(std::span<const Value> values) {
 			c.cmp(c.byte[At(m_reach + block)], 0);
 			c.je(skip, Near);
 			for (const auto slot: blocks[block].srt_reads) flat(slot);
+			FlushBatch(run, fail);
 			c.L(skip);
 		}
 		// A source or image no block lists is always active.
@@ -1915,15 +2780,34 @@ void WalkerCompiler::Compile(std::span<const Value> values) {
 		c.jmp(pass, Near);
 	}
 	m_body = false;
+	// KYTY_WALKER_MAP: null unless the variable names a file.
+	auto* const walker_code = dynamic_cast<WalkerCode*>(&m_code);
+	auto* const map_sink    = walker_code != nullptr ? walker_code->map : nullptr;
+	NoteWalkerMap(map_sink, 'R', "thunks", Variant(), c.getSize());
 	for (uint32_t index = 0; index < m_nodes.size(); ++index) {
-		if (Thunk(index)) EmitNode(index);
+		if (Thunk(index)) {
+			if (map_sink != nullptr) [[unlikely]] {
+				NoteWalkerMap(map_sink, 'T', ValueOpcodeName(m_nodes[index].inst->GetOpcode()),
+				              Variant(), c.getSize());
+			}
+			EmitNode(index);
+		}
 	}
+	NoteWalkerMap(map_sink, 'R', "stubs", Variant(), c.getSize());
 	for (auto& stub: m_stubs) {
 		c.L(stub.entry);
 		Branch(stub.operand, *stub.unknown);
 		c.jmp(stub.back, Near);
 	}
+	NoteWalkerMap(map_sink, 'R', "cold_loads", Variant(), c.getSize());
 	if (m_fast) EmitColdLoads();
+	if (m_batch) {
+		// Data, not code: the tools leave the region out of what they decode.
+		NoteWalkerMap(map_sink, 'R', "tables", Variant(), c.getSize());
+		EmitBatchTables();
+		g_batch_walkers.fetch_add(1, std::memory_order_relaxed);
+	}
+	NoteWalkerMap(map_sink, 'R', "end", Variant(), c.getSize());
 	m_plan.srt_scratch.assign(m_plan.srt_captures / 8u + m_captures, 0u);
 	m_plan.srt_user_data = m_user_data;
 	if (auto* code = dynamic_cast<WalkerCode*>(&m_code); code != nullptr) {
@@ -2031,10 +2915,26 @@ void DumpPlanOnce(const ResourcePlan& plan) {
 
 } // namespace
 
+const char* SrtWaitFixState() noexcept {
+	switch (WaitFixMode()) {
+		case WaitFix::On: return "on";
+		case WaitFix::Verify: return "verify";
+		case WaitFix::VerifyInject: return "verify-inject";
+		case WaitFix::Ab: return "ab";
+		case WaitFix::Off: break;
+	}
+	return g_wait_fix_ab_refused ? "ab-refused" : "off";
+}
+
 void CompileSrtWalker(ResourcePlan& plan, std::span<const Value> values) {
 	auto  owned = std::make_unique<WalkerCode>();
 	auto& code  = *owned;
 	plan.srt_code = std::move(owned);
+	std::vector<WalkerMapRegion> map_regions;
+	if (WalkerMapPath() != nullptr) [[unlikely]] {
+		code.map = &map_regions;
+		NoteWalkerMap(code.map, 'R', "body", WalkerVariant::Reference, 0);
+	}
 	WalkerCompiler(plan, code).Compile(values);
 	if (FastWalkerWanted()) {
 		// AbSwitch SRT_WALKER_FAST: the fast variant follows in the same buffer. Its analysis and
@@ -2044,17 +2944,48 @@ void CompileSrtWalker(ResourcePlan& plan, std::span<const Value> values) {
 		const auto user_data = plan.srt_user_data;
 		const auto mask      = code.user_data_mask;
 		const bool valid     = code.user_data_mask_valid;
-		code.fast_entry      = code.getSize();
-		WalkerCompiler(plan, code, true).Compile(values);
-		if (plan.srt_captures != captures || plan.srt_scratch.size() != scratch ||
-		    plan.srt_user_data != user_data || code.user_data_mask != mask ||
-		    code.user_data_mask_valid != valid || code.fast_entry == 0) {
+		const auto same      = [&] {
+            return plan.srt_captures == captures && plan.srt_scratch.size() == scratch &&
+                   plan.srt_user_data == user_data && code.user_data_mask == mask &&
+                   code.user_data_mask_valid == valid;
+		};
+		// KYTY_WALKER_BATCH=1|verify: the fast variant is the one with tables; =ab: a third
+		// variant follows the fast one.
+		const auto batch  = WalkerBatchMode();
+		const bool tables = batch == WalkerBatch::On || batch == WalkerBatch::Verify;
+		if (batch != WalkerBatch::Off && code.map != nullptr) [[unlikely]] {
+			NoteBatchRoutineInMap();
+		}
+		code.fast_entry = code.getSize();
+		NoteWalkerMap(code.map, 'R', "body", tables ? WalkerVariant::Batch : WalkerVariant::Fast,
+		              code.getSize());
+		WalkerCompiler(plan, code, true, tables).Compile(values);
+		if (!same() || code.fast_entry == 0) {
 			EXIT("SRT walker: the fast variant's layout differs (hash=%016" PRIx64 ")\n",
 			     plan.shader_hash);
+		}
+		if (batch == WalkerBatch::Ab) {
+			code.batch_entry = code.getSize();
+			NoteWalkerMap(code.map, 'R', "body", WalkerVariant::Batch, code.getSize());
+			WalkerCompiler(plan, code, true, true).Compile(values);
+			if (!same()) {
+				EXIT("SRT walker: the layout of the variant with tables differs (hash=%016" PRIx64
+				     ")\n",
+				     plan.shader_hash);
+			}
 		}
 	}
 	code.readyRE();
 	EXIT_IF(Xbyak::GetError() != 0);
+	if (code.map != nullptr) [[unlikely]] {
+		code.map    = nullptr;
+		code.counts = WriteWalkerMap({.hash        = plan.shader_hash,
+		                              .stage       = static_cast<int>(plan.stage),
+		                              .plan        = reinterpret_cast<uint64_t>(&plan),
+		                              .fast_entry  = code.fast_entry,
+		                              .batch_entry = code.batch_entry},
+		                             code, map_regions);
+	}
 }
 
 bool SrtWalkerUserDataMask(const ResourcePlan& plan, uint64_t& mask) noexcept {
@@ -2127,10 +3058,11 @@ namespace {
 
 using WalkerEntry = const uint64_t* KYTY_SYSV_ABI (*)(const uint32_t*, uint32_t*, uint64_t*, uint64_t);
 
-// One call of a walker variant; the reference starts at the code buffer, the fast one at fast_entry.
-const uint64_t* CallWalker(const ResourcePlan& plan, const WalkerCode& code, bool fast,
+// One call of a walker variant; the reference starts at the code buffer, the fast one at fast_entry
+// and, with KYTY_WALKER_BATCH=ab, the one with tables at batch_entry.
+const uint64_t* CallWalker(const ResourcePlan& plan, const WalkerCode& code, size_t variant_entry,
                            const SrtRuntime& runtime, std::vector<uint32_t>& flat) {
-	const auto entry = reinterpret_cast<uintptr_t>(code.getCode()) + (fast ? code.fast_entry : 0u);
+	const auto entry = reinterpret_cast<uintptr_t>(code.getCode()) + variant_entry;
 	return reinterpret_cast<WalkerEntry>(entry)(runtime.user_data.data(), flat.data(),
 	                                            plan.srt_scratch.data(), runtime.shader_base);
 }
@@ -2181,8 +3113,8 @@ void ReportWalkerDifference(const ResourcePlan& plan, const WalkerRun& reference
 // reference does not reproduce comes from guest memory or GPU state changing between the runs,
 // e.g. an optional load whose GPU write completed; such a walk is retried, at most three times).
 // The result left in place is the last run's.
-const uint64_t* VerifyWalk(const ResourcePlan& plan, const WalkerCode& code, const SrtRuntime& runtime,
-                           std::vector<uint32_t>& flat) {
+const uint64_t* VerifyWalk(const ResourcePlan& plan, const WalkerCode& code, size_t fast_entry,
+                           const SrtRuntime& runtime, std::vector<uint32_t>& flat) {
 	const auto                  count    = plan.srt_reads.size();
 	const auto                  unknowns = g_optional_unknowns;
 	const std::vector<uint64_t> before   = plan.srt_scratch;
@@ -2192,7 +3124,7 @@ const uint64_t* VerifyWalk(const ResourcePlan& plan, const WalkerCode& code, con
 		g_optional_unknowns = unknowns;
 		// The fast walker zeroes the flat SRT itself: start it from garbage to check that.
 		flat.assign(count, fast ? 0xcdcdcdcdu : 0u);
-		const auto* end = CallWalker(plan, code, fast, runtime, flat);
+		const auto* end = CallWalker(plan, code, fast ? fast_entry : 0u, runtime, flat);
 		WalkerRun   result;
 		result.end   = end == nullptr ? SIZE_MAX : static_cast<size_t>(end - plan.srt_scratch.data());
 		last_end     = result.end;
@@ -2228,11 +3160,13 @@ const uint64_t* VerifyWalk(const ResourcePlan& plan, const WalkerCode& code, con
 	return finish();
 }
 
-// One walk with the selected variant (both under KYTY_VERIFY_WALKER).
+// One walk with the selected variant (the reference and the fast one at fast_entry under
+// KYTY_VERIFY_WALKER).
 const uint64_t* RunWalker(const ResourcePlan& plan, const WalkerCode& code, bool fast,
-                          const SrtRuntime& runtime, std::vector<uint32_t>& flat) {
+                          size_t fast_entry, const SrtRuntime& runtime,
+                          std::vector<uint32_t>& flat) {
 	if (code.fast_entry != 0 && VerifyWalkerEnabled()) [[unlikely]] {
-		return VerifyWalk(plan, code, runtime, flat);
+		return VerifyWalk(plan, code, fast_entry, runtime, flat);
 	}
 	if (fast) {
 		// The fast walker zeroes the flat SRT at entry.
@@ -2240,7 +3174,7 @@ const uint64_t* RunWalker(const ResourcePlan& plan, const WalkerCode& code, bool
 	} else {
 		flat.assign(plan.srt_reads.size(), 0u);
 	}
-	return CallWalker(plan, code, fast, runtime, flat);
+	return CallWalker(plan, code, fast ? fast_entry : 0u, runtime, flat);
 }
 
 } // namespace
@@ -2253,24 +3187,34 @@ bool WalkSrt(const ResourcePlan& plan, const SrtRuntime& runtime, std::vector<ui
 	const auto& code = static_cast<const WalkerCode&>(*plan.srt_code);
 	const bool  fast = code.fast_entry != 0 &&
 	                  Common::AbSwitch::Enabled(Common::AbSwitch::SRT_WALKER_FAST);
+	// KYTY_WALKER_BATCH=ab: the variant with tables while the carrier bit is set.
+	const size_t fast_entry =
+	    code.batch_entry != 0 && CarrierBitSet() ? code.batch_entry : code.fast_entry;
 	t_running_walker    = &code;
 	t_walker_shader     = plan.shader_hash;
 	t_walker_user_data  = runtime.user_data.data();
 	t_walker_user_count = static_cast<uint32_t>(runtime.user_data.size());
 	g_srt_load_check = Common::AbSwitch::Enabled(Common::AbSwitch::SRT_LOAD_CHECK) ? 1 : 0;
 	g_optional_unknowns = 0;
-	const auto* end = RunWalker(plan, code, fast, runtime, flat);
+	const auto* end = RunWalker(plan, code, fast, fast_entry, runtime, flat);
 	if (end != nullptr && g_optional_unknowns != 0 && SrtOptionalDiagEnabled()) [[unlikely]] {
 		// Keep this walk's descriptors and activity, then walk again waiting for the GPU (the
 		// precise result is the one used, so the diagnostic behaves like bit 59 off).
 		const auto* scratch = Scratch(plan);
 		const std::vector<uint8_t> optimistic(scratch, scratch + OutputOffset(plan));
 		g_force_precise = true;
-		end = RunWalker(plan, code, fast, runtime, flat);
+		end = RunWalker(plan, code, fast, fast_entry, runtime, flat);
 		g_force_precise = false;
 		if (end != nullptr) LogOptionalDifferences(plan, optimistic);
 	}
 	t_running_walker = nullptr;
+	if (code.counts != nullptr) [[unlikely]] {
+		// KYTY_WALKER_MAP: this walk and the guest reads it captured.
+		NoteWalkerMapWalk(*code.counts, end != nullptr
+		                                    ? static_cast<uint64_t>(end - (plan.srt_scratch.data() +
+		                                                                   plan.srt_captures / 8u))
+		                                    : 0u);
+	}
 	if (end == nullptr) return false;
 	if (reads != nullptr) {
 		// Resizing first lets the copy vectorize; emplace_back reloads the vector's end per read.
@@ -2364,9 +3308,25 @@ bool SrtPageReadWatched(uint64_t address) noexcept {
 	return (base[page * lookup->page_stride + lookup->pages_offset] & lookup->access_mask) != 0;
 }
 
+SrtWalkerBatchTotals SrtWalkerBatchStats() noexcept {
+	return {.walkers      = g_batch_walkers.load(),
+	        .runs         = g_batch_runs.load(),
+	        .table_reads  = g_batch_reads.load(),
+	        .code_reads   = g_batch_code_reads.load(),
+	        .evaluated    = g_batch_evaluated,
+	        .page_misses  = g_batch_misses,
+	        .helper_reads = g_batch_slow,
+	        .unknown      = g_batch_unknown};
+}
+
 uint32_t SrtWalkerLoadLength(uint64_t rip) {
+	// The walker's own code, or the routine its table runs call (KYTY_WALKER_BATCH; base and size
+	// are zero without it, which no address passes).
 	if (t_running_walker == nullptr ||
-	    rip - reinterpret_cast<uint64_t>(t_running_walker->getCode()) >= t_running_walker->getSize())
+	    (rip - reinterpret_cast<uint64_t>(t_running_walker->getCode()) >=
+	         t_running_walker->getSize() &&
+	     rip - g_batch_routine_base.load(std::memory_order_relaxed) >=
+	         g_batch_routine_size.load(std::memory_order_relaxed)))
 		return 0;
 	const auto* code = reinterpret_cast<const uint8_t*>(rip);
 	return code[0] == 0x41u && code[1] == 0x8bu && code[2] == 0x02u ? 3 : 0;

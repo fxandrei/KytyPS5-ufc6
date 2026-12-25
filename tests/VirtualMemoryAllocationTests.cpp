@@ -4,6 +4,7 @@
 #include "common/subsystems.h"
 #include "common/threads.h"
 #include "common/virtualMemory.h"
+#include "graphics/host_gpu/protectTally.h"
 #include "kernel/memory.h"
 #include "kernel/pthread.h"
 #include "libs/errno.h"
@@ -2828,10 +2829,23 @@ void TestMunmapAcrossAdjacentFlexibleMappings() {
 	Check(test,
 	      Libs::LibKernel::Memory::ClampRangeSize(base + SceKernelPageSize - 0x100, 0x200) == 0x200,
 	      "ClampRangeSize did not cross adjacent committed mappings");
+	// Package W3: a tracker protection over two guest mappings is two host calls, and the count
+	// the page tracker's statistics ask for says so.
+	const auto host_calls = Libs::Graphics::t_protect_tally.host;
 	Check(test,
 	      Libs::LibKernel::Memory::ProtectGuestHostMemory(base, SceKernelPageSize * 2,
 	                                                      Common::VirtualMemory::Mode::Read),
 	      "owner could not protect adjacent backing mappings");
+	Check(test, Libs::Graphics::t_protect_tally.host - host_calls == 2,
+	      "a tracker protection over two mappings was not counted as two host calls");
+	Check(test,
+	      Libs::LibKernel::Memory::CountGuestHostMappings(base, SceKernelPageSize * 2) == 2 &&
+	          Libs::LibKernel::Memory::CountGuestHostMappings(base, SceKernelPageSize) == 1 &&
+	          Libs::LibKernel::Memory::CountGuestHostMappings(base + SceKernelPageSize,
+	                                                          SceKernelPageSize) == 1 &&
+	          Libs::LibKernel::Memory::CountGuestHostMappings(base + SceKernelPageSize - 0x1000,
+	                                                          0x2000) == 2,
+	      "CountGuestHostMappings is not the number of mappings a range crosses");
 	Check(test,
 	      Libs::LibKernel::Memory::ProtectGuestHostMemory(base, SceKernelPageSize * 2,
 	                                                      Common::VirtualMemory::Mode::ReadWrite),

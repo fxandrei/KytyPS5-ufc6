@@ -1,6 +1,10 @@
+#include "common/abSwitch.h"
 #include "common/assert.h"
+#include "common/coverageTrace.h"
+#include "common/flipStats.h"
 #include "common/logging/log.h"
 #include "common/profiler.h"
+#include "graphics/guest_gpu/command_processor/chainClass.h"
 #include "graphics/guest_gpu/command_processor/commandProcessor.h"
 #include "graphics/guest_gpu/command_processor/pm4Dispatch.h"
 #include "graphics/guest_gpu/command_processor/uconfigReadbackProbe.h"
@@ -13,6 +17,8 @@
 #include <array>
 #include <atomic>
 #include <bit>
+#include <chrono>
+#include <cinttypes>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -54,7 +60,165 @@ const auto g_uconfig_clean_pair = [] {
 	return UconfigCleanPair::Read;
 }();
 
+// KYTY_CX_REGS_CLEAN=1|ab|verify (2026-12-23, default off until measured). A
+// SET_CONTEXT_REG_INDIRECT table on a GPU-written page whose own bytes the GPU did not write is
+// copied from the backing store by CommandProcessor::ReadGuestMemory, as SH tables are, instead
+// of being loaded through the guest mapping: that load faults and waits for the newest GPU write
+// to any byte of the page. A table with GPU-written bytes, a pending image publication and
+// AbSwitch CP_READ_BACKING off keep the mapped load.
+//   =ab      on while AbSwitch bit 39 is set (RECORD_BINDINGS_PAYLOAD, which no code reads;
+//            KYTY_VBLANK_ALT and the =ab modes of KYTY_UNMAP_TARGETED, KYTY_READBACK_GUEST_WAIT
+//            and KYTY_RESOLVE_MULTI must stay unset).
+//   =verify  also loads every copied table through the mapping, with its fault and wait, and
+//            exits on a difference.
+// Measured before the change in one instrumented run (151544), UFC 6 fighter select, 279 frames:
+// 219 CX table loads faulted and 213 of them waited 1 ms or more, 7.44 ms per frame together.
+// Whether those tables are free of GPU-written bytes was not known when this was written: the
+// hit counter below tells, or a KYTY_UCONFIG_FAULT_TRACE row with table_dirty=0.
+CxRegsCleanMode g_cx_regs_clean = [] {
+	const char* value = std::getenv("KYTY_CX_REGS_CLEAN");
+	const auto  mode  = ParseCxRegsCleanMode(value);
+	if (mode != CxRegsCleanMode::Off) {
+		std::printf("cx-regs-clean: KYTY_CX_REGS_CLEAN=%s\n", value);
+		std::fflush(stdout);
+	} else if (value != nullptr && value[0] != '\0' && std::strcmp(value, "0") != 0) {
+		std::printf("cx-regs-clean: KYTY_CX_REGS_CLEAN=\"%s\" is not 1, ab or verify; it stays "
+		            "off\n",
+		            value);
+		std::fflush(stdout);
+	}
+	return mode;
+}();
+
+// GetCxRegsCleanCounters. Only the GPU thread, which processes the PM4 stream, adds.
+std::atomic<uint64_t> g_cx_clean_hit {0};
+std::atomic<uint64_t> g_cx_clean_table_dirty {0};
+std::atomic<uint64_t> g_cx_clean_publish_pending {0};
+std::atomic<uint64_t> g_cx_clean_other {0};
+
+// KYTY_CX_REGS_CLEAN_STATS=1 prints the counters about once per second while the switch is on:
+// the increments since the previous line, then the totals, and once more at exit. tables is every
+// SET_CONTEXT_REG_INDIRECT table read in that time, tracked or not; it is counted only with the
+// stats. The handler has no timer, so the clock is read for each tracked table and for every
+// 256th table: do not judge the command processor's time per draw in a run with the stats.
+uint64_t g_cx_clean_stats_tables = 0; // The GPU thread only.
+
+void PrintCxRegsCleanStats(bool at_exit) {
+	using Clock = std::chrono::steady_clock;
+	// Called by the GPU thread, and once more by the thread that exits the process.
+	static bool                started = false;
+	static Clock::time_point   last_time {};
+	static CxRegsCleanCounters last {};
+	static uint64_t            last_tables = 0;
+	const auto                 now         = Clock::now();
+	const double               seconds =
+	    started ? std::chrono::duration<double>(now - last_time).count() : 0.0;
+	if (!at_exit && started && seconds < 1.0) {
+		return;
+	}
+	const auto  total  = GetCxRegsCleanCounters();
+	const auto  tables = g_cx_clean_stats_tables;
+	const char* mode   = g_cx_regs_clean == CxRegsCleanMode::Read     ? "read"
+	                     : g_cx_regs_clean == CxRegsCleanMode::Ab     ? "ab"
+	                     : g_cx_regs_clean == CxRegsCleanMode::Verify ? "verify"
+	                                                                  : "off";
+	std::printf("cx-regs-clean: %s mode=%s dt=%.2fs tables=%" PRIu64 " hit=%" PRIu64
+	            " table_dirty=%" PRIu64 " publish_pending=%" PRIu64 " other=%" PRIu64
+	            " total_tables=%" PRIu64 " total_hit=%" PRIu64 " total_table_dirty=%" PRIu64
+	            " total_publish_pending=%" PRIu64 " total_other=%" PRIu64 "\n",
+	            at_exit ? "exit" : "stats", mode, seconds, tables - last_tables,
+	            total.hit - last.hit, total.table_dirty - last.table_dirty,
+	            total.publish_pending - last.publish_pending, total.other - last.other, tables,
+	            total.hit, total.table_dirty, total.publish_pending, total.other);
+	std::fflush(stdout);
+	started     = true;
+	last_time   = now;
+	last        = total;
+	last_tables = tables;
+}
+
+const bool g_cx_regs_clean_stats = [] {
+	const char* value = std::getenv("KYTY_CX_REGS_CLEAN_STATS");
+	if (value == nullptr || std::strcmp(value, "1") != 0) {
+		return false;
+	}
+	std::atexit([] { PrintCxRegsCleanStats(true); });
+	return true;
+}();
+
+// With the stats: every table read while the switch is on, after it was counted.
+void NoteCxRegsCleanStats(bool tracked) {
+	const auto tables = ++g_cx_clean_stats_tables;
+	if (tracked || (tables & 255u) == 0) {
+		PrintCxRegsCleanStats(false);
+	}
+}
+
+// A table on a GPU-tracked page, by the outcome of its read.
+void NoteCxRegsCleanRead(const GuestRead& read) {
+	auto& counter = read.served                              ? g_cx_clean_hit
+	                : read.state == GuestReadState::GpuDirty ? g_cx_clean_table_dirty
+	                : read.publish_pending                   ? g_cx_clean_publish_pending
+	                                                         : g_cx_clean_other;
+	counter.fetch_add(1, std::memory_order_relaxed);
+}
+
+// KYTY_CX_REGS_CLEAN=verify: the copied table against the ordinary mapped load, including its
+// page fault and wait. After the fault path the clean bytes are still the backing store's bytes,
+// so this shows that copies are taken and that nothing rewrote the table meanwhile; it cannot
+// show that the clean-byte test itself is right.
+void VerifyCxRegsCleanTable(uint64_t address, const uint32_t* copy, uint32_t pairs) {
+	const auto*    mapped = reinterpret_cast<const uint32_t*>(address);
+	const uint32_t dwords = pairs * 2u;
+	const size_t   bytes  = static_cast<size_t>(dwords) * sizeof(uint32_t);
+	if (std::memcmp(copy, mapped, bytes) == 0) [[likely]] {
+		return;
+	}
+	for (uint32_t i = 0; i < dwords; i++) {
+		if (copy[i] != mapped[i]) {
+			EXIT("KYTY_CX_REGS_CLEAN=verify: CX table at 0x%016" PRIx64 " (%" PRIu32
+			     " pairs) differs at dword %" PRIu32 ": backing copy 0x%08" PRIx32
+			     ", mapped load 0x%08" PRIx32 "\n",
+			     address, pairs, i, copy[i], mapped[i]);
+		}
+	}
+	EXIT("KYTY_CX_REGS_CLEAN=verify: CX table at 0x%016" PRIx64 " (%" PRIu32
+	     " pairs) differed from its backing copy and changed again during the report\n",
+	     address, pairs);
+}
+
 } // namespace
+
+CxRegsCleanMode ParseCxRegsCleanMode(const char* value) noexcept {
+	if (value == nullptr) {
+		return CxRegsCleanMode::Off;
+	}
+	if (std::strcmp(value, "1") == 0) {
+		return CxRegsCleanMode::Read;
+	}
+	if (std::strcmp(value, "ab") == 0) {
+		return CxRegsCleanMode::Ab;
+	}
+	if (std::strcmp(value, "verify") == 0) {
+		return CxRegsCleanMode::Verify;
+	}
+	return CxRegsCleanMode::Off;
+}
+
+CxRegsCleanCounters GetCxRegsCleanCounters() noexcept {
+	CxRegsCleanCounters counters;
+	counters.hit             = g_cx_clean_hit.load(std::memory_order_relaxed);
+	counters.table_dirty     = g_cx_clean_table_dirty.load(std::memory_order_relaxed);
+	counters.publish_pending = g_cx_clean_publish_pending.load(std::memory_order_relaxed);
+	counters.other           = g_cx_clean_other.load(std::memory_order_relaxed);
+	return counters;
+}
+
+CxRegsCleanMode SetCxRegsCleanModeForTest(CxRegsCleanMode mode) noexcept {
+	const auto previous = g_cx_regs_clean;
+	g_cx_regs_clean     = mode;
+	return previous;
+}
 
 static HW::BlendControl DecodeBlendControl(uint32_t value) {
 	HW::BlendControl r {};
@@ -209,6 +373,17 @@ static void HwCtxSetDepthMetadataRegister(CommandProcessor& cp, uint32_t, uint32
 // Accept registers the host does not read.
 static void IgnoreRegister(CommandProcessor&, uint32_t, uint32_t) {}
 
+// KYTY_FLIP_STATS: a raw value the graphics queue writes to a context (space 0) or UCONFIG
+// (space 1) register, for the chain-break statistics. Called only while they are collected.
+static void NoteRegisterWrite(uint32_t space, uint32_t offset, uint32_t value,
+                              hw_reg_func_t handler) {
+	const uint8_t reg_class = handler == IgnoreRegister       ? uint8_t {0}
+	                          : space != 0                    ? ChainClass::UconfigClass(offset)
+	                          : offset < Pm4::CX_NUM          ? ChainClass::CONTEXT_CLASS[offset]
+	                                                          : uint8_t {0};
+	Common::FlipStats::ChainRegisterWrite(space, offset, value, reg_class);
+}
+
 static void HwCtxSetDepthShadingRateEncodingRegister(CommandProcessor& cp, uint32_t value) {
 	const auto shading_rate_encoding =
 	    KYTY_PM4_GET(value, DB_SHADING_RATE_ENCODING, SHADING_RATE_ENCODING);
@@ -289,6 +464,28 @@ static void HwCtxSetPolyOffsetRegister(CommandProcessor& cp, uint32_t cmd_offset
 	cp.GetCtx().SetPolyOffset(offset);
 }
 
+// KYTY_TRACE_COVERAGE (common/coverageTrace.h): non-zero COMPUTE_START_X/Y/Z, which the host
+// ignores. One sample line per second; the per-second summary counts the rest.
+static void NoteComputeStart(uint32_t cmd_offset, uint32_t value) {
+	namespace CT = Common::CoverageTrace;
+	static std::atomic<uint64_t> nonzero {0};
+	if (value == 0 || !CT::InWindowSlow()) {
+		return;
+	}
+	const uint64_t total = nonzero.fetch_add(1, std::memory_order_relaxed) + 1;
+	double         now   = 0.0;
+	if (!CT::Admit(CT::Site::ComputeStart, 0, &now)) {
+		return;
+	}
+	const char axis = cmd_offset == Pm4::COMPUTE_START_X   ? 'X'
+	                  : cmd_offset == Pm4::COMPUTE_START_Y ? 'Y'
+	                                                       : 'Z';
+	char line[96];
+	std::snprintf(line, sizeof(line), "COMPUTE_START_%c=%u nonzero_total=%llu", axis, value,
+	              static_cast<unsigned long long>(total));
+	CT::Print(CT::Site::ComputeStart, now, line);
+}
+
 static void HwShSetCsRegister(CommandProcessor& cp, uint32_t cmd_offset, uint32_t value) {
 	auto cs_regs = cp.GetShCtx().GetCs().cs_regs;
 
@@ -350,6 +547,11 @@ static void HwShSetCsRegister(CommandProcessor& cp, uint32_t cmd_offset, uint32_
 		case Pm4::COMPUTE_START_X:
 		case Pm4::COMPUTE_START_Y:
 		case Pm4::COMPUTE_START_Z:
+			// Still discarded; KYTY_TRACE_COVERAGE counts non-zero values (2026-12-23 E3).
+			if (Common::CoverageTrace::Enabled()) [[unlikely]] {
+				NoteComputeStart(cmd_offset, value);
+			}
+			break;
 		case Pm4::COMPUTE_RESOURCE_LIMITS:
 		case Pm4::COMPUTE_TMPRING_SIZE:
 		case Pm4::COMPUTE_PACE_ID: break;
@@ -1006,6 +1208,40 @@ KYTY_CP_OP_PARSER(CpOpIndirectCxRegs) {
 	if (indirect_buffer == nullptr) {
 		EXIT("indirect CX registers have null address, num_regs = %" PRIu32 "\n", indirect_num_dw);
 	}
+	const auto indirect_address = reinterpret_cast<uint64_t>(indirect_buffer);
+	// KYTY_UCONFIG_FAULT_TRACE: one row per read fault inside this table (inert while unset).
+	const UconfigReadbackProbe::TableScope probe(indirect_address, indirect_num_dw);
+	// KYTY_CX_REGS_CLEAN; =ab follows AbSwitch bit 39.
+	if (g_cx_regs_clean != CxRegsCleanMode::Off &&
+	    (g_cx_regs_clean != CxRegsCleanMode::Ab ||
+	     Common::AbSwitch::Enabled(Common::AbSwitch::RECORD_BINDINGS_PAYLOAD))) {
+		thread_local std::vector<uint32_t> table;
+		table.resize(static_cast<size_t>(indirect_num_dw) * 2u);
+		const auto read =
+		    cp.ReadGuestMemory(indirect_address, table.data(), table.size() * sizeof(uint32_t),
+		                       GuestReadSite::IndirectCxRegs);
+		// An untracked table, the common case, takes the mapped load below and counts nowhere.
+		if (read.state != GuestReadState::Untracked) {
+			NoteCxRegsCleanRead(read);
+			if (read.served) {
+				if (g_cx_regs_clean == CxRegsCleanMode::Verify) {
+					VerifyCxRegsCleanTable(indirect_address, table.data(), indirect_num_dw);
+				}
+				indirect_buffer = table.data();
+			}
+			TraceGuestRead("cx regs", indirect_address, read, indirect_buffer,
+			               indirect_num_dw * 2u);
+		}
+		if (g_cx_regs_clean_stats) [[unlikely]] {
+			NoteCxRegsCleanStats(read.state != GuestReadState::Untracked);
+		}
+	}
+	const bool note_writes = Common::FlipStats::CollectingChain() && !cp.IsAsyncComputeQueue();
+	// KYTY_CHAIN_CLASS: a write moves the serials of the consumers that read its register, and
+	// only when its value differs from the last one written there (chainClass.h).
+	const bool              chain_class = ChainClass::Tracking();
+	ChainClass::WriteCounts chain_counts;
+	auto&                   chain_shadow = cp.GetChainShadow();
 	for (uint32_t i = 0; i < indirect_num_dw; i++, indirect_buffer += 2) {
 		// Keep the encoded offset for packet control values, and use the normalized offset
 		// only for register dispatch.
@@ -1053,7 +1289,16 @@ KYTY_CP_OP_PARSER(CpOpIndirectCxRegs) {
 			EXIT("unknown cx reg at %05" PRIx32 ": 0x%" PRIx32 "\n", num_dw - dw, cmd_offset);
 		}
 
+		if (note_writes) [[unlikely]] {
+			NoteRegisterWrite(0, cmd_offset, value, pfunc);
+		}
+		if (chain_class) {
+			ChainClass::NoteCx(chain_shadow, cmd_offset, value, chain_counts);
+		}
 		pfunc(cp, cmd_offset, value);
+	}
+	if (chain_class) {
+		ChainClass::Flush(chain_counts);
 	}
 
 	return KYTY_PM4_LEN(cmd_id) - 1u;
@@ -1157,6 +1402,11 @@ KYTY_CP_OP_PARSER(CpOpIndirectUcRegs) {
 			            clean_hits);
 		}
 	}
+	const bool note_writes = Common::FlipStats::CollectingChain() && !cp.IsAsyncComputeQueue();
+	// KYTY_CHAIN_CLASS, as for the context registers.
+	const bool              chain_class = ChainClass::Tracking();
+	ChainClass::WriteCounts chain_counts;
+	auto&                   chain_shadow = cp.GetChainShadow();
 	for (uint32_t i = 0; i < indirect_num_dw; i++, indirect_buffer += 2) {
 		auto raw_cmd_offset = indirect_buffer[0];
 		auto cmd_offset     = NormalizeRegisterOffset(raw_cmd_offset);
@@ -1181,7 +1431,16 @@ KYTY_CP_OP_PARSER(CpOpIndirectUcRegs) {
 			}
 			EXIT("unknown uc reg at %05" PRIx32 ": 0x%" PRIx32 "\n", num_dw - dw, cmd_offset);
 		}
+		if (note_writes) [[unlikely]] {
+			NoteRegisterWrite(1, cmd_offset, value, pfunc);
+		}
+		if (chain_class) {
+			ChainClass::NoteUc(chain_shadow, cmd_offset, value, chain_counts);
+		}
 		pfunc(cp, cmd_offset, value);
+	}
+	if (chain_class) {
+		ChainClass::Flush(chain_counts);
 	}
 
 	return KYTY_PM4_LEN(cmd_id) - 1u;
@@ -1194,6 +1453,12 @@ KYTY_CP_OP_PARSER(CpOpNop) {
 
 	if (r == Pm4::R_ZERO) {
 		return KYTY_PM4_LEN(cmd_id) - 1;
+	}
+
+	// KYTY_CHAIN_CLASS: the plain NOP above and the markers touch no register and nothing a kept
+	// draw result depends on; any other custom operation counts like a packet that may.
+	if (ChainClass::Tracking() && r != Pm4::R_PUSH_MARKER && r != Pm4::R_POP_MARKER) {
+		ChainClass::BumpAll(ChainClass::AllReason::CustomNop);
 	}
 
 	auto cp_op = g_cp_op_custom_func[r];
@@ -1280,10 +1545,15 @@ KYTY_CP_OP_PARSER(CpOpMemSemaphore) {
 }
 
 // Writes each value of a SET_*_REG packet to the next register, as the hardware does.
-template <typename Table>
+// `stats_space`: KYTY_FLIP_STATS register space of the table (0 context, 1 UCONFIG, -1 none).
+// `note` sees each write before its handler runs (KYTY_CHAIN_CLASS).
+template <typename Table, typename Note>
 static uint32_t SetRegisters(CommandProcessor& cp, const Table& table, uint32_t cmd_id,
-                             uint32_t cmd_offset, const uint32_t* values, uint32_t position) {
+                             uint32_t cmd_offset, const uint32_t* values, uint32_t position,
+                             int stats_space, Note&& note) {
 	const auto num_values = KYTY_PM4_LEN(cmd_id) - 2u;
+	const bool note_writes =
+	    stats_space >= 0 && Common::FlipStats::CollectingChain() && !cp.IsAsyncComputeQueue();
 	for (uint32_t i = 0; i < num_values; i++) {
 		const auto offset = cmd_offset + i;
 		if (offset >= std::size(table) || table[offset] == nullptr) {
@@ -1291,9 +1561,21 @@ static uint32_t SetRegisters(CommandProcessor& cp, const Table& table, uint32_t 
 			     "\n\tcmd_offset = %08" PRIx32 "\n",
 			     position, cmd_id, offset);
 		}
+		if (note_writes) [[unlikely]] {
+			NoteRegisterWrite(static_cast<uint32_t>(stats_space), offset, values[i], table[offset]);
+		}
+		note(offset, values[i]);
 		table[offset](cp, offset, values[i]);
 	}
 	return num_values + 1u;
+}
+
+template <typename Table>
+static uint32_t SetRegisters(CommandProcessor& cp, const Table& table, uint32_t cmd_id,
+                             uint32_t cmd_offset, const uint32_t* values, uint32_t position,
+                             int stats_space = -1) {
+	return SetRegisters(cp, table, cmd_id, cmd_offset, values, position, stats_space,
+	                    [](uint32_t, uint32_t) {});
 }
 
 KYTY_CP_OP_PARSER(CpOpSetContextReg) {
@@ -1305,7 +1587,18 @@ KYTY_CP_OP_PARSER(CpOpSetContextReg) {
 		return 2;
 	}
 
-	return SetRegisters(cp, g_hw_ctx_indirect_func, cmd_id, cmd_offset, buffer + 1, num_dw - dw);
+	if (ChainClass::Tracking()) {
+		ChainClass::WriteCounts counts;
+		auto&                   shadow = cp.GetChainShadow();
+		const auto              result =
+		    SetRegisters(cp, g_hw_ctx_indirect_func, cmd_id, cmd_offset, buffer + 1, num_dw - dw, 0,
+		                 [&](uint32_t offset, uint32_t value) {
+			                 ChainClass::NoteCx(shadow, offset, value, counts);
+		                 });
+		ChainClass::Flush(counts);
+		return result;
+	}
+	return SetRegisters(cp, g_hw_ctx_indirect_func, cmd_id, cmd_offset, buffer + 1, num_dw - dw, 0);
 }
 
 KYTY_CP_OP_PARSER(CpOpSetShaderReg) {
@@ -1338,6 +1631,11 @@ static uint32_t CpFlip(CommandProcessor& cp, uint32_t user_data_r, const uint32_
 	                     block[9] != KYTY_PM4(8, Pm4::IT_RELEASE_MEM, 0u));
 
 	const auto tag = block[1];
+	// KYTY_FLIP_EVENT_EARLY: the port's flips in flight are bounded here. Suspended, the packet
+	// runs again from its start.
+	if (!cp.FlipSlotFree(static_cast<int>(block[16]))) [[unlikely]] {
+		return Pm4::FLIP_PACKET_DW - 1u;
+	}
 	cp.WriteBackImages();
 	cp.Flip(static_cast<int>(block[16]), static_cast<int32_t>(tag << 24u) >> 27,
 	        static_cast<int>((tag >> 8u) & 0xfu),
@@ -1360,6 +1658,12 @@ KYTY_CP_OP_PARSER(CpOpSetUconfigReg) {
 	KYTY_PROFILER_FUNCTION();
 
 	const bool user_data = (buffer[0] == Pm4::SQ_THREAD_TRACE_USERDATA_2);
+	// KYTY_CHAIN_CLASS: a tagged operation (flip, wait, workload, queue reset) or an internal
+	// packet is not a register write.
+	const bool chain_class = ChainClass::Tracking();
+	if (user_data && chain_class) {
+		ChainClass::BumpAll(ChainClass::AllReason::UserData);
+	}
 	// Tagged driver operations have R = 1 in a DCB and R = 0 on a compute queue; internal packets,
 	// among them a DCB semaphore's R = 0 begin tag, are skipped on any queue.
 	if (user_data && (KYTY_PM4_R(cmd_id) == 1u || cp.IsAsyncComputeQueue())) {
@@ -1389,7 +1693,18 @@ KYTY_CP_OP_PARSER(CpOpSetUconfigReg) {
 		return KYTY_PM4_LEN(cmd_id) - 1u;
 	}
 
-	return SetRegisters(cp, g_hw_uc_indirect_func, cmd_id, cmd_offset, buffer + 1, num_dw - dw);
+	if (chain_class) {
+		ChainClass::WriteCounts counts;
+		auto&                   shadow = cp.GetChainShadow();
+		const auto              result =
+		    SetRegisters(cp, g_hw_uc_indirect_func, cmd_id, cmd_offset, buffer + 1, num_dw - dw, 1,
+		                 [&](uint32_t offset, uint32_t value) {
+			                 ChainClass::NoteUc(shadow, offset, value, counts);
+		                 });
+		ChainClass::Flush(counts);
+		return result;
+	}
+	return SetRegisters(cp, g_hw_uc_indirect_func, cmd_id, cmd_offset, buffer + 1, num_dw - dw, 1);
 }
 
 template <typename T>

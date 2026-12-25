@@ -1,4 +1,5 @@
 #include "SrtWalkerTestMemory.h"
+#include "common/flipStats.h"
 #include "graphics/shader/recompiler/ir/Serialize.h"
 #include "graphics/shader/recompiler/ir/ShaderIR.h"
 #include "graphics/shader/recompiler/ir/passes/ResourceMaterialization.h"
@@ -1926,6 +1927,109 @@ void TestMaterializationMemoFailureInvalidates() {
         "refresh after a failure was not a miss");
 }
 
+// KYTY_FLIP_STATS (counting only): why the memo did not serve a call, and which
+// descriptor words of a missed key differ from the stored one.
+void TestMaterializationMemoFlipStats() {
+  using namespace Libs::Graphics::ShaderRecompiler::IR;
+  namespace FS = Common::FlipStats;
+  const auto field = [](FS::CpField f) { return FS::Detail::g_cp_owned.field[f]; };
+  // A buffer descriptor whose first three DWORDs are user data 0, 1 and 2.
+  Program program;
+  program.stage = Libs::Graphics::ShaderType::Compute;
+  program.srt_plan_complete = true;
+  program.resource_tracking_complete = true;
+  auto &value_block = AddValueBlock(program);
+  DescriptorSource source;
+  for (uint32_t i = 0; i < 3; ++i) {
+    source.dwords[i] = Value(&value_block.AppendNewInst(
+        ValueOpcode::GetUserData, {Value(static_cast<ScalarReg>(i))}));
+  }
+  source.dwords[3] = Value(0u);
+  source.dword_count = 4;
+  program.descriptor_sources.push_back(source);
+  program.info.buffers.push_back({.source = 0});
+  auto plan = Extract(program);
+
+  MaterializationMemo memo;
+  ResourceSnapshot snapshot;
+  ResourceSpecialization specialization;
+  const auto run = [&](uint32_t w0, uint32_t w1, uint32_t w2,
+                       MaterializationMemo *with) {
+    const std::array<uint32_t, 3> user{w0, w1, w2};
+    return MaterializeResources(plan, {.user_data = user}, snapshot,
+                                specialization, with);
+  };
+  constexpr uint32_t a = 0x11111000u, b = 0x22222000u, stride = 1u << 16u;
+  // Off (the default): the same calls count nothing.
+  Check(run(a, 0, 0, &memo) && run(b, 0, 0, &memo) && memo.valid,
+        "flip-stats memo plan failed with the statistics off");
+  Check(field(FS::MatCalls) == 0 && field(FS::MatMissKey) == 0,
+        "materialization was counted without KYTY_FLIP_STATS");
+  // Collecting, on this thread as the command processor.
+  memo = {};
+  FS::SetThreadClass(FS::ClassCp);
+  FS::Detail::g_gate.collect.store(1);
+  Check(run(a, 0, 0, &memo) && !memo.reused, "first refresh failed");
+  Check(field(FS::MatCalls) == 1 && field(FS::MatMissNoKey) == 1 &&
+            field(FS::MatMissKey) == 0,
+        "a refresh without a stored key was not counted as such");
+  Check(run(a, 0, 0, &memo) && memo.reused && field(FS::MatMissKey) == 0,
+        "an L1 hit was counted as a miss");
+  Check(run(b, 0, 0, &memo) && !memo.reused && field(FS::MatMissKey) == 1 &&
+            field(FS::MatMissW0) == 1 && field(FS::MatMissW01) == 1,
+        "a miss in descriptor word 0 was not counted as address-only");
+  Check(run(b, stride, 0, &memo) && field(FS::MatMissKey) == 2 &&
+            field(FS::MatMissW0) == 1 && field(FS::MatMissW01) == 2,
+        "a miss in descriptor word 1 was not counted in words 0-1 only");
+  Check(run(b, stride, 16, &memo) && field(FS::MatMissKey) == 3 &&
+            field(FS::MatMissW0) == 1 && field(FS::MatMissW01) == 2,
+        "a miss in descriptor word 2 was counted as an address miss");
+  Check(run(a, 0, 16, &memo) && field(FS::MatMissKey) == 4 &&
+            field(FS::MatMissW0) == 1 && field(FS::MatMissW01) == 3,
+        "a miss in descriptor words 0 and 1 was not counted in words 0-1");
+  Check(run(a, 0, 16, nullptr) && field(FS::MatCalls) == 7 &&
+            field(FS::MatNoMemo) == 1,
+        "a call without a memo was not counted");
+  // 32 misses in a row start the cooldown; the next call is skipped by it.
+  for (uint32_t i = 0; i < 28; ++i) {
+    Check(run((i & 1u) != 0 ? a : b, 0, 16, &memo), "alternating refresh failed");
+  }
+  Check(field(FS::MatMissKey) == 32 && field(FS::MatMissW0) == 29 &&
+            field(FS::MatCooldown) == 0 && memo.cooldown != 0,
+        "32 consecutive misses did not start the cooldown");
+  Check(run(a, 0, 16, &memo) && field(FS::MatCooldown) == 1 &&
+            field(FS::MatMissKey) == 32,
+        "a refresh in the cooldown was not counted as such");
+  // A plan with an indirect descriptor is ineligible.
+  Program indirect_program;
+  indirect_program.stage = Libs::Graphics::ShaderType::Compute;
+  indirect_program.srt_plan_complete = true;
+  indirect_program.resource_tracking_complete = true;
+  AddValueBlock(indirect_program);
+  for (uint32_t i = 0; i < 2; ++i) {
+    DescriptorSource direct;
+    direct.dword_count = 4u;
+    direct.dwords = {Value(0x8000u + i), Value(1u << 16u), Value(16u),
+                     Value(0u)};
+    indirect_program.descriptor_sources.push_back(direct);
+  }
+  DescriptorSource indirect;
+  indirect.dword_count = 4u;
+  indirect.dwords.fill(Value(0u));
+  indirect.indirect_descriptor.emplace(DescriptorSource::IndirectDescriptor{})
+      .sources = {0u, 1u};
+  indirect_program.descriptor_sources.push_back(indirect);
+  indirect_program.info.buffers.push_back({.source = 2u});
+  auto indirect_plan = Extract(indirect_program);
+  MaterializationMemo indirect_memo;
+  (void)MaterializeResources(indirect_plan, {}, snapshot, specialization,
+                             &indirect_memo);
+  Check(indirect_memo.eligible == 0 && field(FS::MatIneligible) == 1,
+        "an ineligible plan was not counted as such");
+  FS::Detail::g_gate.collect.store(0);
+  FS::SetThreadClass(FS::ClassGuest);
+}
+
 void TestMaterializationMemoIndirectIneligible() {
   using namespace Libs::Graphics::ShaderRecompiler::IR;
   Program program;
@@ -2003,6 +2107,7 @@ int main() {
   TestMaterializationMemoUserDataIgnored();
   TestMaterializationMemoFailureInvalidates();
   TestMaterializationMemoIndirectIneligible();
+  TestMaterializationMemoFlipStats();
   std::puts("ResourceMaterializationTests: all cases passed");
   return 0;
 }

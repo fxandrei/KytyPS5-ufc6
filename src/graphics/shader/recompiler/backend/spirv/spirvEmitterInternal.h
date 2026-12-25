@@ -516,7 +516,13 @@ uint32_t EmitClassMaskF16(EmitterState& state, uint32_t bits, uint32_t mask);
 
 uint32_t EmitMinMaxF32Value(EmitterState& state, uint32_t lhs, uint32_t rhs, bool max_value);
 
-uint32_t EmitFlushF32DenormToSignedZero(EmitterState& state, uint32_t value);
+// compare_operand: the value is an operand of a float compare (FloatRelaxedExactCompare keeps
+// those flushes).
+uint32_t EmitFlushF32DenormToSignedZero(EmitterState& state, uint32_t value,
+                                        bool compare_operand = false);
+// Counts one site of RelaxedFloatSites() / one module of HostFlushModules().
+void NoteRelaxedFloatSite();
+void NoteHostFlushModule();
 
 uint32_t EmitTrigCycleF32(EmitterState& state, uint32_t src, bool preserve_signed_zero);
 

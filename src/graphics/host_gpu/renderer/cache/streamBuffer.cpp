@@ -2,6 +2,7 @@
 
 #include "common/alignment.h"
 #include "common/assert.h"
+#include "common/frameTrace.h"
 #include "common/profiler.h"
 #include "graphics/host_gpu/graphicContext.h"
 #include "graphics/host_gpu/memoryGauges.h"
@@ -101,11 +102,43 @@ Buffer::Buffer(GraphicContext& graphics, CommandScheduler& scheduler, MemoryUsag
 		allocation_info.requiredFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
 	}
 
+	// KYTY_IMAGE_RECLAIM: images waiting for the reclaim worker still count against the budget,
+	// and VMA has no budget test that could fail this allocation. Wait for the queue first when
+	// the buffer would not fit. One relaxed load with the queue empty or the switch off.
+	graphics.DrainImageReclaimIfTight(size);
+
+	// KYTY_FRAME_TRACE: VMA may allocate a new block or a dedicated allocation here (the
+	// vkAllocateMemory span nests inside).
+	namespace FT      = Common::FrameTrace;
+	const bool traced = FT::Open(FT::DetailVkMemory);
+	if (traced) [[unlikely]] {
+		FT::Emit(FT::Event::VkMemoryBegin, size,
+		         FT::MemoryB(FT::MemoryBufferCreate, false, false, 0,
+		                     static_cast<uint32_t>(usage), 0));
+	}
 	VmaAllocationInfo allocation_result {};
 	VkBuffer          native_buffer = VK_NULL_HANDLE;
-	const auto        result        = static_cast<vk::Result>(
+	auto              result        = static_cast<vk::Result>(
         vmaCreateBuffer(graphics.allocator, static_cast<const VkBufferCreateInfo*>(buffer_info),
 	                                  &allocation_info, &native_buffer, &m_allocation, &allocation_result));
+	if (result != vk::Result::eSuccess && graphics.ImageReclaimEnabled()) [[unlikely]] {
+		// KYTY_IMAGE_RECLAIM: out of memory with images possibly still queued, and the failure is
+		// fatal below. Let the worker free them and try once more (VMA left both handles null).
+		graphics.DrainImageReclaim();
+		result = static_cast<vk::Result>(vmaCreateBuffer(
+		    graphics.allocator, static_cast<const VkBufferCreateInfo*>(buffer_info),
+		    &allocation_info, &native_buffer, &m_allocation, &allocation_result));
+	}
+	if (traced) [[unlikely]] {
+		VmaAllocationInfo2 info {};
+		if (result == vk::Result::eSuccess) {
+			vmaGetAllocationInfo2(graphics.allocator, m_allocation, &info);
+		}
+		FT::Note(FT::DetailVkMemory, FT::Event::VkMemoryEnd, info.allocationInfo.size,
+		         FT::MemoryB(FT::MemoryBufferCreate, info.dedicatedMemory != VK_FALSE,
+		                     result != vk::Result::eSuccess, info.allocationInfo.memoryType,
+		                     static_cast<uint32_t>(usage), static_cast<int32_t>(result)));
+	}
 	if (result != vk::Result::eSuccess) {
 		graphics.LogMemoryBudget();
 	}
@@ -138,7 +171,17 @@ Buffer::~Buffer() {
 		vmaGetAllocationMemoryProperties(m_graphics->allocator, m_allocation, &properties);
 		MemoryGauges::Add(BufferGaugeKind(m_usage, properties),
 		                  -static_cast<int64_t>(allocation.size), -1);
+		namespace FT      = Common::FrameTrace;
+		const bool traced = FT::Open(FT::DetailVkMemory);
+		const auto b      = FT::MemoryB(FT::MemoryBufferDestroy, false, false, allocation.memoryType,
+		                                static_cast<uint32_t>(m_usage), 0);
+		if (traced) [[unlikely]] {
+			FT::Emit(FT::Event::VkMemoryBegin, allocation.size, b);
+		}
 		vmaDestroyBuffer(m_graphics->allocator, m_buffer, m_allocation);
+		if (traced) [[unlikely]] {
+			FT::Note(FT::DetailVkMemory, FT::Event::VkMemoryEnd, allocation.size, b);
+		}
 	}
 }
 

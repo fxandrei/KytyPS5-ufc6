@@ -5,7 +5,10 @@
 #include "common/assert.h"
 #include "common/debugCounters.h"
 #include "common/emulatorConfig.h"
+#include "common/coverageTrace.h"
+#include "common/frameTrace.h"
 #include "common/logging/log.h"
+#include "common/metaClearDiag.h"
 #include "common/profiler.h"
 #include "graphics/guest_gpu/gpu_format.h"
 #include "graphics/guest_gpu/tile.h"
@@ -15,8 +18,11 @@
 #include "graphics/host_gpu/renderer/image/imageView.h"
 #include "graphics/host_gpu/renderer/image/textureCommon.h"
 #include "graphics/host_gpu/renderer/image/tiler.h"
+#include "graphics/host_gpu/renderer/chainClass.h"
+#include "graphics/host_gpu/renderer/refreshSkip.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/resolveCache.h"
+#include "graphics/host_gpu/renderer/shadowRate.h"
 #include "kernel/memory.h"
 
 #include <algorithm>
@@ -34,6 +40,8 @@
 #include <map>
 #include <set>
 #include <span>
+#include <string>
+#include <string_view>
 #include <unordered_set>
 #include <tuple>
 #include <utility>
@@ -65,8 +73,29 @@ static bool DiagImageLoss() {
 	return enabled;
 }
 
+// KYTY_TRACE_COVERAGE: inside its window every loss is reported (per-second rate cap only, also
+// without KYTY_DIAG_IMAGE_LOSS); outside it only KYTY_DIAG_IMAGE_LOSS=1 reports, capped at 3000.
+static bool ImageLossWanted() {
+	return DiagImageLoss() || Common::CoverageTrace::Enabled();
+}
+
 static void ReportImageLoss(const char* what, const ImageInfo& info, bool gpu_modified,
                             bool buffer_modified, bool cpu_dirty) {
+	namespace CT = Common::CoverageTrace;
+	if (CT::Enabled() && CT::InWindowSlow()) {
+		double now = 0.0;
+		if (!CT::Admit(CT::Site::ImageLoss, 0, &now)) return;
+		CT::Print(CT::Site::ImageLoss, now,
+		          fmt::format("{} addr={:#018x} size={:#x} fmt={} extent={}x{}x{} tile={} "
+		                      "gpu_mod={} buf_mod={} cpu_dirty={}",
+		                      what, info.data.address, info.data.size,
+		                      static_cast<uint32_t>(info.pixel_format), info.extent.width,
+		                      info.extent.height, info.extent.depth,
+		                      static_cast<uint32_t>(info.tile_mode), gpu_modified ? 1 : 0,
+		                      buffer_modified ? 1 : 0, cpu_dirty ? 1 : 0));
+		return;
+	}
+	if (!DiagImageLoss()) return;
 	static std::atomic<uint32_t> reports {0};
 	if (reports.fetch_add(1, std::memory_order_relaxed) >= 3000) return;
 	std::printf("image-loss: %s t=%.3f addr=0x%016" PRIx64 " size=0x%" PRIx64
@@ -269,6 +298,274 @@ void NoteTextureRefresh(const Image& image, bool from_gpu) {
 	groups.clear();
 }
 
+// KYTY_STALE_REFRESH (2026-12-23; handoff/2026-12-23/fix-designs/stale-refresh), read once.
+// "census" or "census,<n>" (n: examples printed per outcome, at most 4096, default 16) selects the
+// census. Unset or empty: off, and nothing is printed. Any other value is off as well and prints
+// one line saying so ("off" and "0" name the off path; "1" and "verify" are not implemented by the
+// census step). The line records the mode and the A/B bit for the run's identity (review D4): the
+// census gates no decision, so KYTY_STALE_REFRESH_AB_BIT is only echoed.
+struct StaleRefreshSetting {
+	bool     census   = false;
+	uint32_t examples = 16;
+};
+
+const StaleRefreshSetting& StaleRefreshEnv() {
+	static const StaleRefreshSetting setting = [] {
+		StaleRefreshSetting result;
+		const char*         value = std::getenv("KYTY_STALE_REFRESH");
+		if (value == nullptr || value[0] == '\0') {
+			return result;
+		}
+		static constexpr char census[] = "census";
+		constexpr size_t      length   = sizeof(census) - 1;
+		const char*           ab_bit   = std::getenv("KYTY_STALE_REFRESH_AB_BIT");
+		if (std::strncmp(value, census, length) == 0 &&
+		    (value[length] == '\0' || value[length] == ',')) {
+			result.census = true;
+			if (value[length] == ',') {
+				result.examples = static_cast<uint32_t>(
+				    std::min<unsigned long long>(std::strtoull(value + length + 1, nullptr, 10), 4096));
+			}
+			std::printf("stale-refresh: mode=census examples_per_outcome=%u ab_bit=%s (not used: the "
+			            "census skips, clears and verifies nothing; every refresh runs)\n",
+			            result.examples, ab_bit != nullptr ? ab_bit : "none");
+		} else if (std::strcmp(value, "off") == 0 || std::strcmp(value, "0") == 0) {
+			std::printf("stale-refresh: mode=off ab_bit=%s\n", ab_bit != nullptr ? ab_bit : "none");
+		} else {
+			std::printf("stale-refresh: mode=off ab_bit=%s (KYTY_STALE_REFRESH=%s is not "
+			            "implemented; only \"census\" is)\n",
+			            ab_bit != nullptr ? ab_bit : "none", value);
+		}
+		std::fflush(stdout);
+		return result;
+	}();
+	return setting;
+}
+
+// Keys of the "stale-refresh:" lines, in the order of TextureCache::StalePath, StaleRule and
+// StaleFlaw (CensusFirstUse checks the sizes).
+constexpr std::array<const char*, 12> StalePathNames {"other",   "rt",      "rtmeta", "meta",
+                                                      "storage", "texture", "depth",  "update",
+                                                      "pclear",  "copysrc", "expand", "overlap"};
+constexpr std::array<const char*, 10> StaleRuleNames {"hit",      "inel",     "readback", "noowner",
+                                                      "notwin",   "uncov",    "expnewer", "wunknown",
+                                                      "wnewer",   "wmerge"};
+constexpr std::array<const char*, 9>  StaleFlawNames {"absent",   "stencil",   "bufmod",
+                                                      "cpudirty", "notgpu",    "exported",
+                                                      "copyonly", "untracked", "queued"};
+constexpr std::array<const char*, 4>  StaleWriteNames {"none", "known", "merge", "unknown"};
+
+// KYTY_REFRESH_SKIP (2026-12-24; textureCache.h), read once: "1", "verify" or "ab", each
+// optionally followed by ",alias". Unset, empty or "0": off, and nothing is printed. Any other
+// value is off as well and prints one line saying so. KYTY_REFRESH_SKIP_VERIFY=<first>,<every>
+// sets which cover events verify reads back: the first <first>, then every <every>-th (16,32:
+// each read-back is a download of the whole image).
+struct RefreshSkipSetting {
+	TextureCache::RefreshSkipMode mode         = TextureCache::RefreshSkipMode::Off;
+	bool                          alias        = false;
+	uint32_t                      verify_first = 16;
+	uint32_t                      verify_every = 32;
+};
+
+const RefreshSkipSetting& RefreshSkipEnv() {
+	static const RefreshSkipSetting setting = [] {
+		using Mode = TextureCache::RefreshSkipMode;
+		RefreshSkipSetting result;
+		const char*        value = std::getenv("KYTY_REFRESH_SKIP");
+		if (value == nullptr || value[0] == '\0' || std::strcmp(value, "0") == 0) {
+			return result;
+		}
+		const std::string_view text {value};
+		const auto             comma = text.find(',');
+		const auto             mode  = text.substr(0, comma);
+		const auto             rest  = comma == std::string_view::npos ? std::string_view {}
+		                                                                : text.substr(comma + 1);
+		if (mode == "1") {
+			result.mode = Mode::On;
+		} else if (mode == "verify") {
+			result.mode = Mode::Verify;
+		} else if (mode == "ab") {
+			result.mode = Mode::Ab;
+		}
+		if (result.mode == Mode::Off || !(rest.empty() || rest == "alias")) {
+			std::printf("refresh-skip: off (KYTY_REFRESH_SKIP=%s is not 1, verify or ab, each "
+			            "optionally with \",alias\")\n",
+			            value);
+			std::fflush(stdout);
+			return RefreshSkipSetting {};
+		}
+		result.alias = rest == "alias";
+		if (const char* sampling = std::getenv("KYTY_REFRESH_SKIP_VERIFY"); sampling != nullptr) {
+			char*      end   = nullptr;
+			const auto first = std::strtoull(sampling, &end, 10);
+			if (end != sampling && *end == ',') {
+				result.verify_first = static_cast<uint32_t>(std::min<unsigned long long>(first, 1u << 20));
+				result.verify_every = static_cast<uint32_t>(std::clamp<unsigned long long>(
+				    std::strtoull(end + 1, nullptr, 10), 1, 1u << 20));
+			}
+		}
+		static constexpr const char* names[] {"off", "on", "verify", "ab"};
+		std::printf("refresh-skip: mode=%s classes=cover%s", names[static_cast<size_t>(result.mode)],
+		            result.alias ? ",alias (alias is NOT exact: a picture trial)" : "");
+		if (result.mode == Mode::Verify) {
+			std::printf(" verify: cover events are uploaded as always; the first %u and then every "
+			            "%u-th are cleared to alpha 0 before their dispatch and read back after it%s",
+			            result.verify_first, result.verify_every,
+			            result.alias ? "; each alias event is cleared to magenta instead of uploaded"
+			                         : "");
+		} else if (result.mode == Mode::Ab) {
+			std::printf(" skipping only while AbSwitch bit %u is set (its own reader is off)",
+			            Common::AbSwitch::PARTIAL_IMAGE_WRITES);
+		}
+		std::printf("\n");
+		std::fflush(stdout);
+		return result;
+	}();
+	return setting;
+}
+
+// KYTY_REFRESH_SKIP=verify: where a texel of this format holds its alpha.
+struct AlphaBits {
+	uint32_t texel = 0; // Bytes per texel; 0: no alpha the check knows.
+	uint32_t at    = 0; // The byte offset of the little-endian word that holds it,
+	uint32_t bytes = 0; // that word's size,
+	uint64_t mask  = 0; // and the alpha bits in it.
+};
+
+constexpr AlphaBits AlphaBitsOf(vk::Format format) noexcept {
+	switch (format) {
+		case vk::Format::eA2B10G10R10UnormPack32:
+		case vk::Format::eA2R10G10B10UnormPack32: return {4, 0, 4, 0xc0000000u};
+		case vk::Format::eR8G8B8A8Unorm:
+		case vk::Format::eR8G8B8A8Srgb:
+		case vk::Format::eB8G8R8A8Unorm:
+		case vk::Format::eB8G8R8A8Srgb: return {4, 0, 4, 0xff000000u};
+		case vk::Format::eR16G16B16A16Sfloat:
+		case vk::Format::eR16G16B16A16Unorm: return {8, 6, 2, 0xffffu};
+		case vk::Format::eR32G32B32A32Sfloat: return {16, 12, 4, 0xffffffffu};
+		default: return {};
+	}
+}
+
+constexpr bool IsIntegerColor(vk::Format format) noexcept {
+	switch (format) {
+		case vk::Format::eR8Uint:
+		case vk::Format::eR8Sint:
+		case vk::Format::eR8G8Uint:
+		case vk::Format::eR8G8Sint:
+		case vk::Format::eR8G8B8A8Uint:
+		case vk::Format::eR8G8B8A8Sint:
+		case vk::Format::eR16Uint:
+		case vk::Format::eR16Sint:
+		case vk::Format::eR16G16Uint:
+		case vk::Format::eR16G16Sint:
+		case vk::Format::eR16G16B16A16Uint:
+		case vk::Format::eR16G16B16A16Sint:
+		case vk::Format::eR32Uint:
+		case vk::Format::eR32Sint:
+		case vk::Format::eR32G32Uint:
+		case vk::Format::eR32G32Sint:
+		case vk::Format::eR32G32B32A32Uint:
+		case vk::Format::eR32G32B32A32Sint:
+		case vk::Format::eA2B10G10R10UintPack32:
+		case vk::Format::eA2R10G10B10UintPack32: return true;
+		default: return false;
+	}
+}
+
+// KYTY_REFRESH_CENSUS (2026-12-24; handoff/2026-12-23/combat-60/pkg-gpu), read once. "1",
+// "1,<window seconds>" or "1,<window seconds>,<examples per row>" turns the census on (defaults 5
+// and 2; 1..3600 seconds, at most 64 examples). Unset, empty or "0": off, and nothing is printed.
+// Any other value is off as well and prints one line saying so.
+struct RefreshCensusSetting {
+	bool     on       = false;
+	uint32_t seconds  = 5;
+	uint32_t examples = 2;
+};
+
+const RefreshCensusSetting& RefreshCensusEnv() {
+	static const RefreshCensusSetting setting = [] {
+		RefreshCensusSetting result;
+		const char*          value = std::getenv("KYTY_REFRESH_CENSUS");
+		if (value == nullptr || value[0] == '\0' || std::strcmp(value, "0") == 0) {
+			return result;
+		}
+		if (value[0] == '1' && (value[1] == '\0' || value[1] == ',')) {
+			result.on = true;
+			if (value[1] == ',') {
+				char*      end     = nullptr;
+				const auto seconds = std::strtoull(value + 2, &end, 10);
+				if (end != value + 2) {
+					result.seconds =
+					    static_cast<uint32_t>(std::clamp<unsigned long long>(seconds, 1, 3600));
+				}
+				if (*end == ',') {
+					result.examples = static_cast<uint32_t>(
+					    std::min<unsigned long long>(std::strtoull(end + 1, nullptr, 10), 64));
+				}
+			}
+			std::printf("refresh-census: on window_s=%u examples_per_row=%u (it counts and prints; "
+			            "every refresh runs as without it)\n",
+			            result.seconds, result.examples);
+		} else {
+			std::printf("refresh-census: off (KYTY_REFRESH_CENSUS=%s is not 1[,<window seconds>"
+			            "[,<examples per row>]])\n",
+			            value);
+		}
+		std::fflush(stdout);
+		return result;
+	}();
+	return setting;
+}
+
+// Keys of the "refresh-census" lines, in the order of TextureCache::RefreshKind (CensusRefresh
+// checks the size).
+constexpr std::array<const char*, 11> RefreshKindNames {"cpu",    "first", "lost",  "none",
+                                                        "dlonly", "fill1", "fill",  "bind1",
+                                                        "bind",   "copy",  "mixed"};
+constexpr std::array<const char*, 8>  RefreshStageNames {"??", "vs", "ps", "cs",
+                                                         "ms", "ls", "hs", "ds"};
+
+// Build 3: the stage of a row whose user is the pixel shader of the draw that asked.
+constexpr uint8_t RefreshDrawStage = 0xfe;
+
+const char* RefreshStageName(uint8_t stage) {
+	if (stage == RefreshDrawStage) {
+		return "draw-ps";
+	}
+	return stage < RefreshStageNames.size() ? RefreshStageNames[stage] : "-";
+}
+
+// "-": no draw noted. Else what the draw that asked does, a letter per fact, each followed by 0
+// or 1: b blending on a written slot, k the pixel shader can discard, t depth or stencil test, m
+// a written slot has a partial write mask, s the scissor holds the whole image, r one
+// rectangle-list primitive. A draw stores every texel of the target without reading it only with
+// b0 k0 t0 m0 s1 and a primitive that covers the scissor (r1 is the usual full-screen one).
+std::string RefreshDrawText(uint8_t draw) {
+	if ((draw & TextureCache::RefreshDrawKnown) == 0) {
+		return "-";
+	}
+	const auto bit = [&](uint8_t flag) { return (draw & flag) != 0 ? '1' : '0'; };
+	return fmt::format("b{}k{}t{}m{}s{}r{}", bit(TextureCache::RefreshDrawBlend),
+	                   bit(TextureCache::RefreshDrawKill), bit(TextureCache::RefreshDrawTest),
+	                   bit(TextureCache::RefreshDrawMasked), bit(TextureCache::RefreshDrawScissor),
+	                   bit(TextureCache::RefreshDrawRect));
+}
+
+// "s": a sampled (texture) binding; "r", "w", "rw": what the shader does with a storage image;
+// "-": not a shader's image binding (a draw's target, the image heap, internal copies).
+const char* RefreshAccessName(uint8_t access, bool sampled) {
+	if (sampled) {
+		return "s";
+	}
+	switch (access & (TextureCache::RefreshRead | TextureCache::RefreshWritten)) {
+		case TextureCache::RefreshRead | TextureCache::RefreshWritten: return "rw";
+		case TextureCache::RefreshWritten: return "w";
+		case TextureCache::RefreshRead: return "r";
+		default: return "-";
+	}
+}
+
 } // namespace
 
 TextureCache::TextureCache(GraphicContext& graphics, CommandScheduler& scheduler,
@@ -281,6 +578,15 @@ TextureCache::TextureCache(GraphicContext& graphics, CommandScheduler& scheduler
       m_readback_linear_images(Config::ReadbackLinearImagesEnabled()),
       m_readback_tiled_images(Config::ReadbackTiledImagesEnabled()),
       m_readback_storage_images(Config::ReadbackStorageImagesEnabled()) {
+	if (const auto& stale = StaleRefreshEnv(); stale.census) [[unlikely]] {
+		EnableStaleCensus(stale.examples);
+	}
+	if (const auto& census = RefreshCensusEnv(); census.on) [[unlikely]] {
+		EnableRefreshCensus(census.seconds, census.examples);
+	}
+	if (const auto& skip = RefreshSkipEnv(); skip.mode != RefreshSkipMode::Off) [[unlikely]] {
+		EnableRefreshSkip(skip.mode, skip.alias, skip.verify_first, skip.verify_every);
+	}
 	if (m_graphics.CanReportMemoryUsage()) {
 		constexpr int64_t GiB = 1024ll * 1024 * 1024;
 		const auto        budget =
@@ -291,10 +597,22 @@ TextureCache::TextureCache(GraphicContext& graphics, CommandScheduler& scheduler
 		m_critical_gc_memory = static_cast<uint64_t>(
 		    std::max<int64_t>(std::min(budget - 2 * threshold / 10, budget - GiB / 2), 3 * GiB));
 		m_trigger_gc_memory = static_cast<uint64_t>(std::max<int64_t>((budget - threshold) / 2, 0));
+		// KYTY_IMAGE_RECLAIM: from the pressure line on, a freed image is destroyed by its caller
+		// instead of waiting for the reclaim worker. One store; nothing reads it with the switch
+		// off.
+		m_graphics.SetImageReclaimCeiling(m_pressure_gc_memory);
 	}
 }
 
 TextureCache::~TextureCache() {
+	if (m_refresh_skip.mode != RefreshSkipMode::Off) {
+		refresh_skip_on = false; // KYTY_REFRESH_SKIP: no cache reads the hints any more.
+		RefreshSkip::g_reported_mode.store(0);
+	}
+	if (m_refresh_census != nullptr) {
+		refresh_census_on = false; // KYTY_REFRESH_CENSUS: no cache reads refresh_user any more.
+		refresh_user      = {};
+	}
 	m_slot_images.ForEach([&](ImageId id, const Image& image) {
 		if (image.registered) {
 			UnregisterImage(id);
@@ -611,6 +929,976 @@ void TextureCache::TrackImageDownload(ImageId id, Image& image) {
 	}
 }
 
+// KYTY_STALE_REFRESH census (2026-12-23). The functions from here to PrintStaleCensus run only with
+// the mode on (m_stale_refresh != Off, m_stale_census allocated). They read the two caches and
+// write only the census and stdout.
+void TextureCache::EnableStaleCensus(uint32_t examples_per_rule) {
+	m_stale_census                    = std::make_unique<StaleCensus>();
+	m_stale_census->examples_per_rule = examples_per_rule;
+	m_stale_census->window_start_ns   = std::chrono::duration_cast<std::chrono::nanoseconds>(
+	                                        std::chrono::steady_clock::now().time_since_epoch())
+	                                        .count();
+	m_stale_refresh = StaleRefresh::Census;
+	m_path_scopes   = true;
+	m_buffer_cache.EnableGpuWriteHistory();
+}
+
+bool TextureCache::WouldTrackImageDownload(const Image& image) const {
+	const auto& info   = image.info;
+	const auto  texels = static_cast<uint64_t>(info.extent.width) * info.extent.height *
+	                    info.extent.depth * info.resources.layers;
+	return info.IsTiled() ? m_readback_tiled_images && texels <= SmallTiledReadbackTexels
+	                      : m_readback_linear_images;
+}
+
+TextureCache::StaleFlaw TextureCache::StaleOwnerFlaw(ImageId id, const Image& image) const {
+	if (image.depth_id) {
+		return StaleFlaw::StencilPlane;
+	}
+	// The three tests of SafeToDownload, apart for the attribution.
+	if (image.IsBufferModified()) {
+		return StaleFlaw::BufferModified;
+	}
+	if (image.IsCpuDirty()) {
+		return StaleFlaw::CpuDirty;
+	}
+	if (!image.IsGpuModified()) {
+		return StaleFlaw::NotGpuWritten;
+	}
+	if (image.exported) {
+		return StaleFlaw::Exported;
+	}
+	if (image.gpu_write_tick == 0) {
+		return StaleFlaw::CopyOnly;
+	}
+	if (image.track_addr != image.info.data.address ||
+	    image.track_addr_end != image.info.data.End()) {
+		return StaleFlaw::Untracked;
+	}
+	if (m_download_images.contains(id)) {
+		return StaleFlaw::QueuedDownload;
+	}
+	return StaleFlaw::None;
+}
+
+TextureCache::StaleVerdict TextureCache::EvaluateStaleRefresh(ImageId id) {
+	StaleVerdict verdict;
+	const auto&  image = m_slot_images[id];
+	const auto&  info  = image.info;
+	const auto   fail  = [&verdict](StaleRule rule, const char* detail) -> StaleVerdict {
+		verdict.rule   = rule;
+		verdict.detail = detail;
+		return verdict;
+	};
+	// Rule 1: the image itself. The caller has established that it is new (fresh, not GPU-written).
+	if (!image.IsDefinitelyCpuDirty()) {
+		return fail(StaleRule::Ineligible, "not-cpu-dirty");
+	}
+	if (info.IsDepth()) {
+		return fail(StaleRule::Ineligible, "depth");
+	}
+	if (info.IsBlock()) {
+		return fail(StaleRule::Ineligible, "block-compressed");
+	}
+	if (info.IsVolume()) {
+		return fail(StaleRule::Ineligible, "volume");
+	}
+	if (info.samples != 1 || image.backing.samples != 1) {
+		return fail(StaleRule::Ineligible, "multisample");
+	}
+	if (image.backing.image == nullptr) {
+		return fail(StaleRule::Ineligible, "no-native-image");
+	}
+	if (info.metadata.compression != VideoOutCompression::Uncompressed) {
+		return fail(StaleRule::Ineligible, "video-compressed");
+	}
+	if (image.depth_id || !image.stencil_ids.empty()) {
+		return fail(StaleRule::Ineligible, "stencil-link");
+	}
+	if (image.heap_refs.load(std::memory_order_relaxed) != 0u) {
+		return fail(StaleRule::Ineligible, "heap-reference");
+	}
+	if (!(image.backing.usage & vk::ImageUsageFlagBits::eTransferDst)) {
+		return fail(StaleRule::Ineligible, "no-transfer-dst");
+	}
+	// Review D6: a zero-filled target must not reach guest memory through a queued download.
+	if (WouldTrackImageDownload(image)) {
+		return fail(StaleRule::Readback, info.IsTiled() ? "small-tiled-readback" : "linear-readback");
+	}
+	// Rules 2 and 3: the accepted owners over the range, and the DRS twin among them.
+	struct Owner {
+		uint64_t tick  = 0;
+		uint64_t begin = 0;
+		uint64_t end   = 0;
+	};
+	std::vector<Owner> owners;
+	const uint64_t     begin       = info.data.address;
+	const uint64_t     end         = info.data.End();
+	uint64_t           twin_serial = 0;
+	// The newest content among the images over the range whose pixels were copied out (0: none).
+	uint64_t exported_tick = 0;
+	ForEachImageInRegion(begin, end - begin, [&](ImageId other_id, Image& other) {
+		if (other_id == id || !other.registered) {
+			return;
+		}
+		if (other.exported) {
+			// Guest memory or a cached buffer holds content of this tick. Content that arrived by
+			// an image copy has no tick of its own: as new as can be.
+			exported_tick = std::max(exported_tick, other.gpu_write_tick != 0 ? other.gpu_write_tick
+			                                                                 : UINT64_MAX);
+		}
+		const auto flaw     = StaleOwnerFlaw(other_id, other);
+		const bool accepted = flaw == StaleFlaw::None;
+		if (accepted) {
+			owners.push_back({other.gpu_write_tick, std::max(begin, other.info.data.address),
+			                  std::min(end, other.info.data.End())});
+		}
+		// The shape of a DRS twin: the same surface at another extent.
+		if (other.info.data.address != begin || !other.usage.render_target ||
+		    other.info.extent == info.extent || other.info.pixel_format != info.pixel_format ||
+		    other.info.guest_format != info.guest_format || other.info.tile_mode != info.tile_mode ||
+		    other.info.resources != info.resources) {
+			return;
+		}
+		// Keep an accepted one before a rejected one, then the newest write, then the newest image.
+		if (verdict.twin_found &&
+		    (accepted != verdict.twin_accepted
+		         ? !accepted
+		         : other.gpu_write_tick != verdict.twin_tick ? other.gpu_write_tick < verdict.twin_tick
+		                                                     : other.serial < twin_serial)) {
+			return;
+		}
+		verdict.twin_found    = true;
+		verdict.twin_accepted = accepted;
+		verdict.twin_flaw     = flaw;
+		verdict.same_pitch    = other.info.pitch == info.pitch;
+		verdict.twin_width    = other.info.extent.width;
+		verdict.twin_height   = other.info.extent.height;
+		verdict.twin_pitch    = other.info.pitch;
+		verdict.twin_tick     = other.gpu_write_tick;
+		twin_serial           = other.serial;
+	});
+	verdict.owners = static_cast<uint32_t>(owners.size());
+	if (!verdict.twin_accepted) {
+		return fail(owners.empty() ? StaleRule::NoOwner : StaleRule::NoTwin,
+		            verdict.twin_found ? StaleFlawNames[static_cast<size_t>(verdict.twin_flaw)]
+		                               : "no-image-of-twin-shape");
+	}
+	// Rule 4 with review D2: the newest owners first, until they cover every byte; the tick of the
+	// last one added is the oldest content the range can hold. The sweep of CollectDeadAliases.
+	std::sort(owners.begin(), owners.end(),
+	          [](const Owner& a, const Owner& b) { return a.tick > b.tick; });
+	std::vector<std::pair<uint64_t, uint64_t>> cover;
+	bool                                       covered = false;
+	for (const auto& owner: owners) {
+		cover.emplace_back(owner.begin, owner.end);
+		verdict.cover_owners++;
+		verdict.min_tick = owner.tick;
+		std::sort(cover.begin(), cover.end());
+		uint64_t reach = begin;
+		for (const auto& [from, to]: cover) {
+			if (from > reach) {
+				break;
+			}
+			reach = std::max(reach, to);
+		}
+		if (reach >= end) {
+			covered = true;
+			break;
+		}
+	}
+	if (!covered) {
+		return fail(StaleRule::Uncovered, "owners-leave-a-gap");
+	}
+	// Beyond review D1: an exported image is no owner, and when its content is as new as the
+	// covering owners' the copy the refresh would read is not older than they are. A texture
+	// download (DownloadImageMemory) leaves no buffer write for rule 5 to find.
+	if (exported_tick >= verdict.min_tick) {
+		return fail(StaleRule::ExportNewer, "newer-image-was-copied-out");
+	}
+	// Rule 5 with reviews D1 and D2: the write history alone, never the GPU-modified ranges.
+	BufferCache::GpuWriteSince write;
+	const bool newer =
+	    m_buffer_cache.MayHaveGpuWriteSince(begin, end - begin, verdict.min_tick, &write);
+	verdict.write_state = static_cast<uint8_t>(write.state);
+	verdict.write_exact = write.exact;
+	if (!newer) {
+		verdict.rule   = StaleRule::Hit;
+		verdict.detail = "";
+		return verdict;
+	}
+	switch (write.state) {
+		case BufferCache::GpuWriteSince::State::Known:
+			verdict.write_begin     = write.begin;
+			verdict.write_end       = write.end;
+			verdict.write_tick      = write.tick;
+			verdict.write_site      = write.site;
+			verdict.write_pending   = write.pending;
+			verdict.write_at_base   = write.begin == begin;
+			verdict.write_covers    = write.begin <= begin && write.end >= end;
+			verdict.write_same_tick = !write.pending && write.tick == verdict.min_tick;
+			return fail(StaleRule::WriteNewer, write.site);
+		case BufferCache::GpuWriteSince::State::MergeOnly:
+			return fail(StaleRule::WriteMerge, "buffer-merge");
+		default: return fail(StaleRule::WriteUnknown, "history-cannot-tell");
+	}
+}
+
+void TextureCache::CensusFirstUse(ImageId id, bool from_gpu) {
+	static_assert(StalePathNames.size() == static_cast<size_t>(StalePath::Count));
+	static_assert(StaleRuleNames.size() == static_cast<size_t>(StaleRule::Count));
+	static_assert(StaleFlawNames.size() == static_cast<size_t>(StaleFlaw::Count));
+	auto&          census = *m_stale_census;
+	const auto&    image  = m_slot_images[id];
+	const auto&    info   = image.info;
+	const uint64_t bytes  = info.data.size;
+	const auto     path   = static_cast<size_t>(m_stale_path);
+	census.second.path[path].Add(bytes);
+	census.total.path[path].Add(bytes);
+	// P is the predicate of a first use as a colour attachment (design 2); the other paths are
+	// counted with their bytes only (review D7).
+	if (m_stale_path != StalePath::ColorTarget && m_stale_path != StalePath::ColorTargetMeta) {
+		return;
+	}
+	const auto   verdict = EvaluateStaleRefresh(id);
+	const size_t cls     = from_gpu ? 1 : 0;
+	const auto   rule    = static_cast<size_t>(verdict.rule);
+	for (auto* totals: {&census.second, &census.total}) {
+		totals->rule[cls][rule].Add(bytes);
+		switch (verdict.rule) {
+			case StaleRule::Hit:
+				if (verdict.same_pitch) {
+					totals->hit_same_pitch[cls].Add(bytes);
+				}
+				break;
+			case StaleRule::NoOwner:
+			case StaleRule::NoTwin: {
+				const auto flaw = verdict.twin_found ? verdict.twin_flaw : StaleFlaw::None;
+				totals->twin_flaw[static_cast<size_t>(flaw)].Add(bytes);
+				break;
+			}
+			case StaleRule::WriteNewer: {
+				if (verdict.write_at_base) {
+					totals->newer_at_base.Add(bytes);
+				}
+				if (verdict.write_covers) {
+					totals->newer_covers.Add(bytes);
+				}
+				if (verdict.write_same_tick) {
+					totals->newer_same_tick.Add(bytes);
+				}
+				if (verdict.write_pending) {
+					totals->newer_pending.Add(bytes);
+				}
+				auto&  sites = totals->newer_site;
+				size_t slot  = 0;
+				for (; slot + 1 < sites.size(); slot++) {
+					if (sites[slot].site == nullptr) {
+						sites[slot].site = verdict.write_site;
+						break;
+					}
+					if (std::strcmp(sites[slot].site, verdict.write_site) == 0) {
+						break;
+					}
+				}
+				if (sites[slot].site == nullptr) {
+					sites[slot].site = "other";
+				}
+				sites[slot].count.Add(bytes);
+				break;
+			}
+			default: break;
+		}
+	}
+	census.last        = verdict;
+	census.last_serial = image.serial;
+	// The first examples_per_rule distinct images (address, extent) of each outcome.
+	if (census.examples[rule] >= census.examples_per_rule) {
+		return;
+	}
+	uint64_t key = info.data.address * 0x9E3779B97F4A7C15ull;
+	key ^= ((uint64_t {info.extent.width} << 32u) | info.extent.height) * 0xC2B2AE3D27D4EB4Full;
+	key ^= (uint64_t {rule} + 1u) * 0x165667B19E3779F9ull;
+	if (!census.examples_seen.insert(key).second) {
+		return;
+	}
+	census.examples[rule]++;
+	const auto unix_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+	                         std::chrono::system_clock::now().time_since_epoch())
+	                         .count();
+	std::string line = fmt::format(
+	    "stale-refresh-ex: unix_ms={} rule={} path={} class={} addr={:#x} size={:#x} "
+	    "extent={}x{}x{} levels={} layers={} pitch={} fmt={} guest_fmt={} tile={} detail={} "
+	    "owners={} cover={} min_tick={} tick={}",
+	    static_cast<long long>(unix_ms), StaleRuleNames[rule], StalePathNames[path],
+	    from_gpu ? "buf" : "cpu", info.data.address, info.data.size, info.extent.width,
+	    info.extent.height, info.extent.depth, info.resources.levels, info.resources.layers,
+	    info.pitch, vk::to_string(info.pixel_format), static_cast<uint32_t>(info.guest_format),
+	    static_cast<uint32_t>(info.tile_mode), verdict.detail[0] != '\0' ? verdict.detail : "-",
+	    verdict.owners, verdict.cover_owners, verdict.min_tick, m_scheduler.CurrentTick());
+	if (verdict.twin_found) {
+		line += fmt::format(
+		    " twin={}x{} twin_pitch={} twin_tick={} twin_state={} same_pitch={}", verdict.twin_width,
+		    verdict.twin_height, verdict.twin_pitch, verdict.twin_tick,
+		    verdict.twin_accepted ? "accepted"
+		                          : StaleFlawNames[static_cast<size_t>(verdict.twin_flaw)],
+		    verdict.same_pitch ? 1 : 0);
+	} else {
+		line += " twin=absent";
+	}
+	if (verdict.rule == StaleRule::Hit || verdict.rule == StaleRule::WriteUnknown ||
+	    verdict.rule == StaleRule::WriteNewer || verdict.rule == StaleRule::WriteMerge) {
+		line += fmt::format(" write={} exact={}", StaleWriteNames[verdict.write_state],
+		                    verdict.write_exact ? 1 : 0);
+	} else {
+		line += " write=notasked";
+	}
+	if (verdict.rule == StaleRule::WriteNewer) {
+		line += fmt::format(" site={} write_range=[{:#x},{:#x}) write_tick={} pending={} "
+		                    "at_base={} covers={} same_tick={}",
+		                    verdict.write_site, verdict.write_begin, verdict.write_end,
+		                    verdict.write_tick, verdict.write_pending ? 1 : 0,
+		                    verdict.write_at_base ? 1 : 0, verdict.write_covers ? 1 : 0,
+		                    verdict.write_same_tick ? 1 : 0);
+	}
+	std::printf("%s\n", line.c_str());
+	std::fflush(stdout);
+}
+
+void TextureCache::PrintStaleCensus(bool force) {
+	auto&      census = *m_stale_census;
+	const auto now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+	                        std::chrono::steady_clock::now().time_since_epoch())
+	                        .count();
+	if (!force && now_ns - census.window_start_ns < 1'000'000'000ll) {
+		return;
+	}
+	const double seconds   = static_cast<double>(now_ns - census.window_start_ns) / 1e9;
+	census.window_start_ns = now_ns;
+	const auto unix_ms     = std::chrono::duration_cast<std::chrono::milliseconds>(
+	                             std::chrono::system_clock::now().time_since_epoch())
+	                             .count();
+	constexpr double MiB    = 1024.0 * 1024.0;
+	const auto&      totals = census.second;
+	std::string      line;
+	// Every count is <images>/<MiB of guest bytes> for the window of `s` seconds.
+	const auto add = [&line](const char* prefix, const char* key, const StaleCount& count) {
+		line += fmt::format(" {}{}={}/{:.1f}", prefix, key, count.n,
+		                    static_cast<double>(count.bytes) / MiB);
+	};
+	const auto sum = [](const auto& counts) {
+		StaleCount total;
+		for (const auto& count: counts) {
+			total.n += count.n;
+			total.bytes += count.bytes;
+		}
+		return total;
+	};
+	// First refreshes of never-filled images, all paths and by path.
+	add("", "first", sum(totals.path));
+	for (size_t i = 0; i < totals.path.size(); i++) {
+		add("", StalePathNames[i], totals.path[i]);
+	}
+	// The colour-target ones (rt + rtmeta) by P's outcome: cpu. were CPU-dirty only, buf. were
+	// buffer-modified (the tex_refresh_gpu_mb class). h: hit bytes over candidate bytes.
+	uint64_t hit_bytes  = 0;
+	uint64_t cand_bytes = 0;
+	for (size_t cls = 0; cls < totals.rule.size(); cls++) {
+		const char* prefix = cls == 0 ? "cpu." : "buf.";
+		const auto  cand   = sum(totals.rule[cls]);
+		const auto& hit    = totals.rule[cls][static_cast<size_t>(StaleRule::Hit)];
+		add(prefix, "cand", cand);
+		for (size_t i = 0; i < totals.rule[cls].size(); i++) {
+			add(prefix, StaleRuleNames[i], totals.rule[cls][i]);
+		}
+		add(prefix, "hit_samepitch", totals.hit_same_pitch[cls]);
+		line += fmt::format(" {}h={:.3f}", prefix,
+		                    cand.bytes != 0 ? static_cast<double>(hit.bytes) /
+		                                          static_cast<double>(cand.bytes)
+		                                    : 0.0);
+		hit_bytes += hit.bytes;
+		cand_bytes += cand.bytes;
+	}
+	line += fmt::format(" h={:.3f}", cand_bytes != 0 ? static_cast<double>(hit_bytes) /
+	                                                       static_cast<double>(cand_bytes)
+	                                                 : 0.0);
+	// noowner + notwin by the state of the newest image of a twin's shape.
+	for (size_t i = 0; i < totals.twin_flaw.size(); i++) {
+		add("twin_", StaleFlawNames[i], totals.twin_flaw[i]);
+	}
+	// wnewer by what the newest write is; the groups overlap.
+	add("", "wnewer_base", totals.newer_at_base);
+	add("", "wnewer_cover", totals.newer_covers);
+	add("", "wnewer_sametick", totals.newer_same_tick);
+	add("", "wnewer_pending", totals.newer_pending);
+	std::printf("stale-refresh: unix_ms=%lld s=%.2f%s\n", static_cast<long long>(unix_ms), seconds,
+	            line.c_str());
+	if (totals.newer_site[0].site != nullptr) {
+		// wnewer by the origin of the newest write (BufferWriteOrigin::site).
+		line.clear();
+		for (const auto& site: totals.newer_site) {
+			if (site.site != nullptr) {
+				add("", site.site, site.count);
+			}
+		}
+		std::printf("stale-refresh-writes: unix_ms=%lld%s\n", static_cast<long long>(unix_ms),
+		            line.c_str());
+	}
+	std::fflush(stdout);
+	census.second = {};
+}
+
+// KYTY_REFRESH_CENSUS (2026-12-24). The functions from here to NoteRefreshCensusFlip run only with
+// the census on (m_refresh_census allocated). They read the two caches and write only the census
+// and stdout.
+void TextureCache::EnableRefreshSkip(RefreshSkipMode mode, bool alias, uint32_t verify_first,
+                                     uint32_t verify_every) {
+	m_refresh_skip              = {};
+	m_refresh_skip.mode         = mode;
+	m_refresh_skip.alias        = alias && mode != RefreshSkipMode::Off;
+	m_refresh_skip.verify_first = verify_first;
+	m_refresh_skip.verify_every = std::max(verify_every, 1u);
+	m_cover_hint                = {};
+	refresh_skip_on             = mode != RefreshSkipMode::Off;
+	if (m_refresh_skip.alias) {
+		m_path_scopes = true; // The alias class reads m_stale_path.
+	}
+	RefreshSkip::g_reported_mode.store(
+	    static_cast<uint8_t>(static_cast<uint8_t>(mode) | (m_refresh_skip.alias ? 4u : 0u)));
+}
+
+bool TextureCache::TryRefreshSkip(ImageId id, Image& image) {
+	using Counter = Common::DebugCounters::Counter;
+	auto&       skip     = m_refresh_skip;
+	const auto& info     = image.info;
+	const bool  from_gpu = image.IsBufferModified();
+	// One color plane with a native image of its own.
+	const bool plain = !image.depth_id && image.backing.image != nullptr &&
+	                   image.backing.samples == 1 && !info.IsDepth() && !info.HasStencil();
+	auto        cls     = RefreshSkipClass::None;
+	const char* refused = nullptr;
+	if (m_cover_hint.image && m_cover_hint.image == id) {
+		if (!plain || info.resources.levels != 1 || info.resources.layers != 1 ||
+		    info.extent.depth != 1) {
+			refused = "not one plain 2D level";
+		} else if (m_cover_hint.width < info.extent.width ||
+		           m_cover_hint.height < info.extent.height) {
+			refused = "the dispatch grid is smaller than the image";
+		} else {
+			cls = RefreshSkipClass::Cover;
+		}
+	} else if (skip.alias && plain && from_gpu && !image.IsCpuDirty() &&
+	           image.buffer_sources == GpuSourceBinding &&
+	           image.gpu_write_seq > image.refresh_gpu_seq) {
+		switch (m_stale_path) {
+			case StalePath::ColorTarget: cls = RefreshSkipClass::AliasTarget; break;
+			case StalePath::ColorTargetMeta: cls = RefreshSkipClass::AliasMeta; break;
+			case StalePath::Storage:
+				if (refresh_user.access == RefreshWritten) {
+					cls = RefreshSkipClass::AliasStorage;
+				}
+				break;
+			default: break;
+		}
+	}
+	static constexpr const char* names[] {"none", "cover", "alias-rt", "alias-rtmeta",
+	                                      "alias-storage"};
+	const auto line = [&](const char* what) {
+		if (skip.lines < 48) {
+			skip.lines++;
+			std::printf("refresh-skip: %s image=0x%" PRIx64 " %ux%u fmt=%s bytes=%" PRIu64
+			            " after=%s sources=%u covered=%ux%u\n",
+			            what, info.data.address, info.extent.width, info.extent.height,
+			            vk::to_string(image.backing.format).c_str(), info.data.size,
+			            from_gpu ? "gpu-writes" : "cpu-writes", image.buffer_sources,
+			            m_cover_hint.width, m_cover_hint.height);
+			std::fflush(stdout);
+		}
+	};
+	if (cls == RefreshSkipClass::None) {
+		if (refused != nullptr) {
+			line(fmt::format("cover refused ({})", refused).c_str());
+		}
+		return false;
+	}
+	const bool cover = cls == RefreshSkipClass::Cover;
+	if (skip.mode == RefreshSkipMode::Verify && cover) {
+		// The upload runs. A sampled event is cleared after it and read back after the dispatch.
+		const auto n       = skip.cover_events++;
+		const bool sampled = n < skip.verify_first ||
+		                     (n - skip.verify_first) % skip.verify_every == 0;
+		if (sampled && !skip.verify_image && m_cover_hint.alpha_one &&
+		    AlphaBitsOf(image.backing.format).texel != 0) {
+			skip.poison_next = true;
+			line("cover verify sample (upload, clear to alpha 0, read back after the dispatch)");
+		} else if (sampled && !skip.verify_image) {
+			line("cover verify CANNOT check this event (no constant alpha, or a format whose "
+			     "alpha the check does not know)");
+		}
+		return false;
+	}
+	if (skip.mode == RefreshSkipMode::Ab &&
+	    !Common::AbSwitch::Enabled(Common::AbSwitch::PARTIAL_IMAGE_WRITES)) {
+		return false;
+	}
+	if (skip.mode == RefreshSkipMode::Verify) {
+		// Alias: a reader of what the writer leaves alone is to show in the picture.
+		PoisonImage(image, true);
+		line(fmt::format("{} cleared to magenta instead of uploaded", names[static_cast<size_t>(cls)])
+		         .c_str());
+	} else {
+		line(fmt::format("{} upload left out", names[static_cast<size_t>(cls)]).c_str());
+	}
+	static constexpr Counter counters[] {Counter::Count, Counter::RefreshSkipCoverBytes,
+	                                     Counter::RefreshSkipAliasTargetBytes,
+	                                     Counter::RefreshSkipAliasMetaBytes,
+	                                     Counter::RefreshSkipAliasStorageBytes};
+	Common::DebugCounters::Add(counters[static_cast<size_t>(cls)], info.data.size);
+	Common::DebugCounters::Add(Counter::RefreshSkips);
+	image.ClearBufferModified();
+	image.buffer_sources  = 0;
+	image.refresh_gpu_seq = image.gpu_write_seq;
+	if (m_stale_refresh != StaleRefresh::Off) [[unlikely]] {
+		image.fresh = false;
+	}
+	return true;
+}
+
+void TextureCache::PoisonImage(Image& image, bool loud) {
+	m_scheduler.EndRendering();
+	const auto command = m_scheduler.Current().Handle();
+	image.Transit(vk::ImageLayout::eTransferDstOptimal, vk::AccessFlagBits2::eTransferWrite, {},
+	              command);
+	vk::ClearColorValue color {}; // All bits zero: alpha 0 in every format.
+	if (loud && IsIntegerColor(image.backing.format)) {
+		color.uint32[0] = color.uint32[2] = color.uint32[3] = 0xffu;
+	} else if (loud) {
+		color.float32[0] = color.float32[2] = color.float32[3] = 1.0f;
+	}
+	const vk::ImageSubresourceRange range {vk::ImageAspectFlagBits::eColor, 0,
+	                                       VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS};
+	command.clearColorImage(image.backing.image, vk::ImageLayout::eTransferDstOptimal, &color, 1,
+	                        &range);
+	image.content_serial++;
+}
+
+void TextureCache::VerifyRefreshCover() {
+	std::scoped_lock lock {m_lock};
+	const auto       id = std::exchange(m_refresh_skip.verify_image, ImageId {});
+	if (!id) {
+		return;
+	}
+	auto&          image  = m_slot_images[id];
+	const auto     alpha  = AlphaBitsOf(image.backing.format);
+	const auto     extent = image.info.extent;
+	const uint64_t texels = static_cast<uint64_t>(extent.width) * extent.height;
+	const uint64_t size   = texels * alpha.texel;
+	EXIT_IF(alpha.texel == 0 || size == 0);
+	auto download = m_buffer_cache.GetUtilityBuffer(MemoryUsage::Download).MapDownload(size, 16);
+	const vk::BufferImageCopy copy {download.offset, 0, 0,
+	                                {vk::ImageAspectFlagBits::eColor, 0, 0, 1},
+	                                {0, 0, 0},
+	                                {extent.width, extent.height, 1}};
+	image.Download({&copy, 1}, download.buffer->Handle(), download.offset, size);
+	// Not a priority operation: it writes no guest memory, so no unmap has to wait for it.
+	m_scheduler.DeferOperation([download = std::move(download), size, texels, alpha, extent,
+	                            address = image.info.data.address] {
+		using Counter = Common::DebugCounters::Counter;
+		download.buffer->Invalidate(download.offset, size);
+		uint64_t unstored = 0;
+		uint64_t first    = UINT64_MAX;
+		for (uint64_t texel = 0; texel < texels; texel++) {
+			uint64_t word = 0;
+			std::memcpy(&word, download.mapped + texel * alpha.texel + alpha.at, alpha.bytes);
+			if ((word & alpha.mask) == 0) {
+				first = std::min(first, texel);
+				unstored++;
+			}
+		}
+		Common::DebugCounters::Add(Counter::RefreshSkipVerified);
+		static std::atomic<uint32_t> good_lines {0};
+		static std::atomic<uint32_t> bad_lines {0};
+		if (unstored != 0) {
+			Common::DebugCounters::Add(Counter::RefreshSkipVerifyBad);
+			if (bad_lines.fetch_add(1, std::memory_order_relaxed) < 64) {
+				std::printf("refresh-skip: VERIFY BAD image=0x%" PRIx64 " %ux%u texels=%" PRIu64
+				            " not stored by the dispatch=%" PRIu64 " first at (%" PRIu64 ",%" PRIu64
+				            ")\n",
+				            address, extent.width, extent.height, texels, unstored,
+				            first % extent.width, first / extent.width);
+				std::fflush(stdout);
+			}
+		} else if (good_lines.fetch_add(1, std::memory_order_relaxed) < 8) {
+			std::printf("refresh-skip: verify ok image=0x%" PRIx64 " %ux%u: all %" PRIu64
+			            " texels were stored by the dispatch\n",
+			            address, extent.width, extent.height, texels);
+			std::fflush(stdout);
+		}
+	});
+}
+
+void TextureCache::EnableRefreshCensus(uint32_t window_seconds, uint32_t examples) {
+	m_refresh_census                  = std::make_unique<RefreshCensus>();
+	m_refresh_census->window_seconds  = window_seconds;
+	m_refresh_census->examples        = examples;
+	m_refresh_census->window_start_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+	                                        std::chrono::steady_clock::now().time_since_epoch())
+	                                        .count();
+	m_path_scopes     = true;
+	refresh_census_on = true;
+	m_buffer_cache.EnableWriteNotes();
+}
+
+void TextureCache::CensusRefresh(ImageId id, bool from_gpu) {
+	static_assert(RefreshKindNames.size() == static_cast<size_t>(RefreshKind::Count));
+	auto&          census = *m_refresh_census;
+	const auto&    image  = m_slot_images[id];
+	const auto&    info   = image.info;
+	const uint64_t begin  = info.data.address;
+	const uint64_t size   = info.data.size;
+	RefreshEvent   event;
+	auto&          key = event.key;
+	key.address        = begin;
+	key.width          = info.extent.width;
+	key.height         = info.extent.height;
+	key.depth          = info.extent.depth;
+	key.layers         = info.resources.layers;
+	key.format         = info.pixel_format;
+	key.tiled          = info.IsTiled();
+	key.from_gpu       = from_gpu;
+	key.path           = static_cast<uint8_t>(m_stale_path);
+	key.user_shader    = refresh_user.shader;
+	key.user_stage     = refresh_user.stage;
+	key.user_access    = refresh_user.access;
+	const bool target_path =
+	    m_stale_path == StalePath::ColorTarget || m_stale_path == StalePath::ColorTargetMeta;
+	if (target_path && refresh_draw.set) {
+		// Build 3: the draw decides whether an exact form exists for this row.
+		const auto& draw    = refresh_draw;
+		uint32_t    written = 0; // Slots with a write bit.
+		bool        partial = false;
+		for (uint32_t slot = 0; slot < 8; slot++) {
+			const auto bits = (draw.mask >> (slot * 4u)) & 0xfu;
+			written |= bits != 0 ? 1u << slot : 0u;
+			partial  = partial || (bits != 0 && bits != 0xfu);
+		}
+		key.draw = RefreshDrawKnown;
+		key.draw |= (draw.blend & written) != 0 ? RefreshDrawBlend : 0;
+		key.draw |= draw.kill ? RefreshDrawKill : 0;
+		key.draw |= draw.depth_test || draw.stencil ? RefreshDrawTest : 0;
+		key.draw |= draw.scissor[0] <= 0 && draw.scissor[1] <= 0 &&
+		                    draw.scissor[2] >= static_cast<int32_t>(info.extent.width) &&
+		                    draw.scissor[3] >= static_cast<int32_t>(info.extent.height)
+		                ? RefreshDrawScissor
+		                : 0;
+		key.draw |= draw.rect_list && draw.count <= 4 && draw.instances <= 1 ? RefreshDrawRect : 0;
+		key.draw |= partial ? RefreshDrawMasked : 0;
+		if (key.user_shader == 0) {
+			key.user_shader = draw.ps;
+			key.user_stage  = RefreshDrawStage;
+		}
+	}
+	event.serial       = image.serial;
+	event.size         = size;
+	event.flip         = census.flips;
+	const auto known   = census.images.find(image.serial);
+	event.first        = known == census.images.end();
+	BufferCache::RangeWrites writes;
+	if (!event.first) {
+		const auto& stamp   = known->second;
+		event.flips_since   = census.flips - stamp.flip;
+		event.image_written = image.gpu_write_seq != stamp.gpu_write_seq;
+		event.image_copied  = image.content_serial != stamp.content_serial;
+		if (from_gpu) {
+			writes = m_buffer_cache.WritesIntoRange(begin, begin + size, stamp.write_total);
+		}
+	}
+	event.content     = writes.content;
+	event.fills       = writes.fills;
+	event.bindings    = writes.bindings;
+	event.copies      = writes.copies;
+	event.others      = writes.others;
+	event.downloads   = writes.downloads;
+	event.merges      = writes.merges;
+	event.lost        = writes.lost;
+	event.approximate = writes.approximate;
+	event.hull_lo     = writes.lo;
+	event.hull_hi     = writes.hi;
+	event.union_bytes = writes.union_bytes;
+	event.whole       = writes.content != 0 && writes.union_bytes == size;
+	auto kind         = RefreshKind::Mixed;
+	if (!from_gpu) {
+		kind = RefreshKind::Cpu;
+	} else if (event.first) {
+		kind = RefreshKind::First;
+	} else if (writes.lost) {
+		kind = RefreshKind::Lost;
+	} else if (writes.content == 0) {
+		kind = writes.downloads != 0 ? RefreshKind::DownloadOnly : RefreshKind::None;
+	} else if (writes.fills == writes.content) {
+		kind = writes.content == 1 && event.whole ? RefreshKind::Fill1 : RefreshKind::Fill;
+	} else if (writes.bindings == writes.content) {
+		kind = writes.content == 1 ? RefreshKind::Bind1 : RefreshKind::Bind;
+	} else if (writes.copies == writes.content) {
+		kind = RefreshKind::Copy;
+	}
+	key.kind = static_cast<uint8_t>(kind);
+	if (writes.content != 0) {
+		key.writer       = writes.newest[0].writer;
+		key.input        = writes.newest[0].input;
+		key.fill_words   = writes.newest[0].fill_words;
+		key.fill_value   = writes.newest[0].fill_value;
+		event.write_size = writes.newest[0].end - writes.newest[0].begin;
+	}
+	// The other views of the same bytes: registered images over the range.
+	std::string other_text;
+	ForEachImageInRegion(begin, size, [&](ImageId other_id, Image& other) {
+		if (other_id == id || !other.registered) {
+			return;
+		}
+		event.other_images++;
+		event.same_base += other.info.data.address == begin ? 1u : 0u;
+		if (event.other_images <= 2) {
+			other_text += fmt::format(
+			    " other{}=0x{:x}+0x{:x}:{}x{}:{}:{}{}{}", event.other_images - 1,
+			    other.info.data.address, other.info.data.size, other.info.extent.width,
+			    other.info.extent.height, vk::to_string(other.info.pixel_format),
+			    other.IsGpuModified() ? "G" : "-", other.IsBufferModified() ? "B" : "-",
+			    other.IsCpuDirty() ? "C" : "-");
+		}
+	});
+
+	census.events++;
+	(from_gpu ? census.gpu_bytes : census.cpu_bytes) += size;
+	census.last = event;
+	const auto add = [&](std::map<RefreshRowKey, RefreshRow>& rows) {
+		auto row_key = key;
+		if (!rows.contains(row_key) && rows.size() >= RefreshCensus::MaxRows) {
+			row_key          = {};
+			row_key.from_gpu = from_gpu; // The overflow rows: address 0.
+			row_key.kind     = key.kind;
+		}
+		auto& row = rows[row_key];
+		row.n++;
+		row.bytes += size;
+		if (writes.content != 0) {
+			const uint64_t hull = writes.hi - writes.lo;
+			row.hull_bytes     += hull;
+			row.union_bytes    += writes.union_bytes;
+			row.min_hull        = std::min(row.min_hull, hull);
+			row.max_hull        = std::max(row.max_hull, hull);
+			row.write_size      = event.write_size;
+		}
+		row.writes        += writes.content;
+		row.downloads     += writes.downloads;
+		row.merges        += writes.merges;
+		row.whole         += event.whole ? 1u : 0u;
+		row.image_written += event.image_written ? 1u : 0u;
+		row.image_copied  += event.image_copied ? 1u : 0u;
+		row.approximate   += event.approximate ? 1u : 0u;
+		row.flips_since   += event.flips_since;
+		row.other_images   = std::max(row.other_images, event.other_images);
+		row.same_base      = std::max(row.same_base, event.same_base);
+	};
+	add(census.rows);
+	add(census.total);
+
+	// The first events of every row, in full.
+	if (census.examples == 0) {
+		return;
+	}
+	const bool large = size >= RefreshCensus::ExampleLargeBytes;
+	if (large && census.flips / RefreshCensus::ExampleEpochFlips != census.examples_epoch) {
+		census.examples_epoch = census.flips / RefreshCensus::ExampleEpochFlips;
+		census.examples_large.clear();
+	}
+	auto& counted = large ? census.examples_large : census.examples_printed;
+	auto  printed = counted.find(key);
+	if (printed == counted.end()) {
+		if (counted.size() >= RefreshCensus::MaxRows) {
+			return;
+		}
+		printed = counted.emplace(key, 0u).first;
+	}
+	if (printed->second >= census.examples) {
+		return;
+	}
+	printed->second++;
+	const auto unix_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+	                         std::chrono::system_clock::now().time_since_epoch())
+	                         .count();
+	std::string text = fmt::format(
+	    "refresh-census-ex: unix_ms={} flip={} img=0x{:x} size=0x{:x} {}x{}x{} layers={} fmt={} {} "
+	    "serial={} src={} kind={} path={} user={}:{:016x} access={} since_flips={} "
+	    "img_written={} img_copied={}",
+	    unix_ms, event.flip, begin, size, key.width, key.height, key.depth, key.layers,
+	    vk::to_string(key.format), key.tiled ? "tiled" : "linear", event.serial,
+	    from_gpu ? "gpu" : "cpu", RefreshKindNames[key.kind], StalePathNames[key.path],
+	    RefreshStageName(key.user_stage), key.user_shader,
+	    RefreshAccessName(key.user_access, m_stale_path == StalePath::Texture),
+	    event.first ? std::string("first") : std::to_string(event.flips_since),
+	    event.image_written ? 1 : 0, event.image_copied ? 1 : 0);
+	text += fmt::format(" draw={}", RefreshDrawText(key.draw));
+	if (target_path && refresh_draw.set) {
+		const auto& draw = refresh_draw;
+		text += fmt::format(" draw:vs={:016x}:ps={:016x}:prim={}:n={}:inst={}:mask=0x{:x}:"
+		                    "blend=0x{:x}:kill={}:z={}:s={}:sc=[{},{},{},{}]:vp=[{:.1f},{:.1f},"
+		                    "{:.1f},{:.1f}]",
+		                    draw.vs, draw.ps, draw.prim, draw.count, draw.instances, draw.mask,
+		                    draw.blend, draw.kill ? 1 : 0, draw.depth_test ? 1 : 0,
+		                    draw.stencil ? 1 : 0, draw.scissor[0], draw.scissor[1], draw.scissor[2],
+		                    draw.scissor[3], draw.viewport[0], draw.viewport[1], draw.viewport[2],
+		                    draw.viewport[3]);
+	}
+	if (from_gpu && !event.first) {
+		text += fmt::format(" writes={} fills={} binds={} copies={} others={} dl={} merges={} "
+		                    "lost={}",
+		                    writes.content, writes.fills, writes.bindings, writes.copies,
+		                    writes.others, writes.downloads, writes.merges, writes.lost ? 1 : 0);
+		if (writes.content != 0) {
+			text += fmt::format(" hull=+0x{:x}..+0x{:x} union=0x{:x}{} whole={}", writes.lo - begin,
+			                    writes.hi - begin, writes.union_bytes,
+			                    writes.approximate ? "(approx)" : "", event.whole ? 1 : 0);
+		}
+		for (size_t i = 0; i < writes.newest.size() && writes.newest[i].end != 0; i++) {
+			const auto& write = writes.newest[i];
+			// Relative to the image: a write may begin before it.
+			text += write.begin >= begin
+			            ? fmt::format(" w{}={}:+0x{:x}", i, write.site, write.begin - begin)
+			            : fmt::format(" w{}={}:-0x{:x}", i, write.site, begin - write.begin);
+			text += fmt::format("+0x{:x}:writer={:016x}:input=0x{:x}:packet={}", write.end - write.begin,
+			                    write.writer, write.input, write.packet);
+			if (write.fill_words != 0) {
+				text += fmt::format(":ufill={}x0x{:08x}", write.fill_words, write.fill_value);
+			}
+		}
+	}
+	text += fmt::format(" others={} same_base={}{}\n", event.other_images, event.same_base,
+	                    other_text);
+	std::fputs(text.c_str(), stdout);
+	std::fflush(stdout);
+}
+
+void TextureCache::CensusRefreshDone(const Image& image) {
+	auto& census = *m_refresh_census;
+	if (census.images.size() >= RefreshCensus::MaxImages && !census.images.contains(image.serial)) {
+		// Images that were not refreshed for a minute of flips: gone, or not of interest. One that
+		// comes back counts as "first" once.
+		std::erase_if(census.images,
+		              [&](const auto& entry) { return entry.second.flip + 3600 < census.flips; });
+		if (census.images.size() >= RefreshCensus::MaxImages) {
+			census.images.clear();
+		}
+	}
+	census.images[image.serial] = {m_buffer_cache.GpuWriteTotal(), image.gpu_write_seq,
+	                               image.content_serial, census.flips};
+}
+
+void TextureCache::PrintRefreshCensus(bool force) {
+	auto&      census = *m_refresh_census;
+	const auto now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+	                        std::chrono::steady_clock::now().time_since_epoch())
+	                        .count();
+	if (!force &&
+	    now_ns - census.window_start_ns < static_cast<int64_t>(census.window_seconds) * 1'000'000'000ll) {
+		return;
+	}
+	const double seconds   = static_cast<double>(now_ns - census.window_start_ns) / 1e9;
+	const auto   flips     = census.flips - census.window_flip;
+	census.window_start_ns = now_ns;
+	census.window_flip     = census.flips;
+	census.lines++;
+	const auto unix_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+	                         std::chrono::system_clock::now().time_since_epoch())
+	                         .count();
+	constexpr double MiB = 1024.0 * 1024.0;
+	// Per flip; with no flip in the window (a loading screen, a test) per window.
+	const double per = flips != 0 ? static_cast<double>(flips) : 1.0;
+	std::array<uint64_t, static_cast<size_t>(RefreshKind::Count)> kind_bytes {};
+	uint64_t gpu_bytes = 0;
+	uint64_t cpu_bytes = 0;
+	uint64_t events    = 0;
+	std::vector<std::pair<RefreshRowKey, RefreshRow>> sorted(census.rows.begin(), census.rows.end());
+	for (const auto& [key, row]: sorted) {
+		kind_bytes[key.kind] += row.bytes;
+		(key.from_gpu ? gpu_bytes : cpu_bytes) += row.bytes;
+		events += row.n;
+	}
+	std::sort(sorted.begin(), sorted.end(),
+	          [](const auto& a, const auto& b) { return a.second.bytes > b.second.bytes; });
+	std::string text = fmt::format(
+	    "refresh-census: unix_ms={} flip={} flips={} seconds={:.2f} refreshes={} rows={} "
+	    "gpu_mb_per_flip={:.2f} cpu_mb_per_flip={:.2f} |",
+	    unix_ms, census.flips, flips, seconds, events, sorted.size(),
+	    static_cast<double>(gpu_bytes) / MiB / per, static_cast<double>(cpu_bytes) / MiB / per);
+	for (size_t i = 0; i < kind_bytes.size(); i++) {
+		if (kind_bytes[i] != 0) {
+			text += fmt::format(" {}={:.2f}", RefreshKindNames[i],
+			                    static_cast<double>(kind_bytes[i]) / MiB / per);
+		}
+	}
+	text += "\n";
+	constexpr size_t MaxPrinted = 32;
+	for (size_t i = 0; i < sorted.size() && i < MaxPrinted; i++) {
+		const auto& [key, row] = sorted[i];
+		const double n          = static_cast<double>(row.n);
+		const double image_size = static_cast<double>(row.bytes) / n;
+		text += fmt::format(
+		    "refresh-census-row: unix_ms={} img=0x{:x} {}x{}x{} layers={} fmt={} {} src={} kind={} "
+		    "n={} per_flip={:.2f} mb_per_flip={:.2f} path={} user={}:{:016x} access={}",
+		    unix_ms, key.address, key.width, key.height, key.depth, key.layers,
+		    vk::to_string(key.format), key.tiled ? "tiled" : "linear", key.from_gpu ? "gpu" : "cpu",
+		    RefreshKindNames[key.kind], row.n, n / per, static_cast<double>(row.bytes) / MiB / per,
+		    StalePathNames[key.path], RefreshStageName(key.user_stage), key.user_shader,
+		    RefreshAccessName(key.user_access,
+		                      key.path == static_cast<uint8_t>(StalePath::Texture)));
+		text += fmt::format(" draw={}", RefreshDrawText(key.draw));
+		if (row.writes != 0) {
+			text += fmt::format(
+			    " hull_pct={:.1f} hull_min_pct={:.1f} hull_max_pct={:.1f} union_pct={:.1f} "
+			    "whole={} writes_per={:.2f} writer={:016x} input=0x{:x} wsize=0x{:x}",
+			    100.0 * static_cast<double>(row.hull_bytes) / static_cast<double>(row.bytes),
+			    100.0 * static_cast<double>(row.min_hull) / image_size,
+			    100.0 * static_cast<double>(row.max_hull) / image_size,
+			    100.0 * static_cast<double>(row.union_bytes) / static_cast<double>(row.bytes),
+			    row.whole, static_cast<double>(row.writes) / n, key.writer, key.input,
+			    row.write_size);
+			// The newest writer is a proven uniform buffer fill: <words>x<value>.
+			text += key.fill_words != 0
+			            ? fmt::format(" ufill={}x0x{:08x}", key.fill_words, key.fill_value)
+			            : std::string(" ufill=-");
+		}
+		text += fmt::format(" dl={} merges={} img_written={} img_copied={} approx={} "
+		                    "since_flips={:.2f} others={} same_base={}\n",
+		                    row.downloads, row.merges, row.image_written, row.image_copied,
+		                    row.approximate, static_cast<double>(row.flips_since) / n,
+		                    row.other_images, row.same_base);
+	}
+	if (sorted.size() > MaxPrinted) {
+		uint64_t rest_bytes = 0;
+		uint64_t rest_n     = 0;
+		for (size_t i = MaxPrinted; i < sorted.size(); i++) {
+			rest_bytes += sorted[i].second.bytes;
+			rest_n     += sorted[i].second.n;
+		}
+		text += fmt::format("refresh-census-rest: unix_ms={} rows={} n={} mb_per_flip={:.2f}\n",
+		                    unix_ms, sorted.size() - MaxPrinted, rest_n,
+		                    static_cast<double>(rest_bytes) / MiB / per);
+	}
+	std::fputs(text.c_str(), stdout);
+	std::fflush(stdout);
+	census.rows.clear();
+}
+
+void TextureCache::NoteRefreshCensusFlip() {
+	std::scoped_lock lock {m_lock};
+	if (m_refresh_census == nullptr) {
+		return;
+	}
+	m_refresh_census->flips++;
+	PrintRefreshCensus(false);
+}
+
 void TextureCache::ValidateImageDesc(const ImageDesc& desc) const {
 	ImageOps::Validate(desc.info);
 	if (desc.view_info.format == vk::Format::eUndefined || desc.view_info.level_count == 0 ||
@@ -636,6 +1924,7 @@ void TextureCache::ValidateImageDesc(const ImageDesc& desc) const {
 
 void TextureCache::RefreshCopySource(ImageId id) {
 	auto& image = m_slot_images[id];
+	const StalePathScope stale_scope(*this, StalePath::CopySource); // KYTY_STALE_REFRESH census
 	RefreshImage(id);
 	if (image.IsDefinitelyCpuDirty()) {
 		EXIT("TextureCache: image copy source remained CPU-dirty after refresh\n");
@@ -734,10 +2023,38 @@ static bool CanCopyAspectToColor(vk::Format depth, vk::Format color) {
 	}
 }
 
+// KYTY_TRACE_COVERAGE: an image copy between different extents (Image::CopyImage copies the
+// minimum extent; the rest of the destination keeps what it had).
+static void TraceCopyImageExtent(const Image& destination, const Image& source) {
+	namespace CT = Common::CoverageTrace;
+	const auto& d = destination.info;
+	const auto& s = source.info;
+	if (d.extent == s.extent || !CT::InWindowSlow()) return;
+	double now = 0.0;
+	if (!CT::Admit(CT::Site::CopyImage,
+	               CT::Mix(CT::Mix(d.data.address, s.data.address),
+	                       d.extent.width | uint64_t {s.extent.width} << 32u) |
+	                   1u,
+	               &now)) {
+		return;
+	}
+	CT::Print(CT::Site::CopyImage, now,
+	          fmt::format("dst=[{:#x} {} {}x{}x{} levels={}] src=[{:#x} {} {}x{}x{} levels={}] "
+	                      "src_buf_mod={} src_gpu_mod={}",
+	                      d.data.address, vk::to_string(d.pixel_format), d.extent.width,
+	                      d.extent.height, d.extent.depth, d.resources.levels, s.data.address,
+	                      vk::to_string(s.pixel_format), s.extent.width, s.extent.height,
+	                      s.extent.depth, s.resources.levels, source.IsBufferModified() ? 1 : 0,
+	                      source.IsGpuModified() ? 1 : 0));
+}
+
 void TextureCache::CopyImage(ImageId destination_id, ImageId source_id) {
 	RefreshCopySource(source_id);
 	auto& destination = m_slot_images[destination_id];
 	auto& source      = m_slot_images[source_id];
+	if (Common::CoverageTrace::Enabled()) [[unlikely]] {
+		TraceCopyImageExtent(destination, source);
+	}
 	TrackImage(destination_id);
 	if (source.backing.samples != destination.backing.samples) {
 		EXIT("TextureCache: cannot issue an unequal-sample image copy\n");
@@ -781,6 +2098,12 @@ void TextureCache::CopyImage(ImageId destination_id, ImageId source_id) {
 		destination.MarkGpuModifiedByCopy();
 	}
 	destination.ClearBufferModified();
+	if (m_stale_refresh != StaleRefresh::Off) [[unlikely]] {
+		// KYTY_STALE_REFRESH: the copy handed the source's older data over. The destination is not
+		// new any more, and it is no owner until its next own GPU write.
+		destination.fresh          = false;
+		destination.gpu_write_tick = 0;
+	}
 }
 
 void TextureCache::CopyStencil(ImageId destination_id, ImageId source_id) {
@@ -825,6 +2148,11 @@ void TextureCache::CopyImageMip(ImageId destination_id, ImageId source_id, uint3
 	destination.CopyMip(source, mip, layer);
 	if (source.IsGpuModified()) {
 		destination.MarkGpuModifiedByCopy();
+	}
+	if (m_stale_refresh != StaleRefresh::Off) [[unlikely]] {
+		// KYTY_STALE_REFRESH: as in CopyImage.
+		destination.fresh          = false;
+		destination.gpu_write_tick = 0;
 	}
 }
 
@@ -899,6 +2227,7 @@ ImageId TextureCache::ResolveDepthOverlap(const ImageInfo& requested, BindingTyp
 	if (!recreate) {
 		return cached_id;
 	}
+	const StalePathScope stale_scope(*this, StalePath::Overlap); // KYTY_STALE_REFRESH census
 	RefreshImage(cached_id);
 	auto info = requested;
 	if (retain_cached_layout) {
@@ -971,6 +2300,9 @@ ImageId TextureCache::ResolveDepthOverlap(const ImageInfo& requested, BindingTyp
 		}
 		m_blit_helper.ReinterpretColorAsMsDepth(cached, replacement);
 		CommitGpuWrite(replacement);
+		if (m_stale_refresh != StaleRefresh::Off) [[unlikely]] {
+			replacement.gpu_write_tick = 0; // KYTY_STALE_REFRESH: the cached image's older data.
+		}
 	} else {
 		LOGF_COLOR(Log::Color::BrightYellow,
 		           "TextureCache: unsupported unequal-sample depth overlap copy (%u -> %u)\n",
@@ -1166,6 +2498,7 @@ TextureCache::OverlapResult TextureCache::ResolveOverlap(const ImageInfo& reques
 }
 
 ImageId TextureCache::ExpandImage(const ImageInfo& info, ImageId source_id) {
+	const StalePathScope stale_scope(*this, StalePath::Expand); // KYTY_STALE_REFRESH census
 	RefreshCopySource(source_id);
 	const auto expanded_id = InsertImage(info);
 	auto&      source      = m_slot_images[source_id];
@@ -1272,7 +2605,26 @@ void TextureCache::InitializeImage(ImageId id) {
 		return;
 	}
 	const bool upload = image.IsBufferModified() || image.IsCpuDirty();
+	if (upload && m_refresh_skip.mode != RefreshSkipMode::Off) [[unlikely]] {
+		// KYTY_REFRESH_SKIP: the upload is dead (cover) or, with ",alias", taken to be.
+		if (TryRefreshSkip(id, image)) {
+			image.RefreshComplete();
+			return;
+		}
+	}
 	if (upload) {
+		if (m_stale_refresh != StaleRefresh::Off) [[unlikely]] {
+			// KYTY_STALE_REFRESH census, before ObtainBufferForImage (a buffer merge there records
+			// a write over the range). It only counts: the refresh below runs whatever it finds.
+			if (image.fresh && !image.IsGpuModified()) {
+				CensusFirstUse(id, image.IsBufferModified());
+			}
+			image.fresh = false;
+		}
+		if (m_refresh_census != nullptr) [[unlikely]] {
+			// KYTY_REFRESH_CENSUS, before ObtainBufferForImage for the same reason. It only counts.
+			CensusRefresh(id, image.IsBufferModified());
+		}
 		const auto [source, source_offset] =
 		    m_buffer_cache.ObtainBufferForImage(image.info.data.address, image.info.data.size);
 		if (source == nullptr) {
@@ -1281,7 +2633,7 @@ void TextureCache::InitializeImage(ImageId id) {
 		// Diagnostics: GPU buffer writes over the image (refresh from the buffer copy) or guest
 		// CPU writes.
 		const bool from_gpu = image.IsBufferModified();
-		if (DiagImageLoss() && image.IsGpuModified()) {
+		if (ImageLossWanted() && image.IsGpuModified()) {
 			ReportImageLoss(from_gpu ? "buffer-refresh-over-gpu-image" : "cpu-refresh-over-gpu-image",
 			                image.info, true, image.IsBufferModified(), image.IsCpuDirty());
 		}
@@ -1301,6 +2653,17 @@ void TextureCache::InitializeImage(ImageId id) {
 		}
 		m_scheduler.EndGpuScope(scope, Common::DebugCounters::Counter::TextureUploadGpuNs);
 		image.ClearBufferModified();
+		image.buffer_sources  = 0; // KYTY_REFRESH_SKIP: the image holds its guest range's data.
+		image.refresh_gpu_seq = image.gpu_write_seq;
+		if (m_refresh_census != nullptr) [[unlikely]] {
+			CensusRefreshDone(image); // KYTY_REFRESH_CENSUS: the next refresh counts from here.
+		}
+		if (m_refresh_skip.poison_next) [[unlikely]] {
+			// KYTY_REFRESH_SKIP=verify: the dispatch that follows must store every texel again.
+			m_refresh_skip.poison_next  = false;
+			m_refresh_skip.verify_image = id;
+			PoisonImage(image, false);
+		}
 	}
 	image.RefreshComplete();
 }
@@ -1391,6 +2754,10 @@ void TextureCache::MaterializeColorClear(ImageId id, const ImageDesc& desc,
 			     native_current)) {
 				// The GPU selects each slice's clear, so the CPU never waits for the metadata.
 				Common::DebugCounters::Add(Common::DebugCounters::Counter::ColorMetadataChecks);
+				// KYTY_STALE_REFRESH census; nothing else refreshes an image in this block.
+				const StalePathScope stale_scope(*this, desc.type == BindingType::RenderTarget
+				                                            ? StalePath::ColorTargetMeta
+				                                            : StalePath::MetaExpand);
 				InitializeImage(id);
 				const bool expand = desc.type != BindingType::VideoOut;
 				static constexpr BufferWriteOrigin origin {.site = "color-metadata-expand"};
@@ -1429,6 +2796,7 @@ void TextureCache::MaterializeColorClear(ImageId id, const ImageDesc& desc,
 		Common::DebugCounters::ScopedTimer timer(
 		    Common::DebugCounters::Counter::ColorMetadataReadbacks,
 		    Common::DebugCounters::Counter::ColorMetadataReadbackNs);
+		const Common::FrameTrace::SourceScope source(Common::FrameTrace::SourceTextureRead);
 		m_buffer_cache.ReadMemory(viewed.address, viewed.size, false);
 	}
 	for (uint32_t slice = 0; slice < count; slice++) {
@@ -1472,6 +2840,7 @@ void TextureCache::MaterializeColorClear(ImageId id, const ImageDesc& desc,
 		// to overlapping image data. Invalidate the buffer before updating its backing.
 		if (desc.type != BindingType::VideoOut) {
 			block.fill(0xff);
+			const Common::FrameTrace::SourceScope source(Common::FrameTrace::SourceTextureWrite);
 			m_buffer_cache.InvalidateMemory(address, mip.size);
 			for (uint64_t offset = 0; offset < mip.size; offset += block.size()) {
 				const auto size = std::min<uint64_t>(block.size(), mip.size - offset);
@@ -1785,6 +3154,7 @@ void TextureCache::UpdateImage(ImageId id) {
 	std::scoped_lock lock {m_lock};
 	auto&            image = m_slot_images[id];
 	TouchImage(image);
+	const StalePathScope stale_scope(*this, StalePath::Update); // KYTY_STALE_REFRESH census
 	RefreshImage(id);
 }
 
@@ -1916,6 +3286,9 @@ vk::ImageView TextureCache::FindTexture(ImageId id, const ImageDesc& desc) {
 	if (!image.registered || (image.depth_id && !image.stencil_storage) || image.binding.needs_rebind) {
 		EXIT("TextureCache: texture requires rediscovery before final acquisition\n");
 	}
+	// KYTY_STALE_REFRESH census: the path of the refreshes below.
+	const StalePathScope stale_scope(*this, desc.type == BindingType::Storage ? StalePath::Storage
+	                                                                          : StalePath::Texture);
 	// Storage readback also queues the first GPU write since the CPU last wrote the image: an
 	// image rewritten every frame would otherwise be downloaded at every GL2 writeback. GPU data
 	// in the buffer cache over the whole image is not a CPU write. Read before RefreshImage
@@ -1966,6 +3339,8 @@ vk::ImageView TextureCache::FindRenderTarget(ImageId id, const ImageDesc& desc) 
 	}
 	TouchImage(image);
 	image.usage.render_target = true;
+	// KYTY_STALE_REFRESH census: a first refresh here is the one predicate P is about.
+	const StalePathScope stale_scope(*this, StalePath::ColorTarget);
 	RefreshImage(id);
 	CommitGpuWrite(image);
 	TrackImageDownload(id, image);
@@ -1978,6 +3353,7 @@ vk::ImageView TextureCache::FindDepthTarget(ImageId id, const ImageDesc& desc) {
 	if (!image.registered || image.depth_id || image.binding.needs_rebind) {
 		EXIT("TextureCache: depth target requires rediscovery before final acquisition\n");
 	}
+	const StalePathScope stale_scope(*this, StalePath::Depth); // KYTY_STALE_REFRESH census
 	TouchImage(image);
 	if (desc.info.HasSeparateStencil()) {
 		const auto layers = image.info.resources.layers;
@@ -2019,8 +3395,27 @@ vk::ImageView TextureCache::FindDepthTarget(ImageId id, const ImageDesc& desc) {
 				metadata->clear_mask.set();
 			}
 			metadata->depth_address = image.info.data.address;
+			metadata->size          = 0;
+			metadata->slice         = 0;
 		}
 		metadata->owner = id;
+		// For KYTY_DIAG_META_CLEAR / KYTY_META_CLEAR_GUARD only. The range of a layered target
+		// ends at the bound view's last slice, so keep the largest one bound for the surface: a
+		// clear of every layer after a bind of the first slice is not an oversized write.
+		metadata->size   = std::max(metadata->size, desc.info.metadata.range.size);
+		// KYTY_META_CLEAR_GUARD=4: the bound range covers `resources.layers` slices from the
+		// base, so the quotient is the metadata of one slice.
+		if (const uint64_t bound_layers = desc.info.resources.layers; bound_layers != 0) {
+			const uint64_t slice = desc.info.metadata.range.size / bound_layers;
+			if (slice != 0 && (metadata->slice == 0 || slice < metadata->slice)) {
+				metadata->slice = slice;
+			}
+		}
+		metadata->kind   = desc.info.metadata.kind;
+		metadata->width  = image.info.extent.width;
+		metadata->height = image.info.extent.height;
+		metadata->layers = image.info.resources.layers;
+		metadata->format = static_cast<uint32_t>(image.backing.format);
 	}
 	RefreshImage(id);
 	CommitGpuWrite(image);
@@ -2055,12 +3450,20 @@ void TextureCache::CommitGpuWrite(Image& image) {
 		EXIT("TextureCache: GPU writes require a native image or stencil association\n");
 	}
 	image.ClearBufferModified();
+	image.buffer_sources = 0; // KYTY_REFRESH_SKIP: the image owns its range's data again.
 	image.RefreshComplete();
 	image.MarkGpuModified();
+	if (m_stale_refresh != StaleRefresh::Off) [[unlikely]] {
+		// KYTY_STALE_REFRESH: the tick the command buffer being recorded will carry. The write
+		// itself is recorded at this tick or a later one, which only makes rule 5 stricter.
+		image.gpu_write_tick = m_scheduler.CurrentTick();
+		image.exported       = false;
+		image.fresh          = false;
+	}
 }
 
 bool TextureCache::ClearImageFromBuffer(CommandBuffer& command, uint64_t address, uint64_t size,
-                                        uint32_t packed_clear) {
+                                        uint32_t packed_clear, ImageClearNote* note) {
 	if (command.IsInvalid() || !GuestRange {address, size}.Valid()) {
 		EXIT("TextureCache: invalid image clear\n");
 	}
@@ -2121,6 +3524,17 @@ bool TextureCache::ClearImageFromBuffer(CommandBuffer& command, uint64_t address
 		}
 		clear.depthStencil.stencil = stencil_clear;
 	}
+	if (note != nullptr) [[unlikely]] {
+		*note = {.address = image.info.data.address,
+		         .size    = image.info.data.size,
+		         .width   = image.info.extent.width,
+		         .height  = image.info.extent.height,
+		         .depth   = image.info.extent.depth,
+		         .levels  = image.info.resources.levels,
+		         .layers  = image.info.resources.layers,
+		         .format  = static_cast<uint32_t>(image.backing.format),
+		         .aspect  = static_cast<uint32_t>(static_cast<vk::ImageAspectFlags::MaskType>(aspect))};
+	}
 	ClearImage(command, selected, image.backing.format,
 	           {aspect, subresources.base_level, subresources.level_count, subresources.base_layer,
 	            subresources.layer_count},
@@ -2151,6 +3565,7 @@ void TextureCache::ClearImage(CommandBuffer& command, ImageId id, vk::Format for
 	const bool full_image = range.aspectMask == aspects && full_subresources;
 	TrackImage(id);
 	if (!full_image && (image.IsBufferModified() || image.IsCpuDirty())) {
+		const StalePathScope stale_scope(*this, StalePath::PartialClear); // KYTY_STALE_REFRESH census
 		InitializeImage(id);
 		if (image.info.samples == 1 && (image.IsBufferModified() || image.IsCpuDirty())) {
 			EXIT("TextureCache: image clear retained guest ownership\n");
@@ -2355,6 +3770,33 @@ bool BufferCache::SynchronizeBufferFromImage(Buffer& buffer, uint64_t vaddr, uin
 	     copy_size != image.info.data.size)) {
 		return false;
 	}
+	if (Common::MetaClearDiag::Enabled() &&
+	    m_gpu_modified_ranges.Intersects(image.info.data.address, copy_size)) [[unlikely]] {
+		// KYTY_DIAG_META_CLEAR: the image's bytes replace buffer bytes a GPU write produced.
+		namespace MCD        = Common::MetaClearDiag;
+		uint64_t dirty_bytes = 0;
+		uint64_t dirty_begin = 0;
+		uint64_t dirty_end   = 0;
+		m_gpu_modified_ranges.ForEachInRange(image.info.data.address, copy_size,
+		                                     [&](uint64_t begin, uint64_t end) {
+			                                     if (dirty_bytes == 0) {
+				                                     dirty_begin = begin;
+				                                     dirty_end   = end;
+			                                     }
+			                                     dirty_bytes += end - begin;
+		                                     });
+		const auto& info = image.info;
+		MCD::Note(MCD::Site::ImageSync,
+		          MCD::Mix(MCD::Mix(MCD::Mix(diag_writer, info.data.address), copy_size), vaddr) | 1u,
+		          m_scheduler.CurrentTick(),
+		          fmt::format("image-sync cs={:016x} image={:#x} copy={:#x} image_size={:#x} "
+		                      "bind={:#x} bind_size={:#x} extent={}x{}x{} levels={}/{} fmt={} "
+		                      "gpu_dirty_bytes={:#x} first_dirty=[{:#x},{:#x})",
+		                      diag_writer, info.data.address, copy_size, info.data.size, vaddr, size,
+		                      info.extent.width, info.extent.height, info.extent.depth, levels,
+		                      info.resources.levels, vk::to_string(image.backing.format),
+		                      dirty_bytes, dirty_begin, dirty_end));
+	}
 	ForgetColorMetadataChecks(image.info.data.address, copy_size);
 	const auto marker = m_scheduler.BeginGpuMarker();
 	m_texture_cache.DownloadImage(image, buffer, buf_offset, copy_size, levels);
@@ -2376,12 +3818,17 @@ bool BufferCache::SynchronizeBufferFromImage(Buffer& buffer, uint64_t vaddr, uin
 		                   ((static_cast<uint64_t>(info.guest_format) & 0xffu) << 56u),
 		               "read-at");
 	}
+	if (m_texture_cache.m_stale_refresh != TextureCache::StaleRefresh::Off) [[unlikely]] {
+		// KYTY_STALE_REFRESH (review D1): the cached buffer now holds this image's pixels.
+		image.exported = true;
+	}
 	const BufferWriteOrigin origin {.site = "image-download", .input = image.info.data.address};
 	RecordGpuWrite(image.info.data.address, copy_size, buffer, &origin);
 	return true;
 }
 
-bool TextureCache::DownloadImageMemory(ImageId id) {
+bool TextureCache::DownloadImageMemory(ImageId id, uint8_t trace_source) {
+	namespace FT = Common::FrameTrace;
 	auto& image = m_slot_images[id];
 	if (image.depth_id && !image.stencil_storage) {
 		return false;
@@ -2390,15 +3837,39 @@ bool TextureCache::DownloadImageMemory(ImageId id) {
 		return false;
 	}
 	const auto range = image.info.data;
+	// KYTY_FRAME_TRACE: a GC eviction's download fills the open command buffer, which later CP
+	// waits queue behind (2026-12-23 B 267 ms gap). End a = that command buffer's tick.
+	const bool traced = FT::Open(FT::DetailTexture);
+	if (traced) [[unlikely]] {
+		FT::Emit(FT::Event::TextureDownloadBegin, range.address,
+		         FT::WithKind(range.size, trace_source));
+	}
 	auto download = m_buffer_cache.GetUtilityBuffer(MemoryUsage::Download)
 	                    .MapDownload(range.size, std::max<uint64_t>(image.info.bytes_per_block, 4));
 	if (!LibKernel::Memory::TryReadBacking(range.address, download.mapped, range.size)) {
+		if (traced) [[unlikely]] {
+			FT::Note(FT::DetailTexture, FT::Event::TextureDownloadEnd, 0,
+			         FT::WithKind(FT::TexturePathNone, trace_source));
+		}
 		return false;
 	}
 	download.buffer->Flush(download.offset, range.size);
 
 	DownloadImage(image, *download.buffer, download.offset, range.size,
 	              image.info.resources.levels);
+	if (m_stale_refresh != StaleRefresh::Off) [[unlikely]] {
+		image.exported = true; // KYTY_STALE_REFRESH: guest memory receives these pixels.
+	}
+	if (traced) [[unlikely]] {
+		const auto path = UploadBinding(image) == BindingType::DepthTarget ? FT::TexturePathDepth
+		                  : image.info.IsTiled()                          ? FT::TexturePathTiled
+		                  : image.info.GetColorTransform() != ColorTransform::None
+		                      ? FT::TexturePathTransform
+		                      : FT::TexturePathLinear;
+		FT::Note(FT::DetailTexture, FT::Event::TextureDownloadEnd, m_scheduler.CurrentTick(),
+		         FT::WithKind(uint64_t {path} | uint64_t {image.info.resources.levels & 0xffu} << 8,
+		                      trace_source));
+	}
 	Common::DebugCounters::Add(Common::DebugCounters::Counter::TextureDownloadBytes, range.size);
 	vk::BufferMemoryBarrier barrier {};
 	barrier.srcAccessMask = vk::AccessFlagBits::eMemoryWrite | vk::AccessFlagBits::eTransferWrite |
@@ -2458,7 +3929,7 @@ uint64_t TextureCache::WriteBackTick(uint64_t address, uint64_t size) {
 	return tick;
 }
 
-uint32_t TextureCache::InvalidateMemoryFromGPU(uint64_t address, uint64_t size) {
+uint32_t TextureCache::InvalidateMemoryFromGPU(uint64_t address, uint64_t size, uint8_t source) {
 	if (!GuestRange {address, size}.Valid()) {
 		return 0;
 	}
@@ -2472,14 +3943,17 @@ uint32_t TextureCache::InvalidateMemoryFromGPU(uint64_t address, uint64_t size) 
 		if (image.info.data.address != address) {
 			return;
 		}
+		// KYTY_REFRESH_SKIP=ab rides this bit: its own reader is off then.
 		if (size < image.info.data.size / 4 &&
-		    Common::AbSwitch::Enabled(Common::AbSwitch::PARTIAL_IMAGE_WRITES)) {
+		    Common::AbSwitch::Enabled(Common::AbSwitch::PARTIAL_IMAGE_WRITES) &&
+		    m_refresh_skip.mode != RefreshSkipMode::Ab) {
 			Common::DebugCounters::Add(Common::DebugCounters::Counter::PartialImageWritesSkipped,
 			                           image.info.data.size);
 			return;
 		}
 		image.ClearGpuModified();
 		image.MarkBufferModified();
+		image.buffer_sources |= source; // KYTY_REFRESH_SKIP
 		marked++;
 	});
 	return marked;
@@ -2635,6 +4109,15 @@ bool TextureCache::ClearMeta(uint64_t address) {
 		return false;
 	}
 	metadata->clear_mask.set();
+	// KYTY_SHADOW_RATE: a whole clear of the tracked atlas's metadata begins its next frame.
+	if (ShadowRate::Active()) [[unlikely]] {
+		ShadowRate::NoteMetaClear(address);
+	}
+	// KYTY_CHAIN_CLASS: the next draw on this depth target applies the clear while it acquires
+	// its targets (RenderExecutor::AcquireRenderTargets), so it must not keep the previous draw's.
+	if (ChainClass::Tracking()) {
+		ChainClass::NoteMetaClear();
+	}
 	return true;
 }
 
@@ -2645,6 +4128,47 @@ bool TextureCache::TouchMeta(uint64_t address, uint32_t slice, bool is_clear) {
 		return false;
 	}
 	metadata->clear_mask.set(slice, is_clear);
+	if (is_clear && ChainClass::Tracking()) {
+		ChainClass::NoteMetaClear(); // As ClearMeta.
+	}
+	return true;
+}
+
+TextureCache::MetaNote TextureCache::DescribeMeta(uint64_t address) {
+	std::scoped_lock lock {m_lock};
+	MetaNote         note {};
+	const auto*      metadata = FindMeta(address);
+	if (metadata == nullptr) {
+		return note;
+	}
+	note.found         = true;
+	note.kind          = metadata->kind;
+	note.size          = metadata->size;
+	note.slice         = metadata->slice;
+	note.depth_address = metadata->depth_address;
+	note.width         = metadata->width;
+	note.height        = metadata->height;
+	note.layers        = metadata->layers;
+	note.format        = metadata->format;
+	note.pending       = metadata->clear_mask.any();
+	// Slots are reused: the owner counts as live only while it is still this surface's HTile image.
+	if (const auto* owner = metadata->owner ? m_slot_images.try_get(metadata->owner) : nullptr;
+	    owner != nullptr) {
+		note.owner_live = owner->registered && !owner->depth_id &&
+		                  owner->info.data.address == metadata->depth_address &&
+		                  owner->info.metadata.range.address == address;
+	}
+	return note;
+}
+
+bool TextureCache::EraseMeta(uint64_t address) {
+	std::scoped_lock lock {m_lock};
+	ForgetMetaMemo(address);
+	if (m_surface_metas.erase(address) == 0) {
+		return false;
+	}
+	// The surface metadata changed (as when FindDepthTarget registers an entry).
+	m_resolve_cache.Invalidate();
 	return true;
 }
 
@@ -2670,7 +4194,7 @@ void TextureCache::UnmapMemory(uint64_t address, uint64_t size) {
 		if (owner == nullptr) {
 			continue;
 		}
-		if (DiagImageLoss() && owner->IsGpuModified()) {
+		if (ImageLossWanted() && owner->IsGpuModified()) {
 			ReportImageLoss("unmap-drops-gpu-image", owner->info, true, owner->IsBufferModified(),
 			                owner->IsCpuDirty());
 		}
@@ -2758,8 +4282,16 @@ TextureCache::DeadAliasStats TextureCache::CollectDeadAliases(uint64_t tick) {
 void TextureCache::RunGarbageCollector() {
 	std::scoped_lock lock {m_lock};
 	const uint64_t   tick = m_gc_tick++;
+	if (m_stale_refresh != StaleRefresh::Off) [[unlikely]] {
+		PrintStaleCensus(false); // KYTY_STALE_REFRESH census: one line per second.
+	}
 	if (m_graphics.CanReportMemoryUsage()) {
-		m_total_used_memory = m_graphics.GetDeviceMemoryUsage();
+		// KYTY_IMAGE_RECLAIM: images waiting for the reclaim worker are released already; counted
+		// as usage they would make this tick evict what the switch-off run keeps, without lowering
+		// usage any sooner. queued is 0 with the switch off (then this is the value read before).
+		const uint64_t usage  = m_graphics.GetDeviceMemoryUsage();
+		const uint64_t queued = m_graphics.ImageReclaimQueuedBytes();
+		m_total_used_memory   = usage - std::min(usage, queued);
 	}
 	// KYTY_VMA_HEAP_STATS=1 (diagnostic, 2026-12-07): once a second, "tex-gc:" with the device
 	// usage the collector saw, its thresholds, and the evictions since the previous line. GC ticks
@@ -2961,7 +4493,8 @@ void TextureCache::RunGarbageCollector() {
 			// An edge write means the guest reused the memory: free the image without download.
 			MarkDirtyIfEdgesModified(*owner);
 			if (owner->SafeToDownload() &&
-			    (!pressured || owner->info.HasStencil() || !DownloadImageMemory(id))) {
+			    (!pressured || owner->info.HasStencil() ||
+			     !DownloadImageMemory(id, Common::FrameTrace::TextureSourceGc))) {
 				continue;
 			}
 			--deletions;
@@ -3002,7 +4535,7 @@ bool TextureCache::DownloadQueuedImages() {
 	bool             downloaded = false;
 	for (const auto id: m_download_images) {
 		if (m_slot_images[id].IsGpuModified()) {
-			downloaded |= DownloadImageMemory(id);
+			downloaded |= DownloadImageMemory(id, Common::FrameTrace::TextureSourceQueued);
 		}
 	}
 	m_download_images.clear();

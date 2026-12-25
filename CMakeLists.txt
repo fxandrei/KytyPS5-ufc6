@@ -370,6 +370,7 @@ add_gpu_blit_shader(gpu_imgui_hdr gpu_video_out_overlay.frag -DIMGUI_HDR=1)
 add_gpu_blit_shader(gpu_pssr_linear gpu_pssr_linear.comp)
 add_gpu_blit_shader(gpu_bvh_mirror gpu_bvh_mirror.comp)
 add_gpu_blit_shader(gpu_bvh_walk gpu_bvh_mirror.comp -DWALK=1)
+add_gpu_blit_shader(gpu_dispatch_dims gpu_dispatch_dims.comp)
 # At SPIR-V 1.6 glslang declares a task shader's workgroup size with LocalSizeId, which needs maintenance4.
 add_gpu_blit_shader(gpu_mesh_indirect gpu_mesh_indirect.task --target-env spirv1.5)
 list(APPEND kyty_emulator_src ${gpu_blit_shader_headers})
@@ -530,6 +531,15 @@ target_include_directories(slot_vector_tests PRIVATE ${inc_headers})
 add_executable(common_tests EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/CommonTests.cpp")
 target_link_libraries(common_tests common kyty_test_gtest)
 
+# KYTY_GUEST_READ_EXACT: the load decoder of the exact guest read, against real encodings.
+add_executable(guest_load_decoder_tests EXCLUDE_FROM_ALL
+	"${KYTY_TESTS_DIR}/GuestLoadDecoderTests.cpp"
+	"${KYTY_SOURCE_DIR}/loader/guestLoadDecoder.cpp"
+	"${KYTY_SOURCE_DIR}/loader/guestLoadContext.cpp"
+)
+target_link_libraries(guest_load_decoder_tests Zydis::Zydis)
+target_include_directories(guest_load_decoder_tests PRIVATE ${inc_headers})
+
 add_executable(ime_dialog_tests EXCLUDE_FROM_ALL
 	"${KYTY_TESTS_DIR}/ImeDialogTests.cpp"
 	"${KYTY_SOURCE_DIR}/libs/imeCommon.cpp"
@@ -544,6 +554,12 @@ add_executable(memory_tracker_tests EXCLUDE_FROM_ALL
 )
 target_link_libraries(memory_tracker_tests fmt::fmt common)
 target_include_directories(memory_tracker_tests PRIVATE ${inc_headers})
+
+# Micro-benchmark of protection calls and write faults (combat-60 package "faults"). Run by hand:
+# it is not a CTest entry and not part of kyty_tests.
+add_executable(protect_bench EXCLUDE_FROM_ALL "${KYTY_TESTS_DIR}/ProtectBench.cpp")
+target_link_libraries(protect_bench common)
+target_include_directories(protect_bench PRIVATE ${inc_headers})
 
 add_executable(shader_vertex_metadata_tests EXCLUDE_FROM_ALL
 	"${KYTY_TESTS_DIR}/ShaderVertexMetadataTests.cpp"
@@ -864,6 +880,7 @@ if(BUILD_TESTING)
 	add_test(NAME bit_array COMMAND $<TARGET_FILE:bit_array_tests>)
 	add_test(NAME lru_cache COMMAND $<TARGET_FILE:lru_cache_tests>)
 	add_test(NAME common COMMAND $<TARGET_FILE:common_tests>)
+	add_test(NAME guest_load_decoder COMMAND $<TARGET_FILE:guest_load_decoder_tests>)
 	add_test(NAME shader_vertex_metadata COMMAND $<TARGET_FILE:shader_vertex_metadata_tests>)
 	add_test(NAME resource_materialization COMMAND $<TARGET_FILE:resource_materialization_tests>)
 	add_test(NAME resource_tracking COMMAND $<TARGET_FILE:resource_tracking_tests>)
@@ -892,6 +909,8 @@ if(BUILD_TESTING)
 	add_test(NAME vr_tracker2 COMMAND $<TARGET_FILE:vr_tracker2_tests>)
 	add_test(NAME user_service COMMAND $<TARGET_FILE:user_service_tests>)
 	add_test(NAME shader_recompiler_compute COMMAND $<TARGET_FILE:shader_recompiler_compute_tests>)
+	add_test(NAME shader_recompiler_loop_guard_hash
+		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --loop-guard-hash-only)
 	add_test(NAME shader_recompiler_tessellation
 		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --tessellation-only)
 	add_test(NAME shader_recompiler_float_min_max
@@ -946,6 +965,10 @@ if(BUILD_TESTING)
 		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --msaa-storage-only)
 	add_test(NAME pm4_context_state
 		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --context-state-only)
+	add_test(NAME pm4_cx_regs_clean
+		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --cx-regs-clean-only)
+	add_test(NAME pm4_chain_class
+		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --chain-class-only)
 	add_test(NAME gpu_tiler
 		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --gpu-tiler-only)
 	add_test(NAME image_transfer_layout
@@ -955,14 +978,27 @@ if(BUILD_TESTING)
 		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --layered-image-only)
 	add_test(NAME host_image_allocation
 		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --host-image-allocation-only)
+	add_test(NAME vma_trace_wrappers
+		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --vma-trace-only)
+	add_test(NAME host_image_reclaim
+		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --image-reclaim-only)
+	add_test(NAME host_image_reclaim_collectors
+		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --image-reclaim-gc-only)
+	# Report only (prints "free-probe:" timings, never fails on a time); run it alone for numbers.
+	add_test(NAME vk_free_thread_probe
+		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --vk-free-thread-probe-only)
 	add_test(NAME texture_cache_image_views
 		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --image-view-cache-only)
 	add_test(NAME texture_cache_storage_sampled
 		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --storage-sampled-only)
 	add_test(NAME texture_cache_depth_readback
 		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --depth-readback-only)
+	add_test(NAME texture_cache_stale_refresh_census
+		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --stale-refresh-census-only)
 	add_test(NAME compute_meta_clear_classification
 		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --compute-meta-clear-only)
+	add_test(NAME compute_meta_clear_guard
+		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --meta-clear-guard-only)
 	add_test(NAME buffer_cache_dirty_gc
 		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --buffer-cache-gc-only)
 	add_test(NAME color_render_target_1d
@@ -972,8 +1008,104 @@ if(BUILD_TESTING)
 		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --image-overlap-only)
 	add_test(NAME texture_cache_htile_clear
 		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --htile-clear-only)
+	# KYTY_SHADOW_RATE: with the switch unset the case proves that nothing is skipped; set it to run a mode.
+	add_test(NAME shadow_rate_atlas
+		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --shadow-rate-only)
+	add_test(NAME shadow_rate_atlas_d16
+		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --shadow-rate-d16-only)
+	add_test(NAME shadow_rate_atlas_viewports
+		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --shadow-rate-viewports-only)
 	add_test(NAME buffer_cache_ranges
 		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --buffer-cache-range-only)
+	add_test(NAME buffer_cache_regrow
+		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --buffer-regrow-only)
+	add_test(NAME buffer_cache_chunked_upload
+		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --chunked-upload-only)
+	add_test(NAME buffer_cache_read_wait_stats
+		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --read-wait-stats-only)
+	# The same case with the reader's own wait: the stats carry it beside the class of the read.
+	add_test(NAME buffer_cache_read_wait_stats_guest_wait
+		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --read-wait-stats-only)
+	set_tests_properties(buffer_cache_read_wait_stats_guest_wait PROPERTIES
+		ENVIRONMENT "KYTY_READBACK_GUEST_WAIT=1")
+	# KYTY_SRT_WAIT_FIX: the same compute case with the switch unset, on, verifying and through
+	# its A/B carrier bit; a GPU write the ring does not hold, where verify has to exit; the
+	# negative control verify-inject, which has to exit on a read before its writer; and `ab`
+	# refused on a live carrier (AbSwitch bit 57 clear: the default mask without it) and on a
+	# carrier shared with KYTY_WALKER_PREFETCH=ab. Without host-mapped guest buffers the exits
+	# cannot happen; the case says so.
+	add_test(NAME srt_wait_fix
+		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --srt-wait-fix-only)
+	foreach(mode 1 verify ab)
+		add_test(NAME srt_wait_fix_${mode}
+			COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --srt-wait-fix-only)
+		set_tests_properties(srt_wait_fix_${mode} PROPERTIES
+			ENVIRONMENT "KYTY_SRT_WAIT_FIX=${mode}")
+	endforeach()
+	add_test(NAME srt_wait_fix_verify_detects
+		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --srt-wait-fix-detect-only)
+	set_tests_properties(srt_wait_fix_verify_detects PROPERTIES
+		ENVIRONMENT "KYTY_SRT_WAIT_FIX=verify"
+		PASS_REGULAR_EXPRESSION "srt-wait-fix-verify: difference;guest buffers are not host-mapped")
+	add_test(NAME srt_wait_fix_verify_inject_detects
+		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --srt-wait-fix-only)
+	set_tests_properties(srt_wait_fix_verify_inject_detects PROPERTIES
+		ENVIRONMENT "KYTY_SRT_WAIT_FIX=verify-inject"
+		PASS_REGULAR_EXPRESSION "its writer not waited for: injected;guest buffers are not host-mapped")
+	add_test(NAME srt_wait_fix_ab_refused_live_carrier
+		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --srt-wait-fix-only)
+	set_tests_properties(srt_wait_fix_ab_refused_live_carrier PROPERTIES
+		ENVIRONMENT "KYTY_SRT_WAIT_FIX=ab;KYTY_AB=0x5cd2fc3799fbefcf"
+		PASS_REGULAR_EXPRESSION "ab refused, AbSwitch bit 57 is clear"
+		FAIL_REGULAR_EXPRESSION "failed at")
+	add_test(NAME srt_wait_fix_ab_refused_shared_carrier
+		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --srt-wait-fix-only)
+	set_tests_properties(srt_wait_fix_ab_refused_shared_carrier PROPERTIES
+		ENVIRONMENT "KYTY_SRT_WAIT_FIX=ab;KYTY_WALKER_PREFETCH=ab"
+		PASS_REGULAR_EXPRESSION "ab refused, KYTY_WALKER_PREFETCH=ab"
+		FAIL_REGULAR_EXPRESSION "failed at")
+	# KYTY_GUEST_READ_EXACT: the exact read of GPU-written pages (the R4 cases), once per value
+	# of the switch. The case reads the switch and expects what that value promises.
+	add_test(NAME buffer_cache_guest_read_exact_off
+		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --guest-read-exact-only)
+	add_test(NAME buffer_cache_guest_read_exact
+		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --guest-read-exact-only)
+	set_tests_properties(buffer_cache_guest_read_exact PROPERTIES
+		ENVIRONMENT "KYTY_GUEST_READ_EXACT=1")
+	add_test(NAME buffer_cache_guest_read_exact_verify
+		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --guest-read-exact-only)
+	set_tests_properties(buffer_cache_guest_read_exact_verify PROPERTIES
+		ENVIRONMENT "KYTY_GUEST_READ_EXACT=verify")
+	add_test(NAME buffer_cache_guest_read_exact_ab
+		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --guest-read-exact-only)
+	set_tests_properties(buffer_cache_guest_read_exact_ab PROPERTIES
+		ENVIRONMENT "KYTY_GUEST_READ_EXACT=ab")
+	# Verify mode must end the process when the exact bytes differ from the published ones.
+	add_test(NAME buffer_cache_guest_read_exact_verify_detects
+		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --guest-read-exact-verify-fault-only)
+	set_tests_properties(buffer_cache_guest_read_exact_verify_detects PROPERTIES
+		ENVIRONMENT "KYTY_GUEST_READ_EXACT=verify"
+		PASS_REGULAR_EXPRESSION "guest-read-exact: verify difference")
+	add_test(NAME buffer_cache_guest_read_exact_store_verify_detects
+		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests>
+			--guest-read-exact-store-verify-fault-only)
+	set_tests_properties(buffer_cache_guest_read_exact_store_verify_detects PROPERTIES
+		ENVIRONMENT "KYTY_GUEST_READ_EXACT=verify"
+		PASS_REGULAR_EXPRESSION "guest-read-exact: verify store difference")
+	# KYTY_CPU_GATHER: the recognized copy dispatches carried out in command order.
+	add_test(NAME buffer_cache_cpu_gather
+		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --cpu-gather-only)
+	# KYTY_CPU_FILL_DWORD: the proven one-DWORD fill off (the GPU runs it), carried out on the CPU,
+	# and compared with the GPU's DWORD.
+	add_test(NAME render_cpu_fill_dword_off
+		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --zero-stride-binding-only)
+	add_test(NAME render_cpu_fill_dword
+		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --zero-stride-binding-only)
+	set_tests_properties(render_cpu_fill_dword PROPERTIES ENVIRONMENT "KYTY_CPU_FILL_DWORD=1")
+	add_test(NAME render_cpu_fill_dword_verify
+		COMMAND $<TARGET_FILE:shader_recompiler_compute_tests> --zero-stride-binding-only)
+	set_tests_properties(render_cpu_fill_dword_verify PROPERTIES
+		ENVIRONMENT "KYTY_CPU_FILL_DWORD=verify")
 
 	add_custom_target(kyty_tests DEPENDS
 		ime_dialog_tests
@@ -990,6 +1122,7 @@ if(BUILD_TESTING)
 		bit_array_tests
 		lru_cache_tests
 		common_tests
+		guest_load_decoder_tests
 		shader_vertex_metadata_tests
 		resource_materialization_tests
 		resource_tracking_tests

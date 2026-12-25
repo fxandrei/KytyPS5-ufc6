@@ -63,17 +63,20 @@ uint64_t BuildStamp() {
 }
 
 // What every record depends on besides its own fields; empty when the build is unknown.
-std::vector<uint8_t> StoreHeader(const GraphicContext& graphics) {
+// float_mode -1: the profile's own float mode; 0..3: the header a store of that mode would have.
+std::vector<uint8_t> StoreHeader(const GraphicContext& graphics, int float_mode = -1) {
 	const auto stamp = BuildStamp();
 	if (stamp == 0) {
 		return {};
 	}
 	Writer header;
-	IoAll(header, stamp, SpirvProfile(graphics),
+	IoAll(header, stamp, SpirvProfile(graphics, float_mode),
 	      graphics.GetPhysicalDeviceProperties().limits.maxComputeSharedMemorySize);
 	// KYTY_LOOP_GUARD changes the SPIR-V (not its limit, which programs read at run time); stores
-	// without it keep their header.
-	if (ShaderRecompiler::Spirv::LoopGuardLimit() != 0) {
+	// without it keep their header. With KYTY_LOOP_GUARD_HASH only the listed programs change, and
+	// their records are skipped instead (LoadRecord, StoreModule), so the header stays.
+	if (ShaderRecompiler::Spirv::LoopGuardLimit() != 0 &&
+	    !ShaderRecompiler::Spirv::LoopGuardHashFilter().selective) {
 		IoAll(header, uint32_t {0x4c475244u}); // "LGRD", guard version 2
 	}
 	return std::move(header.bytes);
@@ -87,7 +90,8 @@ template <class S, class Key> void IoKey(S& io, Key& key) {
 
 template <class S, class Module> void IoModule(S& io, Module& stage) {
 	// The handle comes from the SPIR-V; stored programs have no function code.
-	auto& [id, handle, info, specialization, function_code, rect_parameters, mesh_task] = stage;
+	auto& [id, handle, info, specialization, function_code, rect_parameters, mesh_task, cover] =
+	    stage;
 	IoAll(io, id, info, specialization, rect_parameters, mesh_task);
 }
 
@@ -170,6 +174,34 @@ void PipelineCache::WarmUp(const std::filesystem::path& path) {
 	if (reusable) {
 		records = records.subspan(header.size());
 		while (LoadRecord(records)) {
+		}
+	}
+	// KYTY_RELAXED_FLOAT: the header holds the float mode, so a store of another mode is
+	// started over (every module is compiled again). Say which case this run is: always when
+	// the store belongs to another float mode, otherwise when a mode was asked for.
+	{
+		const auto  mode  = SpirvProfile(m_graphics).relaxed_float;
+		bool        say   = mode != 0 || std::getenv("KYTY_RELAXED_FLOAT") != nullptr;
+		std::string state = "no store yet: created empty";
+		if (reusable) {
+			state = "store reused (its header holds this mode)";
+		} else if (!bytes.empty()) {
+			state = "store header differs (another build stamp or device profile): started over";
+			for (int other = 0; other < ShaderRecompiler::Spirv::FloatModeCount; other++) {
+				const auto theirs = StoreHeader(m_graphics, other);
+				if (other != mode && bytes.size() >= theirs.size() &&
+				    std::ranges::equal(std::span<const uint8_t>(bytes).first(theirs.size()),
+				                       theirs)) {
+					state = fmt::format("the store was written under float mode {}: started "
+					                    "over, every module is compiled again",
+					                    other);
+					say = true;
+				}
+			}
+		}
+		if (say) {
+			Log::WriteToConsoleAndLog(fmt::format("Shader cache: float mode {}: {}\n",
+			                                      static_cast<unsigned>(mode), state));
 		}
 	}
 	// A damaged record ends the store; the records before it stay.
@@ -259,6 +291,14 @@ bool PipelineCache::LoadRecord(std::span<const uint8_t>& records) {
 			if (!complete()) {
 				return false;
 			}
+			// KYTY_LOOP_GUARD_HASH: the stored SPIR-V of a listed program is unguarded; without
+			// its record the program compiles again, with the guard. The record stays in the file.
+			if (ShaderRecompiler::Spirv::LoopGuardHashListed(key.hash)) {
+				Log::WriteToConsoleAndLog(fmt::format(
+				    "Shader cache: KYTY_LOOP_GUARD_HASH skipped stored module hash={:016x} id={:016x}\n",
+				    key.hash, module.id));
+				break;
+			}
 			const auto [program, inserted] = m_program_cache.try_emplace(std::move(key));
 			if (inserted &&
 			    !ShaderRecompiler::IR::LoadResourcePlan(plan, program->second.resource_plan)) {
@@ -266,6 +306,7 @@ bool PipelineCache::LoadRecord(std::span<const uint8_t>& records) {
 				return false;
 			}
 			module.module = CompileSPV(spirv, m_graphics.device);
+			module.cover  = RefreshSkip::Lookup(key.hash, spirv, "store"); // KYTY_REFRESH_SKIP
 			if (std::getenv("KYTY_VERIFY_SHADER_STORE") != nullptr) {
 				Log::WriteToConsoleAndLog(fmt::format("Shader store loaded: id={:016x} spirv={:016x}\n",
 				    module.id, XXH3_64bits(spirv.data(), spirv.size() * sizeof(uint32_t))));
@@ -302,7 +343,8 @@ bool PipelineCache::LoadRecord(std::span<const uint8_t>& records) {
 // Records are encoded here, since programs and modules change later.
 void PipelineCache::StoreModule(const ProgramKey& key, const Program& program,
                                 const ShaderModule& module, const std::vector<uint32_t>& spirv) {
-	if (!m_store) {
+	// KYTY_LOOP_GUARD_HASH: a listed program's guarded SPIR-V would load as unguarded in later runs.
+	if (!m_store || ShaderRecompiler::Spirv::LoopGuardHashListed(key.hash)) {
 		return;
 	}
 	Writer record;

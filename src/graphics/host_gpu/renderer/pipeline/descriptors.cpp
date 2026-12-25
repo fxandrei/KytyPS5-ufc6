@@ -164,7 +164,8 @@ NativeStorageBuffer(RenderContext& context, const PreparedBindings::BufferSource
 	}
 	buffer_offset = static_cast<uint32_t>(adjustment);
 	const vk::DescriptorBufferInfo result {buffer->Handle(), aligned_offset, size + adjustment};
-	if (resource.written && context.GetTextureCache().InvalidateMemoryFromGPU(address, size) != 0) {
+	if (resource.written && context.GetTextureCache().InvalidateMemoryFromGPU(
+	                            address, size, TextureCache::binding_source) != 0) {
 		TraceImageWriteBinding(address, size, resource);
 	}
 	return result;
@@ -1123,6 +1124,20 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 	// KYTY_SRT_DIRTY_STATS: the written bindings obtained below are this shader's.
 	BufferCache::diag_writer = program.shader_hash;
 	BufferCache::diag_module = prepared.runtime->module->id;
+	// KYTY_REFRESH_SKIP: an image marked by a written binding below learns whether the program is
+	// a proven uniform buffer fill (a clear of its memory) or any other writer.
+	TextureCache::binding_source =
+	    snapshot.uniform_fill.kind == ShaderRecompiler::IR::UniformFillKind::Buffer
+	        ? TextureCache::GpuSourceUniformFill
+	        : TextureCache::GpuSourceBinding;
+	// KYTY_REFRESH_CENSUS: whether this writer is a proven uniform buffer fill, and of what.
+	const bool census = TextureCache::refresh_census_on;
+	if (census) [[unlikely]] {
+		const auto& fill = snapshot.uniform_fill;
+		const bool  buffer_fill = fill.kind == ShaderRecompiler::IR::UniformFillKind::Buffer;
+		BufferCache::diag_fill_words = buffer_fill ? std::max(fill.words, 1u) : 0u;
+		BufferCache::diag_fill_value = buffer_fill ? fill.value : 0u;
+	}
 
 	prepared.buffers.resize(layout.descriptor_counts[static_cast<size_t>(BindingKind::Buffers)]);
 	std::fill(prepared.shader_data.begin() + layout.memory_offset_dword, prepared.shader_data.end(),
@@ -1149,8 +1164,62 @@ void RenderExecutor::RebindBuffers(PreparedBindings& prepared) {
 	if (layout.descriptor_counts[static_cast<size_t>(BindingKind::ShaderData)] != 0) {
 		prepared.shader_data_buffer = NativeUpload(m_context, prepared.shader_data);
 	}
-	BufferCache::diag_writer = 0;
-	BufferCache::diag_module = 0;
+	BufferCache::diag_writer     = 0;
+	BufferCache::diag_module     = 0;
+	TextureCache::binding_source = TextureCache::GpuSourceBinding;
+	if (census) [[unlikely]] {
+		BufferCache::diag_fill_words = 0;
+		BufferCache::diag_fill_value = 0;
+	}
+}
+
+// KYTY_REFRESH_SKIP, class cover: the hint for the FindTexture call of image binding `index` of
+// a dispatch whose module stores cover_width x cover_height texels of every image it writes
+// (RenderExecutor::DispatchDirect set those). Empty unless the binding is a storage view of level
+// 0 that the program writes and never reads, and no other binding of the dispatch (image or
+// buffer) lies over the image's guest range: nothing can then read the image, or a copy of its
+// bytes, between this lookup and the dispatch's stores.
+static TextureCache::CoverHint CoverHintFor(TextureCache& cache, const PreparedBindings& prepared,
+                                            uint32_t index) {
+	const auto& program = prepared.runtime->module->info;
+	const auto& used    = program.info.images[index];
+	const auto& binding = prepared.images[index];
+	const char* refused = nullptr;
+	if (!used.written || used.read) {
+		return {}; // The program's other images: not a refusal.
+	}
+	if (binding.desc.type != TextureCache::BindingType::Storage ||
+	    binding.desc.view_info.base_level != 0 || binding.desc.view_info.level_count != 1 ||
+	    binding.desc.view_info.base_layer != 0) {
+		refused = "not a storage view of level 0, layer 0";
+	}
+	// The cached image's range: it can be wider than what the descriptor names.
+	const auto range = cache.GetImage(binding.image_id).info.data;
+	for (uint32_t other = 0; other < prepared.images.size() && refused == nullptr; other++) {
+		if (other == index || !prepared.images[other].image_id) continue;
+		const auto data = cache.GetImage(prepared.images[other].image_id).info.data;
+		if (prepared.images[other].image_id == binding.image_id ||
+		    (data.address < range.address + range.size && range.address < data.address + data.size)) {
+			refused = "another image binding of the dispatch lies over its guest range";
+		}
+	}
+	for (const auto& source: prepared.buffer_sources) {
+		if (refused == nullptr && source.size != 0 && source.address < range.address + range.size &&
+		    range.address < source.address + source.size) {
+			refused = "a buffer binding of the dispatch lies over its guest range";
+		}
+	}
+	if (refused != nullptr) {
+		static uint32_t lines = 0;
+		if (lines < 16) {
+			lines++;
+			std::printf("refresh-skip: cover refused (%s) shader=%016" PRIx64 " image=0x%" PRIx64
+			            "\n",
+			            refused, program.shader_hash, static_cast<uint64_t>(range.address));
+		}
+		return {};
+	}
+	return {binding.image_id, prepared.cover_width, prepared.cover_height, prepared.cover_alpha_one};
 }
 
 void RenderExecutor::RebindImages(PreparedBindings& prepared) {
@@ -1159,9 +1228,20 @@ void RenderExecutor::RebindImages(PreparedBindings& prepared) {
 	const auto& snapshot      = *prepared.runtime->resources;
 	auto&       images        = prepared.images;
 	auto&       texture_cache = m_context.GetTextureCache();
+	// KYTY_REFRESH_CENSUS: a refresh below is asked for by this shader's binding.
+	// KYTY_REFRESH_SKIP reads the same note (its alias class) and takes the cover hint.
+	const bool skip   = TextureCache::refresh_skip_on;
+	const bool census = TextureCache::refresh_census_on || skip;
 	// Acquire each view before a later overlapping descriptor can replace its image.
 	for (uint32_t i = 0; i < program.info.images.size(); i++) {
 		if (!images[i].image_id) continue;
+		if (census) [[unlikely]] {
+			const auto& used = program.info.images[i];
+			TextureCache::refresh_user = {
+			    program.shader_hash, static_cast<uint8_t>(program.stage),
+			    static_cast<uint8_t>((used.read ? TextureCache::RefreshRead : 0) |
+			                         (used.written ? TextureCache::RefreshWritten : 0))};
+		}
 		auto& old_image = texture_cache.m_slot_images[images[i].image_id];
 		const auto stencil = old_image.info.HasStencil()
 		                         ? texture_cache.FindStencilPlane(old_image, images[i].desc.info.data)
@@ -1191,8 +1271,17 @@ void RenderExecutor::RebindImages(PreparedBindings& prepared) {
 			}
 			binding.image_view = binding.mip_views.front();
 		} else {
+			if (skip && prepared.cover_width != 0) [[unlikely]] {
+				texture_cache.m_cover_hint = CoverHintFor(texture_cache, prepared, i);
+			}
 			binding.image_view = texture_cache.FindTexture(binding.image_id, binding.desc);
+			if (skip) [[unlikely]] {
+				texture_cache.m_cover_hint = {};
+			}
 		}
+	}
+	if (census) [[unlikely]] {
+		TextureCache::refresh_user = {};
 	}
 }
 

@@ -856,6 +856,22 @@ void DefineModule(EmitterState& state) {
 	// contract prevents host compilers from treating synthesized IEEE values as finite.
 	state.builder.AddExecutionMode(state.main_func, spv::ExecutionModeSignedZeroInfNanPreserve,
 	                               32u);
+	if (state.profile.relaxed_float == FloatRelaxedHostFlush) {
+		// KYTY_RELAXED_FLOAT=3: the host flushes instead of the emitted sequences, where the
+		// guest flushes single-precision input denormals: a compute program whose float mode has
+		// bit 4 clear (the condition of the exact compare flush, Compare.cpp), and every other
+		// stage (their keys do not hold the bit; the exact mode flushes their 1/x, sqrt, 1/sqrt
+		// and log2 operands whatever it is). Not an exact replacement: Vulkan requires the
+		// denormal RESULT of an operation to be flushed and only allows it for operands.
+		const auto* cs =
+		    state.program.stage == ShaderType::Compute ? state.input_info.compute : nullptr;
+		if (cs == nullptr || (cs->float_mode & 0x10u) == 0) {
+			state.builder.RequireCapability(spv::CapabilityDenormFlushToZero);
+			state.builder.AddExecutionMode(state.main_func, spv::ExecutionModeDenormFlushToZero,
+			                               32u);
+			NoteHostFlushModule();
+		}
+	}
 	if (state.program.info.float64) {
 		EXIT_NOT_IMPLEMENTED(state.program.stage == ShaderType::Compute &&
 		                     state.input_info.compute->float_mode != 0xc0);

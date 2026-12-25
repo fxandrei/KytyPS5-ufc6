@@ -12,12 +12,16 @@ namespace Libs::Graphics::HW {
 
 struct ColorBase {
 	uint64_t addr = 0;
+
+	bool operator==(const ColorBase&) const = default;
 };
 
 struct ColorView {
 	uint32_t base_array_slice_index = 0;
 	uint32_t last_array_slice_index = 0;
 	uint32_t current_mip_level      = 0;
+
+	bool operator==(const ColorView&) const = default;
 };
 
 struct ColorInfo {
@@ -32,18 +36,24 @@ struct ColorInfo {
 	Prospero::ChannelLayout format                         = Prospero::ChannelLayout::kInvalid;
 	Prospero::ChannelType   channel_type                   = Prospero::ChannelType::kUNorm;
 	Prospero::ChannelOrder  channel_order                  = Prospero::ChannelOrder::kStandard;
+
+	bool operator==(const ColorInfo&) const = default;
 };
 
 struct ColorAttrib {
 	bool     force_dest_alpha_to_one = false;
 	uint32_t num_samples             = 0;
 	uint32_t num_fragments           = 0;
+
+	bool operator==(const ColorAttrib&) const = default;
 };
 
 struct ColorAttrib2 {
 	uint32_t height         = 0;
 	uint32_t width          = 0;
 	uint32_t num_mip_levels = 0;
+
+	bool operator==(const ColorAttrib2&) const = default;
 };
 
 struct ColorAttrib3 {
@@ -52,6 +62,8 @@ struct ColorAttrib3 {
 	uint32_t           dimension                    = 0;
 	bool               metadata_pipe_aligned        = false;
 	bool               write_vrs_rate_hint_to_cmask = false;
+
+	bool operator==(const ColorAttrib3&) const = default;
 };
 
 struct ColorDccControl {
@@ -64,26 +76,38 @@ struct ColorDccControl {
 	bool                 overwrite_combiner_disable     = false;
 	IndependentBlockSize independent_block_size         = IndependentBlockSize::Disabled;
 	bool                 data_write_on_dcc_clear_to_reg = false;
+
+	bool operator==(const ColorDccControl&) const = default;
 };
 
 struct ColorCmask {
 	uint64_t addr = 0;
+
+	bool operator==(const ColorCmask&) const = default;
 };
 
 struct ColorFmask {
 	uint64_t addr = 0;
+
+	bool operator==(const ColorFmask&) const = default;
 };
 
 struct ColorClearWord0 {
 	uint32_t word0 = 0;
+
+	bool operator==(const ColorClearWord0&) const = default;
 };
 
 struct ColorClearWord1 {
 	uint32_t word1 = 0;
+
+	bool operator==(const ColorClearWord1&) const = default;
 };
 
 struct ColorDccAddr {
 	uint64_t addr = 0;
+
+	bool operator==(const ColorDccAddr&) const = default;
 };
 
 struct RenderTarget {
@@ -99,6 +123,8 @@ struct RenderTarget {
 	ColorClearWord0 clear_word0;
 	ColorClearWord1 clear_word1;
 	ColorDccAddr    dcc_addr;
+
+	bool operator==(const RenderTarget&) const = default;
 };
 
 struct DepthZInfo {
@@ -134,6 +160,8 @@ struct DepthZInfo {
 			default: return false;
 		}
 	}
+
+	bool operator==(const DepthZInfo&) const = default;
 };
 
 struct DepthStencilInfo {
@@ -162,6 +190,8 @@ struct DepthStencilInfo {
 			default: return false;
 		}
 	}
+
+	bool operator==(const DepthStencilInfo&) const = default;
 };
 
 struct DepthDepthView {
@@ -170,12 +200,16 @@ struct DepthDepthView {
 	uint8_t  current_mip_level     = 0;
 	bool     depth_write_disable   = false;
 	bool     stencil_write_disable = false;
+
+	bool operator==(const DepthDepthView&) const = default;
 };
 
 struct DepthDepthSizeXY {
 	uint16_t x_max = 0;
 	uint16_t y_max = 0;
 	bool     valid = false;
+
+	bool operator==(const DepthDepthSizeXY&) const = default;
 };
 
 struct DepthRenderTarget {
@@ -190,6 +224,8 @@ struct DepthRenderTarget {
 	uint64_t stencil_write_base_addr = 0;
 	uint64_t htile_data_base_addr    = 0;
 	uint8_t  shading_rate_encoding   = 0;
+
+	bool operator==(const DepthRenderTarget&) const = default;
 };
 
 struct RenderControl {
@@ -202,6 +238,8 @@ struct RenderControl {
 	bool    copy_stencil_to_color    = false;
 	bool    copy_centroid            = false;
 	uint8_t copy_sample              = 0;
+
+	bool operator==(const RenderControl&) const = default;
 };
 
 struct DepthRenderOverride {
@@ -209,6 +247,8 @@ struct DepthRenderOverride {
 	bool force_z_dirty       = false;
 	bool force_stencil_valid = false;
 	bool force_stencil_dirty = false;
+
+	bool operator==(const DepthRenderOverride&) const = default;
 };
 
 struct ClipControl {
@@ -226,6 +266,8 @@ struct ClipControl {
 	bool    force_viewport_index_from_vs_enable = false;
 
 	[[nodiscard]] bool IsZClipEnabled() const { return !min_z_clip_disable && !max_z_clip_disable; }
+
+	bool operator==(const ClipControl&) const = default;
 };
 
 struct DepthControl {
@@ -237,6 +279,8 @@ struct DepthControl {
 	bool    backface_enable     = false;
 	uint8_t stencilfunc         = 0;
 	uint8_t stencilfunc_bf      = 0;
+
+	bool operator==(const DepthControl&) const = default;
 };
 
 struct StencilControl {
@@ -246,6 +290,8 @@ struct StencilControl {
 	uint8_t stencil_fail_bf  = 0;
 	uint8_t stencil_zpass_bf = 0;
 	uint8_t stencil_zfail_bf = 0;
+
+	bool operator==(const StencilControl&) const = default;
 };
 
 struct StencilMask {
@@ -257,6 +303,8 @@ struct StencilMask {
 	uint8_t stencil_mask_bf      = 0;
 	uint8_t stencil_writemask_bf = 0;
 	uint8_t stencil_opval_bf     = 0;
+
+	bool operator==(const StencilMask&) const = default;
 };
 
 struct ModeControl {
@@ -271,6 +319,8 @@ struct ModeControl {
 	bool    vtx_window_offset_enable = false;
 	bool    provoking_vtx_last       = false;
 	bool    persp_corr_dis           = false;
+
+	bool operator==(const ModeControl&) const = default;
 };
 
 struct PolyOffset {
@@ -281,6 +331,8 @@ struct PolyOffset {
 	float  front_offset    = 0.0f;
 	float  back_scale      = 0.0f;
 	float  back_offset     = 0.0f;
+
+	bool operator==(const PolyOffset&) const = default;
 };
 
 struct BlendControl {
@@ -292,6 +344,8 @@ struct BlendControl {
 	uint8_t alpha_destblend      = 0;
 	bool    separate_alpha_blend = true;
 	bool    enable               = false;
+
+	bool operator==(const BlendControl&) const = default;
 };
 
 struct BlendColor {
@@ -299,6 +353,8 @@ struct BlendColor {
 	float green = 0.0f;
 	float blue  = 0.0f;
 	float alpha = 0.0f;
+
+	bool operator==(const BlendColor&) const = default;
 };
 
 struct EqaaControl {
@@ -310,22 +366,30 @@ struct EqaaControl {
 	bool    incoherent_eqaa_reads      = false;
 	bool    interpolate_comp_z         = false;
 	bool    static_anchor_associations = false;
+
+	bool operator==(const EqaaControl&) const = default;
 };
 
 struct ColorControl {
 	uint8_t mode = 1;
 	uint8_t op   = 0xCC;
+
+	bool operator==(const ColorControl&) const = default;
 };
 
 struct ScanModeControl {
 	bool msaa_enable          = false;
 	bool vport_scissor_enable = true;
 	bool line_stipple_enable  = false;
+
+	bool operator==(const ScanModeControl&) const = default;
 };
 
 struct AaSampleControl {
 	uint64_t centroid_priority = 0;
 	uint32_t locations[16]     = {};
+
+	bool operator==(const AaSampleControl&) const = default;
 };
 
 struct DepthShaderControl {
@@ -337,6 +401,8 @@ struct DepthShaderControl {
 	bool    shader_execute_on_noop    = false;
 	bool    alpha_to_mask_disable     = false;
 	bool    depth_before_shader       = false;
+
+	bool operator==(const DepthShaderControl&) const = default;
 };
 
 struct AaConfig {
@@ -344,6 +410,8 @@ struct AaConfig {
 	bool    aa_mask_centroid_dtmn = false;
 	uint8_t max_sample_dist       = 0;
 	uint8_t msaa_exposed_samples  = 0;
+
+	bool operator==(const AaConfig&) const = default;
 };
 
 struct Viewport {
@@ -360,6 +428,8 @@ struct Viewport {
 	int   viewport_scissor_right                = 16384;
 	int   viewport_scissor_bottom               = 16384;
 	bool  viewport_scissor_window_offset_enable = false;
+
+	bool operator==(const Viewport&) const = default;
 };
 
 struct ScreenViewport {
@@ -393,6 +463,8 @@ struct ScreenViewport {
 	int      clip_rect_right[4]                   = {16384, 16384, 16384, 16384};
 	int      clip_rect_bottom[4]                  = {16384, 16384, 16384, 16384};
 	bool     clip_rect_window_offset_enable[4]    = {};
+
+	bool operator==(const ScreenViewport&) const = default;
 };
 
 struct HsShaderResource1 {
@@ -406,6 +478,8 @@ struct HsShaderResource1 {
 	bool    threadgroup_configuration = false;
 	uint8_t ls_vgpr_component_count   = 0;
 	bool    fp16_overflow             = false;
+
+	bool operator==(const HsShaderResource1&) const = default;
 };
 
 struct HsShaderResource2 {
@@ -413,6 +487,8 @@ struct HsShaderResource2 {
 	uint8_t  user_sgpr    = 0;
 	uint16_t lds_size     = 0;
 	uint8_t  shared_vgprs = 0;
+
+	bool operator==(const HsShaderResource2&) const = default;
 };
 
 struct PsShaderResource1 {
@@ -425,6 +501,8 @@ struct PsShaderResource1 {
 	bool    cu_group_disable         = false;
 	bool    require_forward_progress = false;
 	bool    fp16_overflow            = false;
+
+	bool operator==(const PsShaderResource1&) const = default;
 };
 
 struct PsShaderResource2 {
@@ -434,12 +512,16 @@ struct PsShaderResource2 {
 	uint8_t extra_lds_size         = 0;
 	uint8_t raster_ordered_shading = 0;
 	uint8_t shared_vgprs           = 0;
+
+	bool operator==(const PsShaderResource2&) const = default;
 };
 
 struct PsStageRegisters {
 	uint64_t          data_addr = 0;
 	PsShaderResource1 rsrc1;
 	PsShaderResource2 rsrc2;
+
+	bool operator==(const PsStageRegisters&) const = default;
 };
 
 struct CsStageRegisters {
@@ -467,14 +549,20 @@ struct CsStageRegisters {
 	uint8_t  tidig_comp_cnt            = 0;
 	uint16_t lds_size                  = 0;
 	uint8_t  shared_vgprs              = 0;
+
+	bool operator==(const CsStageRegisters&) const = default;
 };
 
 struct EsStageRegisters {
 	uint64_t data_addr = 0;
+
+	bool operator==(const EsStageRegisters&) const = default;
 };
 
 struct LsStageRegisters {
 	uint64_t data_addr = 0;
+
+	bool operator==(const LsStageRegisters&) const = default;
 };
 
 struct HsStageRegisters {
@@ -482,6 +570,8 @@ struct HsStageRegisters {
 	uint64_t          user_data_addr = 0;
 	HsShaderResource1 rsrc1;
 	HsShaderResource2 rsrc2;
+
+	bool operator==(const HsStageRegisters&) const = default;
 };
 
 struct GsShaderResource1 {
@@ -496,6 +586,8 @@ struct GsShaderResource1 {
 	bool    threadgroup_configuration = false;
 	uint8_t gs_vgpr_component_count   = 0;
 	bool    fp16_overflow             = false;
+
+	bool operator==(const GsShaderResource1&) const = default;
 };
 
 struct GsShaderResource2 {
@@ -505,6 +597,8 @@ struct GsShaderResource2 {
 	bool    offchip_lds             = false;
 	uint8_t lds_size                = 0;
 	uint8_t shared_vgprs            = 0;
+
+	bool operator==(const GsShaderResource2&) const = default;
 };
 
 struct GsStageRegisters {
@@ -512,6 +606,8 @@ struct GsStageRegisters {
 	uint64_t          user_data_addr = 0;
 	GsShaderResource1 rsrc1;
 	GsShaderResource2 rsrc2;
+
+	bool operator==(const GsStageRegisters&) const = default;
 };
 
 struct ShaderRegisters {
@@ -543,12 +639,16 @@ struct ShaderRegisters {
 	[[nodiscard]] bool AlphaToMask() const {
 		return alpha_to_mask_enable && !db_shader_control.alpha_to_mask_disable;
 	}
+
+	bool operator==(const ShaderRegisters&) const = default;
 };
 
 struct UserSgprInfo {
 	static constexpr int SGPRS_MAX = 32;
 
 	uint32_t value[SGPRS_MAX] = {0};
+
+	bool operator==(const UserSgprInfo&) const = default;
 };
 
 struct VertexShaderInfo {
@@ -558,27 +658,37 @@ struct VertexShaderInfo {
 	GsStageRegisters gs_regs;
 	UserSgprInfo     hs_user_sgpr;
 	UserSgprInfo     gs_user_sgpr;
+
+	bool operator==(const VertexShaderInfo&) const = default;
 };
 
 struct PixelShaderInfo {
 	PsStageRegisters ps_regs;
 	UserSgprInfo     ps_user_sgpr;
+
+	bool operator==(const PixelShaderInfo&) const = default;
 };
 
 struct ComputeShaderInfo {
 	CsStageRegisters cs_regs;
 	UserSgprInfo     cs_user_sgpr;
+
+	bool operator==(const ComputeShaderInfo&) const = default;
 };
 
 struct GeControl {
 	uint16_t primitive_group_size = 0;
 	uint16_t vertex_group_size    = 0;
+
+	bool operator==(const GeControl&) const = default;
 };
 
 struct GeUserVgprEn {
 	bool vgpr1 = false;
 	bool vgpr2 = false;
 	bool vgpr3 = false;
+
+	bool operator==(const GeUserVgprEn&) const = default;
 };
 
 class Context {
@@ -892,6 +1002,38 @@ public:
 		m_sh_regs.db_shader_control = value;
 	}
 	void SetAlphaToMaskEnable(bool value) { m_sh_regs.alpha_to_mask_enable = value; }
+
+	// Whether every register holds the same value. The target stamps are left out: they name
+	// writes, not values (the KYTY_CHAIN_CLASS tests compare contexts with this).
+	[[nodiscard]] bool SameRegisters(const Context& other) const {
+		for (uint32_t slot = 0; slot < 8; slot++) {
+			if (!(m_blend_control[slot] == other.m_blend_control[slot]) ||
+			    !(m_render_targets[slot] == other.m_render_targets[slot])) {
+				return false;
+			}
+		}
+		return m_line_width == other.m_line_width &&
+		       m_primitive_reset_index == other.m_primitive_reset_index &&
+		       m_blend_color == other.m_blend_color &&
+		       m_render_target_mask == other.m_render_target_mask &&
+		       m_screen_viewport == other.m_screen_viewport &&
+		       m_clip_control == other.m_clip_control && m_color_control == other.m_color_control &&
+		       m_scan_mode_control == other.m_scan_mode_control &&
+		       m_user_clip_planes == other.m_user_clip_planes &&
+		       m_aa_sample_control == other.m_aa_sample_control && m_aa_config == other.m_aa_config &&
+		       m_shader_stages == other.m_shader_stages &&
+		       m_depth_render_target == other.m_depth_render_target &&
+		       m_render_control == other.m_render_control &&
+		       m_depth_render_override == other.m_depth_render_override &&
+		       m_depth_control == other.m_depth_control &&
+		       m_stencil_control == other.m_stencil_control && m_stencil_mask == other.m_stencil_mask &&
+		       m_depth_clear_value == other.m_depth_clear_value &&
+		       m_depth_bounds_min == other.m_depth_bounds_min &&
+		       m_depth_bounds_max == other.m_depth_bounds_max &&
+		       m_stencil_clear_value == other.m_stencil_clear_value &&
+		       m_mode_control == other.m_mode_control && m_poly_offset == other.m_poly_offset &&
+		       m_eqaa_control == other.m_eqaa_control && m_sh_regs == other.m_sh_regs;
+	}
 
 private:
 	float    m_line_width            = 1.0f;

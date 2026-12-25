@@ -5,6 +5,7 @@
 #include "common/emulatorConfig.h"
 #include "graphics/guest_gpu/hardwareContext.h"
 #include "graphics/guest_gpu/pssr.h"
+#include "graphics/host_gpu/renderer/chainClass.h"
 #include "graphics/host_gpu/renderer/render.h"
 #include "graphics/host_gpu/renderer/renderContext.h"
 
@@ -69,12 +70,15 @@ private:
 	BlockNote                 m_block;
 };
 
-enum class GuestReadSite { IndirectShRegs, DispatchArgs };
+// IndirectCxRegs: SET_CONTEXT_REG_INDIRECT tables, only with KYTY_CX_REGS_CLEAN (pm4Dispatch.h).
+enum class GuestReadSite { IndirectShRegs, DispatchArgs, IndirectCxRegs };
 enum class GuestReadState { Untracked, TrackedClean, GpuDirty };
 
 struct GuestRead {
 	GuestReadState state  = GuestReadState::Untracked;
 	bool           served = false; // The data was copied; otherwise read the address directly.
+	// TrackedClean and not served because an image publication into guest memory was pending.
+	bool publish_pending = false;
 };
 
 // KYTY_TRACE_CP_READS=<n> prints the first n traced reads of GPU-tracked memory: the site, the
@@ -93,6 +97,7 @@ public:
 	void Reset();
 	void ResetQueue(uint32_t op);
 	void ApplyContextStateOperation(ContextStateOperation operation);
+	void NoteChainRegistersReplaced(ChainClass::AllReason reason);
 
 	void            BufferInit();
 	void            BufferFlush();
@@ -102,6 +107,9 @@ public:
 	HW::Context&    GetCtx() { return m_ctx; }
 	HW::UserConfig& GetUcfg() { return m_ucfg; }
 	HW::Shader&     GetShCtx() { return m_sh_ctx; }
+	// KYTY_CHAIN_CLASS: the last raw value written to each context register of this processor.
+	// Whatever writes m_ctx or m_ucfg without the register handlers must call Forget() on it.
+	ChainClass::RegisterShadow& GetChainShadow() { return m_chain_shadow; }
 
 	void SetIndexType(uint32_t index_type_and_size);
 	void SetIndexBaseAddress(uint64_t index_base_addr);
@@ -127,6 +135,9 @@ public:
 	                    uint32_t mode);
 	void DispatchIndirect(uint64_t args_addr, uint32_t mode);
 	void WaitFlipDone(const uint64_t* label);
+	// KYTY_FLIP_EVENT_EARLY, before a flip packet: false when the port has its allowed number of
+	// flips in flight; the queue is then suspended and the packet runs again after a present.
+	[[nodiscard]] bool FlipSlotFree(int handle);
 	void ProcessPssr(const Pssr::Request& request);
 	void TriggerEvent(uint32_t event_type, uint32_t event_index, uint64_t event_address = 0);
 
@@ -134,7 +145,8 @@ public:
 
 	// A read of guest memory that the GPU may have written. A page the GPU wrote to faults on
 	// any read and waits for the GPU; when none of these bytes are GPU-written, A/B bit
-	// CP_READ_BACKING copies them from the backing store instead. Counts every read by state.
+	// CP_READ_BACKING copies them from the backing store instead. Counts every read by state
+	// (not those of IndirectCxRegs: its handler counts the tracked ones from the result).
 	GuestRead ReadGuestMemory(uint64_t address, void* data, uint64_t size, GuestReadSite site);
 
 	// GPU timing per guest debug marker (CommandScheduler::BeginGpuMarker).
@@ -177,6 +189,7 @@ private:
 	std::optional<HW::Context> m_saved_ctx;
 	HW::UserConfig m_ucfg;
 	HW::Shader     m_sh_ctx;
+	ChainClass::RegisterShadow m_chain_shadow;
 	uint32_t       m_index_type_and_size              = 0;
 	uint32_t       m_index_buffer_size                = 0;
 	uint64_t       m_index_base_addr                  = 0;
@@ -194,6 +207,10 @@ private:
 	uint32_t       m_draws                       = 0; // Since the buffer start or CountDraw's flush
 	uint64_t       m_synthetic_occlusion_counter = 0;
 	bool           m_predicate_skip              = false;
+	// When the wait packet (WaitFlipDone) and the flip packet (FlipSlotFree) in progress first
+	// failed, in steady-clock nanoseconds | 1; 0: not waiting.
+	uint64_t m_flip_done_wait_start = 0;
+	uint64_t m_flip_slot_wait_start = 0;
 };
 
 } // namespace Libs::Graphics

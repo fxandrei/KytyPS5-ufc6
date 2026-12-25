@@ -51,6 +51,15 @@ void MemoryTracker::ValidateRange(uint64_t vaddr, uint64_t size) {
 	}
 }
 
+void MemoryTracker::SetFaultAheadWatch(FaultAheadWatch* watch) {
+	std::lock_guard lock(m_region_mutex);
+	m_fault_ahead_watch = watch;
+	for (const auto& manager: m_region_storage) {
+		std::scoped_lock region_lock(manager->lock);
+		manager->SetWatch(watch);
+	}
+}
+
 RegionManager* MemoryTracker::GetOrCreateRegion(uint64_t index) {
 	if (auto* manager = m_regions[index].load(std::memory_order_acquire); manager != nullptr) {
 		return manager;
@@ -61,6 +70,7 @@ RegionManager* MemoryTracker::GetOrCreateRegion(uint64_t index) {
 	}
 	auto  manager = std::make_unique<RegionManager>(m_page_manager, index * TRACKER_REGION_SIZE);
 	auto* ptr     = manager.get();
+	ptr->SetWatch(m_fault_ahead_watch);
 	m_region_storage.push_back(std::move(manager));
 	m_regions[index].store(ptr, std::memory_order_release);
 	return ptr;

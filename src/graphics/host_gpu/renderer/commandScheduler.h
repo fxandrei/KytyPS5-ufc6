@@ -81,12 +81,30 @@ public:
 	void                      DeferPriorityOperation(Common::UniqueFunction<void>&& operation,
 	                                                 uint64_t guest_vaddr = 0,
 	                                                 uint64_t guest_size  = 0);
+	// A priority operation that touches no guest memory at all: it neither reads nor writes it
+	// and changes no page protection (a flip completion, an interrupt). It is queued and run
+	// exactly like one without a declared range; only an unmap under KYTY_UNMAP_RANGED tells
+	// them apart and does not wait for it.
+	void DeferHostPriorityOperation(Common::UniqueFunction<void>&& operation);
 	[[nodiscard]] bool        HasPendingPriorityOperations();
 	// The newest tick of a queued or running priority operation whose guest range overlaps
 	// [vaddr, vaddr + size), or 0 when none does.
 	[[nodiscard]] uint64_t NewestGuestPublicationTick(uint64_t vaddr, uint64_t size);
-	// Also includes priority operations without a declared guest range.
-	[[nodiscard]] uint64_t NewestUnmapPriorityTick(uint64_t vaddr, uint64_t size);
+	// Also includes priority operations without a declared guest range; those declared to touch
+	// no guest memory (DeferHostPriorityOperation) only with `host_only`.
+	[[nodiscard]] uint64_t NewestUnmapPriorityTick(uint64_t vaddr, uint64_t size,
+	                                               bool host_only = true);
+	// The deferred or priority operation the calling thread is running (InDeferredOperation):
+	// the tick it was queued at and its declared guest range (begin == end: none declared;
+	// both HostOnlyRange: declared to touch no guest memory). KYTY_UNMAP_RANGED=verify reads it.
+	struct RunningOperation {
+		uint64_t tick        = 0;
+		uint64_t guest_begin = 0;
+		uint64_t guest_end   = 0;
+		bool     priority    = false;
+	};
+	static constexpr uint64_t                    HostOnlyRange = UINT64_MAX;
+	[[nodiscard]] static RunningOperation CurrentOperation() noexcept;
 	// Queued or running priority operations that carry a guest range (KYTY_VERIFY_UNMAP_TARGETED).
 	[[nodiscard]] uint64_t PendingGuestPublications();
 	[[nodiscard]] static bool InDeferredOperation() noexcept;
@@ -420,7 +438,8 @@ private:
 	struct PendingOperation {
 		Common::UniqueFunction<void> callback;
 		uint64_t                     tick = 0;
-		// The guest range a priority operation writes, [guest_begin, guest_end); empty for none.
+		// The guest range a priority operation writes, [guest_begin, guest_end); empty for none
+		// (both 0), or for one declared to touch no guest memory (both HostOnlyRange).
 		uint64_t guest_begin = 0;
 		uint64_t guest_end   = 0;
 	};
@@ -450,8 +469,8 @@ private:
 	void QueueOperation(Common::UniqueFunction<void>&& operation, bool priority,
 	                    uint64_t guest_begin = 0, uint64_t guest_end = 0);
 	[[nodiscard]] uint64_t NewestPriorityTick(uint64_t vaddr, uint64_t size,
-	                                          bool include_untagged);
-	void RunOperation(Common::UniqueFunction<void>&& operation);
+	                                          bool include_untagged, bool include_host_only);
+	void RunOperation(Common::UniqueFunction<void>&& operation, const RunningOperation& identity);
 
 	MasterSemaphore              m_master;
 	RenderContext&               m_context;

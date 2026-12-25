@@ -118,6 +118,10 @@ static LONG WINAPI ExceptionFilter(PEXCEPTION_POINTERS exception) noexcept {
 		info.access_violation_vaddr = exception_record->ExceptionInformation[1];
 	} else if (exception_record->ExceptionCode == EXCEPTION_ILLEGAL_INSTRUCTION) {
 		info.type = ExceptionType::IllegalInstruction;
+	} else if (exception_record->ExceptionCode == EXCEPTION_SINGLE_STEP) {
+		// KYTY_GUEST_READ_EXACT=verify steps over one store; the handler answers false for
+		// every step it did not arm, and the search continues as it did before.
+		info.type = ExceptionType::SingleStep;
 	} else {
 		return EXCEPTION_CONTINUE_SEARCH;
 	}

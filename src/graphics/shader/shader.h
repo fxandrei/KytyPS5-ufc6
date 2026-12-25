@@ -176,6 +176,12 @@ struct ShaderComputeInputInfo: ShaderWorkgroupInputInfo {
 	uint32_t           dispatch_threads_num[3]    = {0, 0, 0};
 	uint32_t           workgroup_counts[3]        = {0, 0, 0};
 	uint64_t           indirect_args_address       = 0;
+	// KYTY_DISPATCH_DIMS_GPU: the dimensions stay on the GPU. The program lookup then gives no
+	// module a place in the push constants (the thread extent comes from the shader-data buffer),
+	// and refuses a program that needs the dimensions on the CPU: it returns null with the
+	// reason, a Common::DispatchDims::Outcome, in dims_refusal (0: not refused).
+	bool               dims_on_gpu                = false;
+	uint8_t            dims_refusal               = 0;
 	bool               group_id[3]                = {false, false, false};
 	bool               dispatch_thread_dimensions = false;
 	bool               lds_storage                = false;

@@ -584,6 +584,23 @@ public:
 		return ProtectMappedUnlocked(vaddr, size, mode);
 	}
 
+	// The host calls ProtectTransient makes for the range: one per mapping it crosses
+	// (KYTY_FAULT_STATS=1: the page tracker counts the calls of a replayed walk with it).
+	[[nodiscard]] uint32_t CountMappedTransient(uint64_t vaddr, uint64_t size) {
+		std::shared_lock state(g_memory_state_mutex);
+		const auto       end   = vaddr + size;
+		uint32_t         count = 0;
+		auto             it    = m_mapped.upper_bound(vaddr);
+		if (it != m_mapped.begin()) {
+			--it;
+		}
+		for (; it != m_mapped.end() && it->second.vaddr < end; ++it) {
+			const auto& region = it->second;
+			count += std::max(vaddr, region.vaddr) < std::min(end, region.vaddr + region.size) ? 1u : 0u;
+		}
+		return count;
+	}
+
 	bool MapBacking(uint64_t vaddr, uint64_t size, uint64_t backing_offset,
 	                VirtualMemory::Mode               mode,
 	                GuestBackingStore::FailureReason* failure_reason = nullptr) {
@@ -766,6 +783,9 @@ private:
 			if (!VirtualMemory::Protect(range_start, range_end - range_start, mode)) {
 				return false;
 			}
+			// The calling thread's host protection calls (graphics/host_gpu/protectTally.h): a
+			// tracker call over several guest mappings is several of them.
+			Graphics::t_protect_tally.host++;
 		}
 		return true;
 	}

@@ -8,6 +8,7 @@
 #include "common/uniqueFunction.h"
 #include "graphics/host_gpu/renderer/colorRenderTarget.h"
 #include "graphics/host_gpu/renderer/depthRenderTarget.h"
+#include "graphics/host_gpu/renderer/refreshSkip.h"
 #include "graphics/host_gpu/renderer/renderTarget.h"
 #include "graphics/host_gpu/vulkanCommon.h"
 #include "graphics/shader/recompiler/ir/passes/ResourceMaterialization.h"
@@ -130,6 +131,9 @@ struct ShaderModule {
 	std::vector<RectListParameter>               rect_parameters;
 	// Indirect mesh draw: a task shader reads the records and launches the groups.
 	bool                                         mesh_task = false;
+	// KYTY_REFRESH_SKIP: the cover form this module's SPIR-V is (RefreshSkip::Lookup), or none.
+	// Not stored: set where the SPIR-V is at hand, on compile and on load.
+	RefreshSkip::Cover                           cover {};
 };
 
 // A draw's depth target and its first color_count color targets.
@@ -331,6 +335,10 @@ private:
 	// zeroing, filling and hashing one.
 	struct LastGraphicsInputs {
 		uint64_t               state_serial      = 0;
+		uint64_t               class_serial      = 0; // KYTY_CHAIN_CLASS: the pipeline serial then.
+		// KYTY_CHAIN_CLASS counters: the global serial at which the global rule would last have
+		// recorded this pipeline.
+		uint64_t               counted_serial    = 0;
 		vk::PrimitiveTopology  topology {};
 		bool                   primitive_restart = false;
 		bool                   pixel_active      = false;
@@ -435,6 +443,11 @@ private:
 std::filesystem::path ShaderStorePath();
 // Host capabilities that change the emitted SPIR-V.
 ShaderRecompiler::Spirv::Profile SpirvProfile(const GraphicContext& graphics);
+// The file a float mode keeps beside `path`: `path` for the exact mode, "<stem>.f<mode><ext>"
+// for a relaxed one (KYTY_RELAXED_FLOAT).
+std::filesystem::path FloatModeFile(const std::filesystem::path& path, uint8_t mode);
+// The same with another float mode (0..3), to recognize a store written under it.
+ShaderRecompiler::Spirv::Profile SpirvProfile(const GraphicContext& graphics, int float_mode);
 
 // Stages are indexed like GraphicsPipelineKey::stage_ids.
 void CreatePipelineInternal(GraphicContext& graphics, PipelineCache::Pipeline& pipeline,

@@ -77,6 +77,29 @@ uint32_t CpOpPopMarker(CommandProcessor&, uint32_t, const uint32_t*, uint32_t, u
 uint32_t CpOpWaitRegMem64(CommandProcessor&, uint32_t, const uint32_t*, uint32_t, uint32_t);
 uint32_t CpOpPssr(CommandProcessor&, uint32_t, const uint32_t*, uint32_t, uint32_t);
 
+// KYTY_CX_REGS_CLEAN (CpOpIndirectCxRegs, pm4Handlers.cpp): how the table of a
+// SET_CONTEXT_REG_INDIRECT packet is read. The variable is read once, before main.
+enum class CxRegsCleanMode : uint8_t {
+	Off,    // Unset, or any value not listed here: the load through the guest mapping.
+	Read,   // "1": a table without GPU-written bytes is copied from the backing store.
+	Ab,     // "ab": as Read while AbSwitch bit 39 is set, as Off while it is clear.
+	Verify, // "verify": as Read, and every copied table is compared with the mapped load.
+};
+
+// Tables on GPU-tracked pages, by outcome, while the switch is on. A table on a page the GPU did
+// not write counts nowhere.
+struct CxRegsCleanCounters {
+	uint64_t hit             = 0; // No GPU-written byte: copied from the backing store, no fault.
+	uint64_t table_dirty     = 0; // GPU-written bytes in the table: the mapped load, which waits.
+	uint64_t publish_pending = 0; // Clean, but an image publication was pending: the mapped load.
+	uint64_t other           = 0; // Clean, but CP_READ_BACKING is off or the backing read failed.
+};
+
+[[nodiscard]] CxRegsCleanMode     ParseCxRegsCleanMode(const char* value) noexcept;
+[[nodiscard]] CxRegsCleanCounters GetCxRegsCleanCounters() noexcept;
+// Tests only: replaces the mode read from the environment and returns the previous one.
+CxRegsCleanMode SetCxRegsCleanModeForTest(CxRegsCleanMode mode) noexcept;
+
 } // namespace Libs::Graphics
 
 #endif // GRAPHICS_GUEST_GPU_COMMAND_PROCESSOR_PM4_DISPATCH_H

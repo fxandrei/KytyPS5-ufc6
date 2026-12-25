@@ -6,6 +6,8 @@
 #include "graphics/shader/recompiler/ir/passes/ResourceMaterialization.h"
 #include "SrtWalkerTestMemory.h"
 
+#include <algorithm>
+#include <array>
 #include <cstdlib>
 #include <iostream>
 #include <stdexcept>
@@ -218,6 +220,82 @@ void TestNestedSrtWalk() {
   Check(WalkSrt(ExtractResourcePlan(fixture.program), {}, flat, nullptr), "nested SRT walk failed");
   Check(flat == std::vector<uint32_t>({0x2000u, 0xabcdef01u}),
         "nested typed SRT reads were not evaluated in dependency order");
+}
+
+// Scalar reads at constant offsets of a user-data base pair: the reads KYTY_WALKER_BATCH takes
+// out of the walker's code into a table that one shared routine evaluates. Whatever the switch
+// says, a walk gives the same flat SRT with one guest read per value; with the switch on, the
+// reads must be in a table and the routine's paths must have run (a load that faults in the
+// routine is completed like one in a walker, and an address above 48 bits fails the walk).
+void TestUserDataBaseScalarReads() {
+  Fixture fixture;
+  const auto memory = fixture.AddMemory(ResourceKind::ScalarAddress, 0x10);
+  const auto low = fixture.Emit(ValueOpcode::GetUserData,
+                                {Value(static_cast<ScalarReg>(2))});
+  const auto high = fixture.Emit(ValueOpcode::GetUserData,
+                                 {Value(static_cast<ScalarReg>(3))});
+  std::array<Value, 6> reads;
+  for (uint32_t index = 0; index < reads.size(); ++index)
+    reads[index] = RawRead(fixture, Address(fixture, low, high),
+                           Value(index * 4u), memory);
+  // A read through a read is not a table read.
+  const auto nested = RawRead(
+      fixture, Address(fixture, reads[5], Value(0u)), Value(0u), memory);
+  LoadBuffer(fixture, {reads[0], reads[1], reads[2], reads[3]});
+  LoadBuffer(fixture, {reads[4], nested, Value(16u), Value(0u)});
+
+  const auto before = SrtWalkerBatchStats();
+  fixture.Plan();
+  Check(fixture.program.srt_reads.size() == 7,
+        "user-data base reads were not flattened one slot each");
+  const auto plan = ExtractResourcePlan(fixture.program);
+  const auto compiled = SrtWalkerBatchStats();
+  const bool tables = compiled.walkers != before.walkers;
+  Check(!tables || (compiled.table_reads - before.table_reads == 6 &&
+                    compiled.code_reads - before.code_reads == 1 &&
+                    compiled.runs - before.runs >= 1),
+        "the walker with tables did not put the six base reads into table runs");
+
+  const auto walk = [&](uint32_t base, uint32_t pointer) {
+    TestMemory memory_image{{{base + 0x10u, base + 11u},
+                             {base + 0x14u, base + 22u},
+                             {base + 0x18u, base + 33u},
+                             {base + 0x1cu, base + 44u},
+                             {base + 0x20u, base + 55u},
+                             {base + 0x24u, pointer},
+                             {pointer + 0x10u, base + 66u}}};
+    FakeGuestMemory fake(ReadMemory, &memory_image);
+    const std::array user_data{base, 0u};
+    SrtRuntime runtime{.user_data = user_data};
+    std::vector<uint32_t> flat;
+    Check(WalkSrt(plan, runtime, flat, nullptr), "user-data base SRT walk failed");
+    std::ranges::sort(flat);
+    auto expected = std::vector<uint32_t>{base + 11u, base + 22u, base + 33u, base + 44u,
+                                          base + 55u, pointer,     base + 66u};
+    std::ranges::sort(expected);
+    Check(flat == expected && memory_image.reads == 7,
+          "user-data base reads did not evaluate each value once");
+  };
+  walk(0x5000u, 0x7000u);
+  // Nothing is kept from one walk to the next.
+  walk(0x9000u, 0x5000u);
+
+  // The base's top with the immediate crosses bit 48: the value has no result and the walk fails.
+  FakeGuestMemory unmapped;
+  const std::array top{0xfffffff0u, 0xffffu};
+  SrtRuntime runtime{.user_data = top};
+  std::vector<uint32_t> flat;
+  Check(!WalkSrt(plan, runtime, flat, nullptr),
+        "a scalar read above the 48-bit address space did not fail the walk");
+  // With =1 every walk runs the routine (with =ab only while the carrier bit is set). The test
+  // has no page table, so each of the twelve reads of the two walks and the failing one is a
+  // page miss.
+  const char *mode = std::getenv("KYTY_WALKER_BATCH");
+  const auto ran = SrtWalkerBatchStats();
+  Check(!tables || mode == nullptr || std::string_view(mode) != "1" ||
+            (ran.page_misses - before.page_misses == 13 && ran.unknown - before.unknown == 1 &&
+             ran.helper_reads == before.helper_reads),
+        "the table routine's page-miss and 48-bit paths did not run as expected");
 }
 
 void TestShaderBaseAndUserData() {
@@ -998,6 +1076,7 @@ int main() {
     TestScalarMemoryDomainMismatchFails();
     TestDynamicReadRemainsTyped();
     TestNestedSrtWalk();
+    TestUserDataBaseScalarReads();
     TestShaderBaseAndUserData();
     TestCarryAndBitFields();
     TestInvariantAndDivergentPhi();

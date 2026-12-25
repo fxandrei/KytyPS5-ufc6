@@ -187,6 +187,26 @@ public:
 	static inline std::atomic<uint64_t> gpu_write_serials {0};
 	uint64_t                            gpu_write_seq    = 0;
 	uint64_t                            alias_check_tick = 0;
+	// Counts the writes that take no gpu_write_seq: uploads from guest memory, image copies and
+	// resolves into this image. With gpu_write_seq it tells whether anything wrote the image
+	// since a known point (KYTY_SHADOW_RATE's persistence proof; nothing else reads it).
+	uint64_t content_serial = 0;
+	// KYTY_REFRESH_SKIP: what wrote the guest range since the image last took its data from it
+	// (TextureCache::GpuSource* bits, set by InvalidateMemoryFromGPU), and gpu_write_seq as it
+	// was then. Written always; read only by that switch's alias class.
+	uint8_t  buffer_sources  = 0;
+	uint64_t refresh_gpu_seq = 0;
+	// KYTY_STALE_REFRESH (2026-12-23): written by TextureCache only while that mode is on, and
+	// read by its census only; with the variable unset they keep these values and nothing reads
+	// them. gpu_write_tick: scheduler tick of the last GPU write acquisition (CommitGpuWrite); 0
+	// when there was none, or when the image last received its data by an image copy (the copy
+	// hands older data over, see MarkGpuModifiedByCopy). fresh: no content has arrived by any path
+	// (upload, image copy, clear, GPU write). exported: its pixels were copied out since that
+	// write (DownloadImageMemory or BufferCache::SynchronizeBufferFromImage); CommitGpuWrite
+	// clears it.
+	uint64_t gpu_write_tick = 0;
+	bool     fresh          = true;
+	bool     exported       = false;
 
 private:
 	friend struct ImageTestAccess;

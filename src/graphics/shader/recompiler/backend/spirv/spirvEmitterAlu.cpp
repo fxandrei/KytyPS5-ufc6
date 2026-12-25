@@ -13,7 +13,8 @@ uint32_t EmitExt(EmitterState& state, uint32_t type, uint32_t opcode,
 }
 
 uint32_t EmitMinMaxF64(EmitterState& state, uint32_t lhs, uint32_t rhs, bool max_value) {
-	if (state.profile.relaxed_float) {
+	if (state.profile.relaxed_float != FloatExact) {
+		NoteRelaxedFloatSite();
 		return EmitExt(state, TypeF64(state), max_value ? GLSLstd450NMax : GLSLstd450NMin,
 		               {lhs, rhs});
 	}
@@ -312,7 +313,11 @@ uint32_t EmitFPLdexp(EmitterState& state, uint32_t arg0, uint32_t arg1) {
 }
 
 uint32_t EmitFPSin(EmitterState& state, uint32_t arg0) {
-	auto source = EmitTrigCycleF32(state, arg0, !state.profile.relaxed_float);
+	const bool exact = state.profile.relaxed_float == FloatExact;
+	if (!exact) {
+		NoteRelaxedFloatSite();
+	}
+	auto source = EmitTrigCycleF32(state, arg0, exact);
 	source = Binary(state, spv::OpFMul, TypeF32(state), source, ConstantF32(state, 0x40c90fdbu));
 	return EmitExt(state, TypeF32(state), GLSLstd450Sin, {source});
 }

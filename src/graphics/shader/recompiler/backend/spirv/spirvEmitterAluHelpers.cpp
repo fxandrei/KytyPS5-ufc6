@@ -113,7 +113,10 @@ static uint32_t EmitMinMaxF32(EmitterState& state, uint32_t lhs, uint32_t rhs, u
 }
 
 uint32_t EmitMinMaxF32Value(EmitterState& state, uint32_t lhs, uint32_t rhs, bool max_value) {
-	if (state.profile.native_float_min_max || state.profile.relaxed_float) {
+	if (state.profile.native_float_min_max || state.profile.relaxed_float != FloatExact) {
+		if (state.profile.relaxed_float != FloatExact) {
+			NoteRelaxedFloatSite();
+		}
 		const auto result = state.builder.AllocateId();
 		state.builder.AddFunction(spv::OpExtInst, TypeF32(state), result, GlslStd450(state),
 		                          max_value ? GLSLstd450NMax : GLSLstd450NMin, lhs, rhs);
@@ -124,7 +127,7 @@ uint32_t EmitMinMaxF32Value(EmitterState& state, uint32_t lhs, uint32_t rhs, boo
 }
 
 uint32_t EmitFPMedTri32(EmitterState& state, uint32_t a, uint32_t b, uint32_t c) {
-	if (state.profile.relaxed_float) {
+	if (state.profile.relaxed_float != FloatExact) {
 		// The smallest pairwise maximum; a NaN source gives the minimum of the other two.
 		const auto ab = EmitMinMaxF32Value(state, a, b, true);
 		const auto bc = EmitMinMaxF32Value(state, b, c, true);
@@ -150,8 +153,12 @@ uint32_t EmitFPMedTri32(EmitterState& state, uint32_t a, uint32_t b, uint32_t c)
 	return Select(state, TypeF32(state), any_nan, min3, median);
 }
 
-uint32_t EmitFlushF32DenormToSignedZero(EmitterState& state, uint32_t value) {
-	if (state.profile.relaxed_float) {
+uint32_t EmitFlushF32DenormToSignedZero(EmitterState& state, uint32_t value,
+                                        bool compare_operand) {
+	if (state.profile.relaxed_float != FloatExact &&
+	    !(compare_operand && state.profile.relaxed_float == FloatRelaxedExactCompare)) {
+		// FloatRelaxedHostFlush leaves the flush to the module's DenormFlushToZero mode.
+		NoteRelaxedFloatSite();
 		return value;
 	}
 	// x * 0 keeps the sign of a denormal; NaN and infinity fail the ordered compare.
