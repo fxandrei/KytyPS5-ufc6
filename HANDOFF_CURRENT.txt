@@ -1,3 +1,22 @@
+CURRENT RESUME - 2026-12-25 - WINDOWS PREVIEW PUBLISHED: 66 FPS FIGHT AT 1440P INTERNAL, REAL-TIME GAME SPEED
+Published prerelease ufc6-v20261225-preview.1 from dca5cdc8d1a927d0580ad07821202d2d49d29943
+on fork/ufc6-perf (commits f10116f01, 91a8e0a63, 69b5c4d9b, dca5cdc8d). The executables were
+built from 69b5c4d9b; the tagged commit changes only the title patch, the start script and
+package texts. Seven asset digests verified against the prepared files; Windows ZIP SHA-256
+DE8A7535BA26DD86ED2FCB505B38605CBF227239C12ED98775362398BB29E1D5.
+Measured on the test PC at 4K output with the Optimized profile: fight 66 FPS at 2560x1440
+internal (99 % of the seconds at 60 or more), menus 58-59, pre-fight introduction 51-54,
+knockout replay 55-58, statistics screen 58. The December 19 code reached 48 FPS in the fight
+with the same resolution cap.
+Fact found on the day: the game advances 1/60 s per rendered frame, so game speed is the frame
+rate divided by 60; the round clock is accelerated 5/3 by design. The title patch now scales
+the step by elapsed / budget in both directions: clock / real time is 1.67 at 40, 60 and 66 FPS.
+Open: pre-fight introduction and replay screens below 60; the referee's strand-hair bar (worked
+around by the HAIR-FIGHTERS mod, cause not found); -OriginalPicture unmeasured in a fight; the
+Turbo profile's alias class is not proven exact; no clean full Vulkan validation run.
+Every optimisation switch is off by default; packaging/Run-UFC6.ps1 sets the profile. See
+docs/ufc6-rendering-investigation.md for the release link, coverage and next candidates.
+
 CURRENT RESUME - 2026-12-19 - WINDOWS PREVIEW PUBLISHED
 Published prerelease ufc6-v20261219-preview.1 from 5efa48c2b0ddab4a19e8e03a731bc863728e225e
 on fork/ufc6-perf. Windows x64 PGO release, upstream d3e325159. Seven asset digests

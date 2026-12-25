@@ -1,5 +1,69 @@
 # UFC 6 rendering investigation
 
+## December 25, Windows preview published: fight at 66 FPS with 1440p internal resolution
+
+[`ufc6-v20261225-preview.1`](https://github.com/fxandrei/KytyPS5-ufc6/releases/tag/ufc6-v20261225-preview.1)
+is a public GitHub prerelease from commit `dca5cdc8d1a927d0580ad07821202d2d49d29943`
+on the personal fork's `ufc6-perf` branch. The Windows ZIP SHA-256 is
+`DE8A7535BA26DD86ED2FCB505B38605CBF227239C12ED98775362398BB29E1D5`. All seven GitHub
+asset digests matched the prepared files. The executables were built from the parent
+commit `69b5c4d9b`; the tagged commit changes only the title patch, the start script
+and package texts, and `BUILD-INFO.json` names both revisions.
+
+What the release contains:
+
+- Emulator optimisations behind environment switches that are off by default
+  (`RELEASE-NOTES.md` lists them). `packaging/Run-UFC6.ps1` sets them per profile:
+  Optimized (default), `-Turbo`, `-OriginalPicture`, plus `-Cap60`.
+- The title patch `scripts/patches/ufc6-60fps-1440p-v1005.json` for `PPSA23566`
+  `01.005.000`: resolution scale capped at 0.6667 (2560x1440 for 4K output),
+  ray-traced lighting off, strand hair for the two fighters only, short boot,
+  and the game-speed mod described below.
+
+Measured with the Optimized profile on the test PC (Ryzen 7 7800X3D, RTX 4090,
+4K output, warm shader cache, one arena, "Fight Now", other programs using about
+two cores), one match with the released executable and patch:
+
+| Zone | Frames per second |
+|---|---|
+| Main menu | 58 |
+| Mode and fighter selection | 59 |
+| Pre-fight introduction | 54 (51 to 54 over four matches) |
+| Round 1 | 66.3 (10th percentile of the seconds 64.0, lowest 53.3) |
+| Round 2 | 66.2 |
+| Knockout and replay | 55 |
+| Fight statistics screen | 58 |
+
+In round 1 a frame took 15.1 ms: the GPU was busy 14.3 ms and the command
+processor thread 13.8 ms per flip, so both limit the fight about equally. The
+baseline measured on December 24, the December 19 code with the same resolution
+cap, was 48.0 flips per second (mean of five matches).
+
+Game speed. The game's frame sync writes a step of 1/60 s times a scale, and
+the gameplay layer advances by that step once per rendered frame. Game speed is
+therefore the frame rate divided by 60. The HUD round clock advances 27.8 ms per
+frame at 58 and at 66 FPS, which is 5/3 of 16.67 ms: the clock is accelerated by
+design, and the right ratio of clock to wall time is 1.667, not 1. The earlier
+mod (scale = elapsed / 25 ms for frames longer than 25 ms) was calibrated on the
+wrong assumption that the clock runs in real time. The new mod multiplies the
+step by elapsed / budget in both directions, with elapsed capped at 100 ms
+(`scripts/patches/ufc6-realtime-elapsed.s`). Measured ratio of clock to wall
+time over two captures of one round: 1.670 at 40 FPS, 1.670 at 60 FPS and 1.673
+at 66 FPS; before the change it was 1.838 at 66 FPS.
+
+Verification. One match ran every optimisation of the profile in its compare
+mode without a mismatch, and the build passed the unit and compute suites and
+23 isolated GPU cases (`VALIDATION.json`). Nine of twelve isolated runs under
+the Khronos validation layer were clean; three carry messages of the base. This
+is not a clean full validation run.
+
+Open after this release: the pre-fight introduction and the replay and
+statistics screens stay below 60 FPS; the cause of the dark bar in the
+referee's strand hair is not found (the patch avoids it); `-OriginalPicture`
+is unmeasured in a fight; the alias class of `-Turbo` is not proven exact.
+Next candidates: an exact class for the remaining skipped texture refreshes,
+the lighting compute kernel, and command-processor time in the introduction.
+
 ## December 19, Windows preview published
 
 [`ufc6-v20261219-preview.1`](https://github.com/fxandrei/KytyPS5-ufc6/releases/tag/ufc6-v20261219-preview.1)
