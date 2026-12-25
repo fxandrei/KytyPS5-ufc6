@@ -32,21 +32,29 @@ Profiles
                      images that are fully redrawn. Experimental: not proven
                      exact, it may show wrong pixels.
   -OriginalPicture   The game's own picture: only the game-speed patch
-                     (ufc6-realtime-25ms.json), the game's own dynamic
+                     (ufc6-realtime-elapsed.json), the game's own dynamic
                      resolution, hair and ray-traced lighting, shadows at
                      their full rate, exact shader arithmetic. The
                      optimisations meant not to change the picture stay on.
-                     This combination was NOT measured for this release. It
-                     leaves the game's own dynamic resolution on, as the
-                     December 19 preview did: the picture errors and the
-                     video-memory use found with the dynamic resolution,
-                     which led to the fixed 2560x1440 resolution of the
-                     Optimized profile, apply to it.
+                     Measured for this release only in the main menu: about
+                     26 FPS (ray-traced lighting and the game's own
+                     resolution). Not measured in a fight. It leaves the
+                     game's own dynamic resolution on, as the December 19
+                     preview did: the picture errors and the video-memory
+                     use found with the dynamic resolution, which led to
+                     the fixed 2560x1440 resolution of the Optimized
+                     profile, apply to it.
 
 Other switches
+  -Cap60             experimental, with any profile: at most 60 frames per
+                     second in every phase, evenly paced (KYTY_FLIP_RATE=1,
+                     KYTY_VBLANK_FINE=480). Measured: 59.7 and 59.8 FPS in
+                     rounds 1 and 2 of one match, with even frame times.
+                     Off by default.
   -Output1080p       asks the game for 1080p output instead of 4K.
-  -OriginalTiming    starts without any title patch: the game's own speed
-                     handling, and none of the title changes below.
+  -OriginalTiming    starts without any title patch: the game's speed then
+                     follows the frame rate (frames per second / 60), and
+                     none of the title changes below apply.
   -CheckOnly         prints the profile, the emulator's arguments, the title
                      patch and the environment; starts nothing.
   -ExperimentalUnmappedBuffers
@@ -54,8 +62,10 @@ Other switches
                      semaphore failures in earlier controls. Not recommended.
 
 What the Optimized profile changes in the game (title patch, one mod each)
-  Real-time game speed           the fight runs at real speed when the frame
-                                 rate drops instead of in slow motion.
+  Real-time game speed           the game advances by the real duration of
+                                 each frame, so it runs at real speed at any
+                                 frame rate; without the mod speed = frames
+                                 per second / 60.
   2560x1440 internal resolution  the game's resolution scale is capped at 0.6667
                                  of the 4K output; the picture is scaled to 4K.
   Ray-traced lighting off        the game's other lighting is used.

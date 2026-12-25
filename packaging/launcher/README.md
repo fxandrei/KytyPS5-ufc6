@@ -79,10 +79,11 @@ When you change a single switch, the preset shown becomes "Custom". Click a pres
 | Half-rate shadows | Shadow maps drawn every second frame; shadows follow motion one frame late |
 | Menu ray tracing off | The game's ray-traced lighting is switched off (the game uses it in the main menu) |
 | Shader float mode | Exact / Relaxed (tiny rounding differences possible; it has its own shader cache) |
-| Real-time game speed | The fight runs at real speed when the frame rate drops, not in slow motion |
+| Real-time game speed | The game advances by the real duration of each frame, so it runs at real speed at any frame rate. Off: the game advances 1/60 s per frame, slow below 60 FPS and fast above |
 | Short boot | Boot movie cut short, no hold on the legal screen |
 | Window | Fullscreen 4K / window 1920x1080 / window 1280x720 |
 | Virtual vblank | 60 / 120 / 240 Hz. Scenes the game shows on every second vblank are capped at half this rate; 120 is the default of this release |
+| Limit to 60 FPS | Experimental, off by default: at most one frame per two virtual vblanks, evenly paced. That is 60 frames per second in every scene with the 120 Hz virtual vblank of the presets (`Run-UFC6.ps1 -Cap60` does the same) |
 | Performance panel | The emulator's own panel from the start (F2 toggles it at any time) |
 | No trophy pop-ups | |
 | Performance switches | The emulator optimizations that keep the picture the same; leave on |
@@ -100,7 +101,7 @@ reads with `--game-patch`. `data\mods\PPSA23566-title-mods.json` holds the eight
 
 | Mod | What it does |
 | --- | --- |
-| Real-time game speed | The fight runs at real speed when the frame rate drops, not in slow motion |
+| Real-time game speed | The game advances by the real duration of each frame, so it runs at real speed at any frame rate |
 | 1440p internal resolution | The game renders at 2560x1440 and scales the picture to 4K itself |
 | Internal resolution per scene | 3840x2160 in cinematic scenes (walkouts, replays), 2560x1440 elsewhere |
 | Ray-traced lighting off | The game's other lighting is used |

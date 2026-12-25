@@ -1279,7 +1279,7 @@ install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/packaging/Run-UFC6.ps1"
               "${CMAKE_CURRENT_SOURCE_DIR}/packaging/README-UFC6.txt"
               "${CMAKE_CURRENT_SOURCE_DIR}/packaging/SOURCES.txt"
               "${CMAKE_CURRENT_SOURCE_DIR}/LICENSE" DESTINATION .)
-install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/scripts/patches/ufc6-realtime-25ms.json"
+install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/scripts/patches/ufc6-realtime-elapsed.json"
               "${CMAKE_CURRENT_SOURCE_DIR}/scripts/patches/ufc6-60fps-1440p-v1005.json"
         DESTINATION patches)
 # The experimental UFC 6 settings window (PowerShell / WPF), byte for byte: see .gitattributes.

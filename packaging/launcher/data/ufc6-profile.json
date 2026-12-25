@@ -89,8 +89,8 @@
     "modInfo": [
         {
             "id": "REALTIME",
-            "name": "Real-time game speed (time scale = frame time / 25 ms)",
-            "plain": "Real-time game speed: the fight runs at real speed when the frame rate drops, not in slow motion"
+            "name": "Real-time game speed at any frame rate (gameplay step = real frame time)",
+            "plain": "Real-time game speed: the game advances by the real duration of each frame, so it runs at real speed at any frame rate"
         },
         {
             "id": "DRS-B3",
@@ -341,14 +341,14 @@
             "default": "on",
             "off": {
                 "marker": "title",
-                "explain": "The game advances at most 25 ms of game time per frame: slow motion below 40 FPS."
+                "explain": "The game advances 1/60 s per frame: speed follows the frame rate, slow below 60 FPS and fast above."
             },
             "on": {
                 "marker": "flow",
                 "mods": [
                     "REALTIME"
                 ],
-                "explain": "Game time follows real time when a frame takes longer than 25 ms, so slow frames do not slow the fight down."
+                "explain": "The game advances by the real duration of each frame, at any frame rate."
             }
         },
         {
@@ -455,6 +455,25 @@
                     "explain": "A higher virtual refresh rate."
                 }
             ]
+        },
+        {
+            "id": "cap60",
+            "group": "window",
+            "label": "Limit to 60 FPS (experimental)",
+            "type": "toggle",
+            "default": "off",
+            "off": {
+                "marker": "info",
+                "explain": "No limit beyond the game's own."
+            },
+            "on": {
+                "marker": "info",
+                "env": {
+                    "KYTY_FLIP_RATE": "1",
+                    "KYTY_VBLANK_FINE": "480"
+                },
+                "explain": "Experimental. At most one frame per two virtual vblanks, evenly paced: 60 frames per second in every scene with the 120 Hz virtual vblank of the presets (30 with 60 Hz, 120 with 240 Hz)."
+            }
         },
         {
             "id": "overlay",

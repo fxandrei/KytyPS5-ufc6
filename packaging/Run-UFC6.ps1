@@ -4,6 +4,8 @@ param(
     # Profiles: the default is "Optimized". -Turbo and -OriginalPicture exclude each other.
     [switch]$Turbo,
     [switch]$OriginalPicture,
+    # Experimental, with any profile: at most 60 frames per second in every phase, evenly paced.
+    [switch]$Cap60,
     [switch]$Output1080p,
     [switch]$Fullscreen,
     [switch]$ExperimentalUnmappedBuffers,
@@ -46,7 +48,7 @@ $optimized=[ordered]@{
     KYTY_UNMAP_DEFER='1'
 }
 $profileName='Optimized'
-# Title patch of the profile (PPSA23566 01.005.000 only): game speed, 2560x1440 internal
+# Title patch of the profile (PPSA23566 01.005.000 only): real-time game speed, 2560x1440 internal
 # resolution, ray-traced lighting off, short intro, strand hair for the fighters only.
 $patchName='ufc6-60fps-1440p-v1005.json'
 $settings=[ordered]@{}
@@ -60,8 +62,13 @@ if($Turbo){
 if($OriginalPicture){
     # The game's own picture: only the game-speed patch, full-rate shadows, exact shader floats.
     $profileName='OriginalPicture'
-    $patchName='ufc6-realtime-25ms.json'
+    $patchName='ufc6-realtime-elapsed.json'
     foreach($name in @('KYTY_SHADOW_RATE','KYTY_SHADOW_RATE_LINES','KYTY_RELAXED_FLOAT')){$settings.Remove($name)}
+}
+if($Cap60){
+    # At most 60 frames per second in every phase, evenly paced. Experimental.
+    $settings['KYTY_FLIP_RATE']='1'
+    $settings['KYTY_VBLANK_FINE']='480'
 }
 
 $width,$height=if($Fullscreen){3840,2160}else{1280,720}

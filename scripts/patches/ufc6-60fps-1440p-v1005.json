@@ -4,8 +4,8 @@
     "process": "eboot.bin",
     "mods": [
         {
-            "name": "Real-time game speed (time scale = frame time / 25 ms)",
-            "note": "Real-time game speed: gameplay time scale = elapsed / 25 ms, elapsed capped at 100 ms (a 50 ms cap loses time on hitches below 20 FPS)",
+            "name": "Real-time game speed at any frame rate (gameplay step = real frame time)",
+            "note": "Real-time game speed: timing[0] = timing[0] * elapsed / nominal budget (1/60 s), elapsed capped at 100 ms, in both directions (frames shorter than 1/60 s advance less, longer ones advance more)",
             "enabled": true,
             "memory": [
                 {
@@ -15,8 +15,8 @@
                 },
                 {
                     "offset": "0xf000000",
-                    "off": "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
-                    "on": "498946184c897b38498b4610483d40787d017e20483d00e1f5057e05b800e1f505498b0e48f7e948c7c140787d0148f7f9498906e9b05303f1"
+                    "off": "0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+                    "on": "498946184c897b38498b46104885c07e1f483d00e1f5057e05b800e1f505498b4e084885c97e0949f72e48f7f9498906e9b45303f1"
                 }
             ]
         },
